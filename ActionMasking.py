@@ -92,6 +92,9 @@ RECIPES = {
     "solid-fuel": {"light-oil": 10}, # Simplified
 }
 
+# Entities that accept a recipe via /c_recipe (control.lua filters type = "assembling-machine")
+RECIPE_MACHINES = {"assembling-machine-1", "assembling-machine-2"}
+
 # Define which items are mining drills
 MINING_DRILLS = {"burner-mining-drill", "electric-mining-drill"}
 OIL_EXTRACTORS = {"pumpjack"}
@@ -194,22 +197,36 @@ def get_action_masks(
     # 2. Insertable Grid (For Insert/Take)
     insertable_grid = np.zeros((grid_steps, grid_steps), dtype=bool)
 
+    # 3. Recipe Grid (For Change Recipe)
+    recipe_grid = np.zeros((grid_steps, grid_steps), dtype=bool)
+
     # Map entities to grid
+    # Only entities INSIDE the observation window. world_to_grid clamps everything else onto the border
+    # cells, which made the masks claim machines on edge cells that were actually empty.
+    b_min_x, b_max_x, b_min_y, b_max_y = bounds
     for e in entities:
+        if not (b_min_x <= e['x'] < b_min_x + grid_steps and b_min_y <= e['y'] < b_min_y + grid_steps):
+            continue
         gx, gy = world_to_grid(e['x'], e['y'], bounds, grid_steps)
         entity_grid[gy, gx] = True
         name = e.get('machine_name', e.get('name', ''))
         if name in INSERT_MAP:
             insertable_grid[gy, gx] = True
+        if name in RECIPE_MACHINES:
+            recipe_grid[gy, gx] = True
 
     flat_entity_mask = entity_grid.flatten()
     flat_empty_mask = ~flat_entity_mask
     flat_insertable_mask = insertable_grid.flatten()
+    flat_recipe_mask = recipe_grid.flatten()
 
     # Pre-calculate Grid-to-World steps
     min_x, max_x, min_y, max_y = bounds
-    step_x = (max_x - min_x) / grid_steps if max_x != min_x else 1.0
-    step_y = (max_y - min_y) / grid_steps if max_y != min_y else 1.0
+    # Must match how the env turns a grid index into a world coordinate:
+    # x_norm = -1 + 2*gx/(grid_steps-1)  ->  unnormalize -> min_x + gx * (max_x-min_x)/(grid_steps-1)
+    # (Dividing by grid_steps here made the mask check a different tile than the action lands on.)
+    step_x = (max_x - min_x) / (grid_steps - 1) if max_x != min_x else 1.0
+    step_y = (max_y - min_y) / (grid_steps - 1) if max_y != min_y else 1.0
 
     loaded_patches = patches if patches is not None else []
 
@@ -245,7 +262,8 @@ def get_action_masks(
 
     if can_mine_any:
         action_mask[1] = 1.0
-    item_mask[1, :] = 1.0
+    # MINE takes no item: force "none" so a random item never leaks into the item embedding / buffer
+    item_mask[1, 0] = 1.0
 
     # 2. ACTION: CRAFT (2)
     can_craft_any = False
@@ -343,15 +361,18 @@ def get_action_masks(
     if np.any(valid_insert_targets):
         action_mask[5] = 1.0
         spatial_mask[5, :] = valid_insert_targets.astype(np.float32)
-        item_mask[5, :] = 1.0
+    # TAKE takes no item: force "none"
+    item_mask[5, 0] = 1.0
 
     # 6. ACTION: CHANGE_RECIPE (6)
-    # Legal IF: Entity at target
-    if np.any(valid_insert_targets):
+    # Legal IF: assembling machine at target (furnaces/drills/boilers have no settable recipe)
+    valid_recipe_targets = flat_recipe_mask & flat_reach_mask
+    if np.any(valid_recipe_targets):
         action_mask[6] = 1.0
-        spatial_mask[6, :] = valid_insert_targets.astype(np.float32)
+        spatial_mask[6, :] = valid_recipe_targets.astype(np.float32)
         for name in RECIPES:
-            if name in unlocked_set:
+            if name not in unlocked_set:
+                continue
                 iid = ITEM_MAP.get(name, 0)
             if iid > 0:
                 item_mask[6, iid] = 1.0

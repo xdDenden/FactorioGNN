@@ -18,6 +18,11 @@ def generate_jimbo_thought(action_idx, item_idx, rotation_idx):
 def translateGNNtoFactorio(x, y, action, item, rotation, receiver, verbose) -> str:
     """
     Executes the command and returns the Jimbo log string.
+    The string contains "[FAILED: ...]" exactly when the game reported an error.
+
+    Every receiver action returns the server reply; control.lua answers "OK: ..." or "ERROR: ...".
+    (Previously: build was always reported as failed, change_recipe always failed,
+    and mine/insert/take/craft could never fail because their replies were never checked.)
     """
     # 1. Generate the Personality String
     jimbo_msg = generate_jimbo_thought(action, item, rotation)
@@ -25,44 +30,32 @@ def translateGNNtoFactorio(x, y, action, item, rotation, receiver, verbose) -> s
     # 2. Append specific coordinates for the final log
     full_log = f"{jimbo_msg} (Target: {x:.1f}, {y:.1f})"
 
-    # 3. Execute RCON Command
+    reply = ""
     try:
         match action:
             case 0:  # move_to
                 receiver.move_to(x, y)
             case 1:  # mine
-                receiver.mine(x, y)
+                reply = receiver.mine(x, y)
             case 2:  # craft
-                if item is not None or not "none":
-                    receiver.craft(item, 1)
-                else:
-                    full_log += " [FAILED: No item specified for crafting]"
+                reply = receiver.craft(item, 1) if item else "ERROR: no item specified for crafting"
             case 3:  # build
-                if item is not None and rotation is not None:
-                   result = receiver.build(x, y, item, rotation)
-                   if not result:
-                       full_log += " [FAILED: Build command was unsuccessful]"
-                else:
-                    full_log += " [FAILED: No recipe or rotation specified for building]"
+                reply = receiver.build(x, y, item, rotation) if item else "ERROR: no building specified"
             case 4:  # insert
-                if item is not None or not "None":
-                    receiver.insert(x, y, item, 1)
-                else:
-                    full_log += " [FAILED: No item specified for inserting]"
+                reply = receiver.insert(x, y, item, 1) if item else "ERROR: no item specified for inserting"
             case 5:  # take
-                receiver.take(x, y)
+                reply = receiver.take(x, y)
             case 6:  # change_recipe
-                if item is not None or not "None":
-                    result = receiver.change_recipe(x, y, item)
-                    if not result:
-                        full_log += " [FAILED: No recipe specified for changing]"
+                reply = receiver.change_recipe(x, y, item) if item else "ERROR: no recipe specified"
             case _:
-                pass  # No-op for 'none' or unknown
+                pass  # No-op for unknown
+
+        if reply and "ERROR" in reply:
+            full_log += f" [FAILED: {reply.strip()}]"
 
     except Exception as e:
         full_log += f" [FAILED: {e}]"
 
-    # 4. Optional Printing (Controlled by Main Loop)
     if verbose:
         print(full_log)
 

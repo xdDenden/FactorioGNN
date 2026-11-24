@@ -18,10 +18,10 @@ class Config:
     GAMMA: float = 0.99  # Discount factor for future rewards
     LR: float = 1e-4  # Learning rate for the optimizer
     BATCH_SIZE: int = 128  # Number of samples per training batch
-    BUFFER_SIZE: int = 5000  # Maximum size of the replay buffer
+    BUFFER_SIZE: int = 50000  # Maximum size of the replay buffer
     EPSILON_START: float = 1.0  # Initial value of epsilon for epsilon-greedy policy
     EPSILON_END: float = 0.05  # Minimum value of epsilon for epsilon-greedy policy
-    EPSILON_DECAY: int = 255555  # Decay rate for epsilon over time
+    EPSILON_DECAY: int = 50000  # Decay rate for epsilon over time
     TARGET_UPDATE: int = 200  # Frequency of target network updates (in gradient steps)
     NUM_EPISODES: int = 100  # Total number of episodes to train the model
     NUM_AUTOSAVES: int = 5 # Rolling cache of autosaves
@@ -31,6 +31,10 @@ class Config:
     NUM_ACTORS: int = 6
     CHUNK_SIZE: int = 32
     SYNC_INTERVAL: int = 128
+
+    # Environment timing / experiment bookkeeping
+    TICKS_PER_STEP: int = 0  # 0 = game runs freely (measure first); >0 = exactly N game ticks per agent step
+    EXPERIMENT_NAME: str = "dual_hypergraph"  # written into metrics/episodes_actor_*.csv to tell runs apart
 
     @property
     def MIN_BUFFER_SIZE(self) -> int:

@@ -266,9 +266,9 @@ class FactorioHGNN(nn.Module):
                  hidden_dim: int = 256,
                  lstm_hidden_dim: int = 256,
                  n_actions: int = N_ACTIONS,
-                 n_items: int = N_ITEM_TYPES
-                 ):
-        super(FactorioHGNN, self).__init__()
+                 n_items: int = N_ITEM_TYPES,
+                 cond_dim: int = 32):
+        super().__init__()
 
         self.in_features = in_features
         self.hidden_dim = hidden_dim
@@ -283,31 +283,36 @@ class FactorioHGNN(nn.Module):
         self.attention_pool = GlobalAttention(hidden_dim)
         self.lstm = nn.LSTMCell(input_size=hidden_dim, hidden_size=lstm_hidden_dim)
 
+        # Action & item conditioning embeddings
+        self.act_embed = nn.Embedding(n_actions, cond_dim)
+        self.item_embed = nn.Embedding(n_items, cond_dim)
+
         self.action_head = nn.Sequential(
             nn.Linear(lstm_hidden_dim, lstm_hidden_dim // 2), nn.ReLU(),
             nn.Linear(lstm_hidden_dim // 2, n_actions)
         )
         self.item_head = nn.Sequential(
-            nn.Linear(lstm_hidden_dim, lstm_hidden_dim // 2), nn.ReLU(),
+            nn.Linear(lstm_hidden_dim + cond_dim, lstm_hidden_dim // 2), nn.ReLU(),
             nn.Linear(lstm_hidden_dim // 2, n_items)
         )
-        self.heatmap_head = nn.Sequential(
-            nn.Linear(lstm_hidden_dim, lstm_hidden_dim), nn.ReLU(),
-            nn.Linear(lstm_hidden_dim, 17 * 17)
-        )
         self.rotation_head = nn.Sequential(
-            nn.Linear(lstm_hidden_dim, lstm_hidden_dim // 2), nn.ReLU(),
+            nn.Linear(lstm_hidden_dim + 2 * cond_dim, lstm_hidden_dim // 2), nn.ReLU(),
             nn.Linear(lstm_hidden_dim // 2, 4)
         )
+        self.heatmap_head = nn.Sequential(
+            nn.Linear(lstm_hidden_dim + 2 * cond_dim, lstm_hidden_dim), nn.ReLU(),
+            nn.Linear(lstm_hidden_dim, 17 * 17)
+        )
 
-    def forward(self, x, H, hidden_state=None, mask=None):
+    def encode(self, x, H, hidden_state=None, mask=None):
         batch_size = x.shape[0] if x.dim() == 3 else 1
         device = x.device
 
         if hidden_state is None:
-            h_0 = torch.zeros(batch_size, self.lstm_hidden_dim, device=device)
-            c_0 = torch.zeros(batch_size, self.lstm_hidden_dim, device=device)
-            hidden_state = (h_0, c_0)
+            hidden_state = (
+                torch.zeros(batch_size, self.lstm_hidden_dim, device=device),
+                torch.zeros(batch_size, self.lstm_hidden_dim, device=device)
+            )
 
         if x.dim() == 2 and x.shape[0] == 0:
             g = torch.zeros(batch_size, self.hidden_dim, device=device)
@@ -315,18 +320,36 @@ class FactorioHGNN(nn.Module):
             x_emb = self.relu(self.hgc1(x, H))
             x_emb = self.relu(self.hgc2(x_emb, H))
             g = self.attention_pool(x_emb, mask=mask)
-            if g.dim() == 1: g = g.unsqueeze(0)
+            if g.dim() == 1:
+                g = g.unsqueeze(0)
 
         h_n, c_n = self.lstm(g, hidden_state)
-        next_hidden_state = (h_n, c_n)
+        return h_n, (h_n, c_n)
 
-        action_logits = self.action_head(h_n)
-        item_logits = self.item_head(h_n)
-        rotation_logits = self.rotation_head(h_n)
-        heatmap_logits = self.heatmap_head(h_n).view(batch_size, 17, 17)
+    def get_action_q(self, h_n):
+        return self.action_head(h_n)
 
-        if batch_size == 1:
-            heatmap_logits = heatmap_logits.squeeze(0)
+    def get_item_q(self, h_n, act_idx):
+        a_emb = self.act_embed(act_idx)
+        return self.item_head(torch.cat([h_n, a_emb], dim=-1))
 
-        return action_logits, item_logits, rotation_logits, heatmap_logits, next_hidden_state
+    def get_rot_and_map_q(self, h_n, act_idx, item_idx):
+        a_emb = self.act_embed(act_idx)
+        i_emb = self.item_embed(item_idx)
+        cond = torch.cat([h_n, a_emb, i_emb], dim=-1)
+        q_rot = self.rotation_head(cond)
+        q_map = self.heatmap_head(cond)  # (B, 289)
+        return q_rot, q_map
 
+    def forward(self, x, H, hidden_state=None, mask=None, act_idx=None, item_idx=None):
+        h_n, next_hidden = self.encode(x, H, hidden_state, mask)
+        q_act = self.get_action_q(h_n)
+
+        if act_idx is None:
+            act_idx = q_act.argmax(dim=-1)
+        q_item = self.get_item_q(h_n, act_idx)
+
+        if item_idx is None:
+            item_idx = q_item.argmax(dim=-1)
+        q_rot, q_map = self.get_rot_and_map_q(h_n, act_idx, item_idx)
+        return q_act, q_item, q_rot, q_map, next_hidden

@@ -23,7 +23,10 @@ from ActionMasking import get_action_masks
 import timeit
 import torch.multiprocessing as mp
 import glob
+import queue
+import csv
 
+STOP_TRAIN_FILE = ".stop_train"
 
 # Initialize config globally so helper functions have access
 cfg = Config()
@@ -71,12 +74,13 @@ class ReplayBuffer:
     def __init__(self, capacity):
         self.buffer = deque(maxlen=capacity)
 
-    def push(self, state, action, reward, next_state, done):
+    def push(self, state, action, reward, next_state, done, next_masks):
         """
-        state: (node_tensor, H_tensor)
+        state: (node_tensor, H_tensor, (h, c))
         action: (act_idx, item_idx, rot_idx, heatmap_idx)
+        next_masks: pack_masks(...) output for next_state (used to mask the DDQN target)
         """
-        self.buffer.append((state, action, reward, next_state, done))
+        self.buffer.append((state, action, reward, next_state, done, next_masks))
 
     def sample(self, batch_size):
         return random.sample(self.buffer, batch_size)
@@ -113,7 +117,8 @@ def select_action(model, node_feats, H, hidden_state, epsilon, device, masks):
     build_spatial_by_item = extra[0] if extra else {}
 
     with torch.no_grad():
-        q_act, q_item, q_rot, q_map, h_next = model(node_feats, H, hidden_state)
+        h_n, h_next = model.encode(node_feats, H, hidden_state)
+        q_act = model.get_action_q(h_n)
 
     if random.random() < epsilon:
         valid_actions = np.nonzero(act_mask)[0]
@@ -130,20 +135,21 @@ def select_action(model, node_feats, H, hidden_state, epsilon, device, masks):
         active_space_mask = build_spatial_by_item.get(item, space_mask[act]) if act == 3 else space_mask[act]
         valid_locs = np.nonzero(active_space_mask)[0]
         heatmap_idx = int(random.choice(valid_locs)) if len(valid_locs) > 0 else 0
-
         return act, item, rot, heatmap_idx, h_next
-    else:
-            masked_q_act = apply_mask_to_logits(q_act.view(-1), act_mask)
-            act = masked_q_act.argmax().item()
 
-            masked_q_item = apply_mask_to_logits(q_item.view(-1), item_mask[act])
-            item = masked_q_item.argmax().item()
+    # Greedy autoregressive selection with masking at each stage
+    act = apply_mask_to_logits(q_act.view(-1), act_mask).argmax().item()
+    act_t = torch.tensor([act], dtype=torch.long, device=device)
 
-            rot = q_rot.argmax().item()
+    q_item = model.get_item_q(h_n, act_t)
+    item = apply_mask_to_logits(q_item.view(-1), item_mask[act]).argmax().item()
+    item_t = torch.tensor([item], dtype=torch.long, device=device)
+
+    q_rot, q_map = model.get_rot_and_map_q(h_n, act_t, item_t)
+    rot = q_rot.view(-1).argmax().item()
 
     active_space_mask = build_spatial_by_item.get(item, space_mask[act]) if act == 3 else space_mask[act]
-    masked_q_map = apply_mask_to_logits(q_map.view(-1), active_space_mask)
-    heatmap_idx = masked_q_map.argmax().item()
+    heatmap_idx = apply_mask_to_logits(q_map.view(-1), active_space_mask).argmax().item()
 
     return act, item, rot, heatmap_idx, h_next
 
@@ -176,6 +182,28 @@ def dump_actor_state(actor_id, current_map, epsilon, step, episode_reward, total
             json.dump(state_dict, f)
     except Exception:
         pass
+
+
+def append_episode_metrics(actor_id, row):
+    """One CSV row per finished episode (per-actor file, so processes never write to the same file)."""
+    os.makedirs("metrics", exist_ok=True)
+    path = os.path.join("metrics", f"episodes_actor_{actor_id}.csv")
+    new_file = not os.path.exists(path)
+    if not new_file:
+        # If the columns changed (new metrics added), start a fresh file instead of appending misaligned rows
+        with open(path, newline="") as f:
+            header = next(csv.reader(f), [])
+        if header != list(row.keys()):
+            os.replace(path, path.replace(".csv", f"_old_{time.strftime('%Y%m%d_%H%M%S')}.csv"))
+            new_file = True
+    try:
+        with open(path, "a", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(row.keys()))
+            if new_file:
+                writer.writeheader()
+            writer.writerow(row)
+    except Exception as e:
+        print(f"[Actor {actor_id}] Could not write episode metrics: {e}")
 
 
 def _atomic_torch_save(obj, target_path):
@@ -250,7 +278,13 @@ def load_checkpoint(base_path, policy_net, target_net, optimizer, memory):
             policy_net.load_state_dict(checkpoint['policy_net'])
             target_net.load_state_dict(checkpoint['target_net'])
             optimizer.load_state_dict(checkpoint['optimizer'])
-            memory.buffer = checkpoint['memory']
+            # Drop transitions from older checkpoints that were stored without next_masks (5-tuples).
+            # Mixing 5- and 6-tuples makes zip(*transitions) in the learner fail.
+            old_buf = checkpoint['memory']
+            memory.buffer.clear()
+            memory.buffer.extend(t for t in old_buf if len(t) == 6)
+            if len(memory.buffer) < len(old_buf):
+                print(f"Dropped {len(old_buf) - len(memory.buffer)} old-format transitions without next_masks.")
             print(f"Successfully loaded checkpoint: {path}")
             return checkpoint.get('total_steps_ingested', 0), checkpoint.get('updates_done', 0)
         except Exception as e:
@@ -275,11 +309,21 @@ class MapScheduler:
 
         return self.queue.pop()
 
-STOP_TRAIN_FILE = ".stop_train"
+
 
 def should_stop():
     """Checks if the Streamlit UI requested a graceful stop."""
     return os.path.exists(STOP_TRAIN_FILE)
+
+def pack_masks(masks):
+    act_mask, item_mask, space_mask, *extra = masks
+    build_spatial = extra[0] if extra else {}
+    return (
+        np.asarray(act_mask, dtype=np.bool_),
+        np.asarray(item_mask, dtype=np.bool_),
+        np.asarray(space_mask, dtype=np.bool_),
+        {int(k): np.asarray(v, dtype=np.bool_) for k, v in build_spatial.items()}
+    )
 
 # 1. THE ACTOR LOOP (Runs in multiple processes)
 # Replace actor_loop and learner_loop in train_dqn.py (Lines 268-595)
@@ -328,6 +372,8 @@ def actor_loop(actor_id, shared_policy, exp_queue, device, cfg, initial_steps=0)
                 local_policy.load_state_dict(shared_policy.state_dict())
 
                 valid_items = []
+                t = 0
+                epsilon = max(cfg.EPSILON_END, cfg.EPSILON_START - (cfg.EPSILON_START - cfg.EPSILON_END) * (actor_steps / cfg.EPSILON_DECAY))
 
                 for t in range(cfg.MAX_TIMESTEPS):
                     if should_stop():
@@ -407,12 +453,25 @@ def actor_loop(actor_id, shared_policy, exp_queue, device, cfg, initial_steps=0)
                         nh_cpu = (next_hidden[0].detach().cpu(), next_hidden[1].detach().cpu())
                         action_tuple = (act, item, rot, map_idx)
 
+                        #this *should* store the masks and append them to the buffer such
+                        #that get zero extra mask calls
+                        next_masks = get_action_masks(
+                            entities=actor.env._last_raw_entities,
+                            player_info=actor.env._last_raw_player,
+                            inventory={i.get('name'): i.get('count', 0) for i in
+                                       actor.env._last_raw_player.get('inventory', [])},
+                            available_items=valid_items,
+                            bounds=actor.env.current_bounds,
+                            patches=patches,
+                            move_state=actor.env.move_state
+                        )
+
                         local_buffer.append((
                             (s_nodes_cpu, s_H_cpu, h_cpu),
                             action_tuple,
                             reward,
                             (ns_nodes_cpu, ns_H_cpu, nh_cpu),
-                            done
+                            done,pack_masks(next_masks)
                         ))
 
                         if len(local_buffer) >= cfg.CHUNK_SIZE:
@@ -447,6 +506,26 @@ def actor_loop(actor_id, shared_policy, exp_queue, device, cfg, initial_steps=0)
 
                 if len(local_buffer) > 0:
                     exp_queue.put(local_buffer)
+
+                # Unshaped task metrics: these (not the shaped return) are what RQ1 variants are compared on
+                metrics = actor.env.task_metrics()
+                append_episode_metrics(actor_id, {
+                    "experiment": getattr(cfg, "EXPERIMENT_NAME", "default"),
+                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "actor_id": actor_id,
+                    "episode": episodes_completed + 1,
+                    "map": target_save,
+                    "steps": t + 1,
+                    "total_actor_steps": actor_steps,
+                    "epsilon": round(epsilon, 4),
+                    "episode_reward": round(episode_reward, 4),
+                    **metrics,
+                })
+                print(f"[Actor {actor_id}] Episode {episodes_completed + 1} done: reward={episode_reward:.2f}, "
+                      f"working={metrics['working_machines_final']}, edges={metrics['functional_edges_final']}, "
+                      f"production={metrics['production_weighted']}, failed={metrics['failed_action_rate']:.2%}, "
+                      f"ticks/step={metrics['ticks_per_step_mean']} (min {metrics['ticks_per_step_min']}, "
+                      f"max {metrics['ticks_per_step_max']})\n    top failures: {metrics['top_failure_reasons']}")
 
                 episodes_completed += 1
                 dump_actor_state(actor_id, target_save, epsilon, 0, 0.0, actor_steps, 0.0,
@@ -513,12 +592,14 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
             while not exp_queue.empty() and chunks_unrolled < max_chunks_per_step:
                 try:
                     chunk = exp_queue.get_nowait()
-                    for transition in chunk:
-                        memory.push(*transition)
-                        total_steps_ingested += 1
-                    chunks_unrolled += 1
-                except Exception:
+                except queue.Empty:
                     break
+                # Deliberately NOT inside the try: a malformed transition must crash loudly,
+                # not silently drop the chunk.
+                for transition in chunk:
+                    memory.push(*transition)
+                    total_steps_ingested += 1
+                chunks_unrolled += 1
 
             if exp_queue.empty() and not any(p.is_alive() for p in actor_processes):
                 print("\n[Learner] All actors have finished their episodes and queue is drained. Finishing training...")
@@ -526,7 +607,7 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
 
             if len(memory) >= cfg.MIN_BUFFER_SIZE:
                 transitions = memory.sample(cfg.BATCH_SIZE)
-                batch_state, batch_action, batch_reward, batch_next_state, batch_done = zip(*transitions)
+                batch_state, batch_action, batch_reward, batch_next_state, batch_done, batch_next_masks = zip(*transitions)
 
                 max_nodes = max(state[0].shape[0] for state in batch_state)
                 max_edges = max(state[1].shape[1] for state in batch_state)
@@ -569,25 +650,53 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
 
                 batch_arange = torch.arange(cfg.BATCH_SIZE, device=device)
 
-                # Forward pass with stored LSTM hidden states
+                actions_t = torch.tensor(batch_action, dtype=torch.long, device=device)
+                act_idx, item_idx, rot_idx, map_idx = actions_t[:, 0], actions_t[:, 1], actions_t[:, 2], actions_t[:, 3]
+
+                # 1. Online Q-values conditioned on the action/item that was ACTUALLY taken.
+                #    (Without act_idx/item_idx, forward() conditions the item/rot/map heads on its own
+                #    argmax, so q_item_v[taken_item] would be evaluated under the wrong action.)
                 q_act_v, q_item_v, q_rot_v, q_map_v, _ = policy_net(
-                    batched_s_nodes, batched_s_H, (batched_h, batched_c), mask=node_masks
+                    batched_s_nodes, batched_s_H, (batched_h, batched_c),
+                    mask=node_masks, act_idx=act_idx, item_idx=item_idx
                 )
 
-                # Double DQN Target Calculation
+                # 2. Masked Double DQN target
                 with torch.no_grad():
-                    # 1. Online policy_net selects greedy next actions
-                    p_nq_act, p_nq_item, p_nq_rot, p_nq_map, _ = policy_net(
+                    p_nh, _ = policy_net.encode(
                         batched_ns_nodes, batched_ns_H, (batched_nh, batched_nc), mask=next_node_masks
                     )
-                    next_act_idx = p_nq_act.argmax(dim=1)
-                    next_item_idx = p_nq_item.argmax(dim=1)
-                    next_rot_idx = p_nq_rot.argmax(dim=1)
-                    next_map_idx = p_nq_map.view(cfg.BATCH_SIZE, -1).argmax(dim=1)
 
-                    # 2. Target network evaluates the actions selected by policy_net
+                    next_act_masks = torch.as_tensor(np.stack([m[0] for m in batch_next_masks]), dtype=torch.bool, device=device)
+                    all_item_masks = torch.as_tensor(np.stack([m[1] for m in batch_next_masks]), dtype=torch.bool, device=device)
+                    all_space_masks = torch.as_tensor(np.stack([m[2] for m in batch_next_masks]), dtype=torch.bool, device=device)
+
+                    # Guard against all-False rows so argmax always lands on a legal index
+                    next_act_masks[~next_act_masks.any(dim=1), 0] = True
+                    next_act_idx = policy_net.get_action_q(p_nh).masked_fill(~next_act_masks, -1e9).argmax(dim=1)
+
+                    next_item_masks = all_item_masks[batch_arange, next_act_idx]
+                    next_item_masks[~next_item_masks.any(dim=1), 0] = True
+                    next_item_idx = policy_net.get_item_q(p_nh, next_act_idx).masked_fill(~next_item_masks, -1e9).argmax(dim=1)
+
+                    # Spatial mask: per-action default, overridden by the per-item mask for BUILD rows
+                    next_space_masks = all_space_masks[batch_arange, next_act_idx]
+                    build_rows = (next_act_idx == 3).nonzero(as_tuple=True)[0]
+                    if build_rows.numel() > 0:
+                        for row, it in zip(build_rows.tolist(), next_item_idx[build_rows].tolist()):
+                            custom = batch_next_masks[row][3].get(it)
+                            if custom is not None:
+                                next_space_masks[row] = torch.as_tensor(custom, dtype=torch.bool, device=device)
+                    next_space_masks[~next_space_masks.any(dim=1), 0] = True
+
+                    p_nq_rot, p_nq_map = policy_net.get_rot_and_map_q(p_nh, next_act_idx, next_item_idx)
+                    next_rot_idx = p_nq_rot.argmax(dim=1)
+                    next_map_idx = p_nq_map.view(cfg.BATCH_SIZE, -1).masked_fill(~next_space_masks, -1e9).argmax(dim=1)
+
+                    # Target net evaluates the policy net's (masked) choices, conditioned on the same act/item
                     nq_act, nq_item, nq_rot, nq_map, _ = target_net(
-                        batched_ns_nodes, batched_ns_H, (batched_nh, batched_nc), mask=next_node_masks
+                        batched_ns_nodes, batched_ns_H, (batched_nh, batched_nc),
+                        mask=next_node_masks, act_idx=next_act_idx, item_idx=next_item_idx
                     )
 
                     next_uses_item = ((next_act_idx == 2) | (next_act_idx == 3) | (next_act_idx == 4) | (next_act_idx == 6)).float()
@@ -599,15 +708,13 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
                     max_nq_rot = nq_rot[batch_arange, next_rot_idx] * next_uses_rot
                     max_nq_map = nq_map.view(cfg.BATCH_SIZE, -1)[batch_arange, next_map_idx] * next_uses_map
 
+                    # Branching-style target: mean over the heads the next action actually uses
                     active_heads = 1.0 + next_uses_item + next_uses_rot + next_uses_map
                     max_q = (max_nq_act + max_nq_item + max_nq_rot + max_nq_map) / active_heads
 
                     r_tensor = torch.tensor(batch_reward, dtype=torch.float32, device=device)
                     d_tensor = torch.tensor(batch_done, dtype=torch.float32, device=device)
                     target_vals = r_tensor + cfg.GAMMA * max_q * (1.0 - d_tensor)
-
-                actions_t = torch.tensor(batch_action, dtype=torch.long, device=device)
-                act_idx, item_idx, rot_idx, map_idx = actions_t[:, 0], actions_t[:, 1], actions_t[:, 2], actions_t[:, 3]
 
                 chosen_q_act = q_act_v[batch_arange, act_idx]
                 chosen_q_item = q_item_v[batch_arange, item_idx]
@@ -618,10 +725,14 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
                 uses_rot = (act_idx == 3).float()
                 uses_map = (act_idx != 2).float()
 
+                # 3. Masked losses normalised by the number of rows that use each head, not BATCH_SIZE
+                def masked_mean(per_row, used):
+                    return (per_row * used).sum() / used.sum().clamp(min=1.0)
+
                 loss_act = nn.functional.smooth_l1_loss(chosen_q_act, target_vals)
-                loss_item = (nn.functional.smooth_l1_loss(chosen_q_item, target_vals, reduction='none') * uses_item).mean()
-                loss_rot = (nn.functional.smooth_l1_loss(chosen_q_rot, target_vals, reduction='none') * uses_rot).mean()
-                loss_map = (nn.functional.smooth_l1_loss(chosen_q_map, target_vals, reduction='none') * uses_map).mean()
+                loss_item = masked_mean(nn.functional.smooth_l1_loss(chosen_q_item, target_vals, reduction='none'), uses_item)
+                loss_rot = masked_mean(nn.functional.smooth_l1_loss(chosen_q_rot, target_vals, reduction='none'), uses_rot)
+                loss_map = masked_mean(nn.functional.smooth_l1_loss(chosen_q_map, target_vals, reduction='none'), uses_map)
 
                 loss = loss_act + loss_item + loss_rot + loss_map
 

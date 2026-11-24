@@ -163,41 +163,53 @@ class Rcon_reciever:
     def give(self, itemIndex: int, amount: int) -> None:
         self._send_command_with_retry(f"/give {itemIndex} {amount}")
 
-    def craft(self, itemIndex: int, amount: int) -> None:
-        self._send_command_with_retry(f"/craft {itemIndex} {amount}")
+    # All action methods return the server's reply. control.lua prints "OK: ..." or "ERROR: ..."
+    # via rcon.print, so the caller can tell whether the action actually did something.
+    # (Before, these returned None and Lua only used game.print, which never reaches RCON.)
+    OUT_OF_REACH = "ERROR: target out of reach"
 
-    def mine(self, x: float, y: float) -> None:
-        if self.distanceCheck(x, y):
-            self._send_command_with_retry(f"/mine {x} {y} ")
-
-    def insert(self,x: float, y: float, itemIndex: int, amount: int) -> None:
-        if self.distanceCheck(x, y):
-            self._send_command_with_retry(f"/insert_into {x} {y} {itemIndex} {amount}")
-
-    def take(self,x: float, y: float) -> None:
-        if self.distanceCheck(x, y):
-            self._send_command_with_retry(f"/take {x} {y} ")
-
-    def change_recipe(self,x: float, y: float, itemIndex: int) -> None:
-        if self.distanceCheck(x, y):
-            self._send_command_with_retry(f"/c_recipe {x} {y} {itemIndex} ")
-
-    def build(self, x: float, y: float, buildingIndex: int, rotation: int) -> bool:
-        # 1. check distance
+    def _action(self, x: float, y: float, command: str) -> str:
         if not self.distanceCheck(x, y):
-            if RunConfig.Config.VERBOSE:
-                print(f"Build failed: Target ({x}, {y}) is too far away.")
-            return False
+            return self.OUT_OF_REACH
+        return self._send_command_with_retry(command) or ""
 
-        message = self._send_command_with_retry(f"/build {x} {y} {buildingIndex} {rotation} ")
+    def craft(self, itemIndex: int, amount: int) -> str:
+        return self._send_command_with_retry(f"/craft {itemIndex} {amount}") or ""
 
-        # 3. ONLY receive if we actually sent the command
-        if "ERROR" or "FAILED" in message:
-            if RunConfig.Config.VERBOSE:
-                print(f"Build Error from server: {message}")
-            return False
-        else:
-            return True
+    def mine(self, x: float, y: float) -> str:
+        return self._action(x, y, f"/mine {x} {y} ")
+
+    def insert(self, x: float, y: float, itemIndex: int, amount: int) -> str:
+        return self._action(x, y, f"/insert_into {x} {y} {itemIndex} {amount}")
+
+    def take(self, x: float, y: float) -> str:
+        return self._action(x, y, f"/take {x} {y} ")
+
+    def change_recipe(self, x: float, y: float, itemIndex: int) -> str:
+        return self._action(x, y, f"/c_recipe {x} {y} {itemIndex} ")
+
+    def build(self, x: float, y: float, buildingIndex: int, rotation: int) -> str:
+        message = self._action(x, y, f"/build {x} {y} {buildingIndex} {rotation} ")
+        # BUG FIX: was `if "ERROR" or "FAILED" in message:` which is always True
+        # ("ERROR" is a non-empty string), so every successful build was reported as failed.
+        if "ERROR" in message and RunConfig.Config.VERBOSE:
+            print(f"Build Error from server: {message}")
+        return message
+
+    # ---- game-time control (see /tick_mode, /advance in control.lua) ----
+    def set_tick_mode(self, ticks_per_step: int) -> str:
+        return self._send_command_with_retry(f"/tick_mode {int(ticks_per_step)}") or ""
+
+    def advance_ticks(self, n: int, timeout: float = 5.0) -> bool:
+        """Run exactly n game ticks and block until they are done."""
+        self._send_command_with_retry(f"/advance {int(n)}")
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            left = (self._send_command_with_retry("/ticks_left") or "").strip()
+            if left.isdigit() and int(left) == 0:
+                return True
+            time.sleep(0.001)
+        return False
 
     def distanceCheck(self, x2: float, y2: float) -> bool:
         # We generally expect self._rcon to be set, but if it's broken,
