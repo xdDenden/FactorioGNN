@@ -814,24 +814,31 @@ def build_sequence_batch(seqs, cfg, device):
             valid[i, p] = True
             flat.append((i, p, sq["nodes"][j], sq["H"][j]))
 
+    # Padded into one (graphs, max nodes, ...) batch ON THE DEVICE: only the non-zero entries (pack_sparse) are
+    # copied over. Building the padded tensors on the CPU and copying them meant ~300 MB per update for a big
+    # factory (and a CPU fill of the same size); a GPU with its own memory has to pull that over PCIe.
     G = len(flat)
-    max_n = max(f[2][0] for f in flat)
+    n_nodes = torch.tensor([f[2][0] for f in flat])
+    max_n = int(n_nodes.max())
     max_e = max(f[3][1] for f in flat)
     feat = flat[0][2][1]
-    X = torch.zeros(G, max_n, feat)
-    Hb = torch.zeros(G, max_n, max_e)
-    node_mask = torch.zeros(G, max_n, dtype=torch.bool)
+    xg, xi, xv, hg, hi = [], [], [], [], []
     for g, (_, _, nodes, H) in enumerate(flat):  # both pack_sparse()
-        unpack_into(X[g], nodes)
-        unpack_into(Hb[g], H)
-        node_mask[g, :nodes[0]] = True
+        xg.append(torch.full((len(nodes[2]),), g)); xi.append(nodes[2]); xv.append(nodes[3])
+        hg.append(torch.full((len(H[2]),), g)); hi.append(H[2])
+    xi, hi = torch.cat(xi).long().to(device), torch.cat(hi).long().to(device)
+    X = torch.zeros(G, max_n, feat, device=device)
+    X[torch.cat(xg).to(device), xi[:, 0], xi[:, 1]] = torch.cat(xv).to(device).float()
+    Hb = torch.zeros(G, max_n, max_e, device=device)
+    Hb[torch.cat(hg).to(device), hi[:, 0], hi[:, 1]] = 1.0
+    node_mask = torch.arange(max_n, device=device).unsqueeze(0) < n_nodes.to(device).unsqueeze(1)
 
     return {
         "S": S, "T": T, "offsets": offsets,
         "valid": valid.to(device),
         "flat_i": torch.tensor([f[0] for f in flat], device=device),
         "flat_p": torch.tensor([f[1] for f in flat], device=device),
-        "X": X.to(device), "H": Hb.to(device), "node_mask": node_mask.to(device),
+        "X": X, "H": Hb, "node_mask": node_mask,
         "h0": torch.cat([sq["h0"].view(1, -1) for sq in seqs]).to(device),
         "c0": torch.cat([sq["c0"].view(1, -1) for sq in seqs]).to(device),
     }
@@ -875,7 +882,6 @@ def masked_greedy_value(policy_net, target_net, p_h, t_h, masks, device):
     ar = torch.arange(R, device=device)
     act_m = torch.as_tensor(np.stack([m[0] for m in masks]), dtype=torch.bool, device=device)
     item_m_all = torch.as_tensor(np.stack([m[1] for m in masks]), dtype=torch.bool, device=device)
-    space_m_all = torch.as_tensor(np.stack([m[2] for m in masks]), dtype=torch.bool, device=device)
 
     # Guard against all-False rows so argmax always lands on a legal index
     act_m[~act_m.any(dim=1), 7] = True  # wait is always legal
@@ -886,12 +892,10 @@ def masked_greedy_value(policy_net, target_net, p_h, t_h, masks, device):
     next_item = policy_net.get_item_q(p_h, next_act).masked_fill(~item_m, -1e9).argmax(dim=1)
 
     # Cells: per-action default, overridden by the item-specific mask (build placement, insert targets)
-    space_m = space_m_all[ar, next_act]
+    # (built on the CPU and copied once: a copy per row was ~120 tiny transfers per update)
     na, ni = next_act.tolist(), next_item.tolist()
-    for r in range(R):
-        custom = masks[r][3].get((na[r], ni[r]))
-        if custom is not None:
-            space_m[r] = torch.as_tensor(custom, dtype=torch.bool, device=device)
+    space_m = torch.as_tensor(np.stack([masks[r][3].get((na[r], ni[r]), masks[r][2][na[r]]) for r in range(R)]),
+                              dtype=torch.bool, device=device)
     space_m[~space_m.any(dim=1), 0] = True
 
     p_rot, p_map = policy_net.get_rot_and_map_q(p_h, next_act, next_item)
@@ -1157,6 +1161,14 @@ def main():
         gpu_device = torch.device("cpu")
 
     print(f"Master process starting. Learner on: {gpu_device}, Actors on: {cpu_device}")
+    if gpu_device.type == "cpu":
+        # On Windows/Linux, `pip install torch` gives a CPU-only build unless the CUDA index is used, so an NVIDIA
+        # card sits idle and the learner runs several times slower (no error, just slow).
+        build = f"CUDA {torch.version.cuda}" if torch.version.cuda else "CPU-only build"
+        print("\n" + "!" * 100 + f"\n!! The learner is running on the CPU (torch {torch.__version__}, {build}).\n"
+              "!! With an NVIDIA GPU install a CUDA build, e.g.:\n"
+              "!!   pip install --force-reinstall torch --index-url https://download.pytorch.org/whl/cu128\n"
+              "!! and check:  python -c \"import torch; print(torch.cuda.is_available())\"\n" + "!" * 100 + "\n")
 
     shared_policy_net = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM).to(cpu_device)
     shared_policy_net.share_memory()

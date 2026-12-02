@@ -1,0 +1,136 @@
+"""
+Completely Claude generated!!
+Not my own work!!!
+Learner speed benchmark: times one gradient update part by part, without Factorio or actors.
+
+    python tools/bench_learner.py                       # synthetic replay, small + large factory
+    python tools/bench_learner.py --replay autosave.pth # real sequences from a checkpoint (needs 'memory')
+    python tools/bench_learner.py --device cpu          # force a device
+
+Run it on each machine and compare the tables: it shows whether the time goes into the CPU (Python, batch
+building), the copy to the GPU, or the GPU itself.
+"""
+import argparse, os, platform, random, sys, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import numpy as np
+import torch
+import train_dqn as T
+from FactorioHGNN import FactorioHGNN, FEATURE_DIM
+from RunConfig import Config
+from mappings import ID_TO_ITEM
+N_ITEMS = len(ID_TO_ITEM)
+
+
+def sync(dev):
+    if dev.type == "cuda":
+        torch.cuda.synchronize()
+    elif dev.type == "mps":
+        torch.mps.synchronize()
+
+
+def synthetic_seqs(count, nodes, edges, cfg, rng):
+    """Sequences shaped like the real ones (one-hot node features, few hyperedges per node, real mask layout)."""
+    L = cfg.BURN_IN + cfg.SEQ_LEN + cfg.N_STEP
+    out = []
+    for _ in range(count):
+        st_nodes, st_H, st_masks = [], [], []
+        for _ in range(L):
+            n = max(2, int(nodes * rng.uniform(0.8, 1.0)))
+            e = max(2, int(edges * rng.uniform(0.8, 1.0)))
+            x = torch.zeros(n, FEATURE_DIM)
+            x[:, :8] = torch.rand(n, 8)
+            for k in range(4):
+                x[torch.arange(n), 8 + torch.randint(0, FEATURE_DIM - 8, (n,))] = 1.0
+            H = torch.zeros(n, e, dtype=torch.bool)
+            H[torch.arange(n), torch.randint(0, e, (n,))] = True            # grid cell
+            for _ in range(3):
+                H[torch.randint(0, n, (n,)), torch.randint(0, e, (n,))] = True  # functional edges
+            am = np.ones(8, bool); im = rng.random((8, N_ITEMS)) < 0.3; sm = rng.random((8, 289)) < 0.5
+            isp = {(3, int(i)): rng.random(289) < 0.2 for i in rng.choice(N_ITEMS, 12, replace=False)}
+            isp.update({(4, int(i)): rng.random(289) < 0.05 for i in rng.choice(N_ITEMS, 8, replace=False)})
+            irot = {int(i): rng.random((4, 289)) < 0.2 for i in list(k[1] for k in isp if k[0] == 3)[:4]}
+            st_nodes.append(T.pack_sparse(x.half()))
+            st_H.append(T.pack_H(H))
+            st_masks.append(T.pack_masks((am, im, sm, isp, irot)))
+        acts = []
+        for _ in range(L):
+            a = int(rng.integers(0, 8))
+            acts.append((a, int(rng.integers(0, N_ITEMS)), int(rng.integers(0, 4)), int(rng.integers(0, 289))))
+        out.append({"v": T.SEQ_FORMAT_VERSION, "nodes": st_nodes, "H": st_H, "masks": st_masks,
+                    "actions": torch.tensor(acts), "rewards": torch.rand(L) * 0.1,
+                    "h0": torch.zeros(1, cfg.LSTM_HIDDEN_DIM), "c0": torch.zeros(1, cfg.LSTM_HIDDEN_DIM),
+                    "burn_in": cfg.BURN_IN, "train_len": cfg.SEQ_LEN})
+    return out
+
+
+def timed_update(policy, target, opt, seqs, cfg, dev, parts):
+    """Times batch building and the unroll on their own, then a full train_dqn.sequence_update; the rest of the
+    update (targets, masked greedy value, losses, backward, optimizer step) is the difference."""
+    t = time.perf_counter
+    sync(dev); t0 = t()
+    batch = T.build_sequence_batch(seqs, cfg, dev)
+    sync(dev); t1 = t()
+    with torch.no_grad():
+        T.unroll(policy, batch, cfg.BURN_IN)
+        T.unroll(target, batch, cfg.BURN_IN)
+    sync(dev); t2 = t()
+    T.sequence_update(policy, target, opt, seqs, cfg, dev)
+    sync(dev); t3 = t()
+    build, unroll, full = t1 - t0, t2 - t1, t3 - t2
+    parts["build batch (CPU + copy to device)"].append(build)
+    parts["graph encoder + LSTM unroll (x2 nets)"].append(unroll)
+    parts["targets, losses, backward, step"].append(max(0.0, full - build - unroll))
+    parts["TOTAL per update"].append(full)
+    return batch
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--replay", help="checkpoint with a replay buffer (autosave.pth)")
+    ap.add_argument("--device", help="cuda / mps / cpu (default: what training would use)")
+    ap.add_argument("--updates", type=int, default=30)
+    args = ap.parse_args()
+
+    cfg = Config()
+    if args.device:
+        dev = torch.device(args.device)
+    else:
+        dev = torch.device("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
+    print(f"python {platform.python_version()} | torch {torch.__version__} | {platform.system()} {platform.machine()} | "
+          f"cpu threads {torch.get_num_threads()} | device {dev}"
+          + (f" ({torch.cuda.get_device_name(0)}, CUDA {torch.version.cuda})" if dev.type == "cuda" else ""))
+    if dev.type == "cpu" and not args.device:
+        print(f"!! No GPU in use (torch {torch.__version__}, {'CUDA ' + torch.version.cuda if torch.version.cuda else 'CPU-only build'}). "
+              "With an NVIDIA card this PyTorch can't use it and training runs on the CPU.")
+    seqs_per_batch = max(1, cfg.BATCH_SIZE // cfg.SEQ_LEN)
+    rng = np.random.default_rng(0); random.seed(0); torch.manual_seed(0)
+
+    if args.replay:
+        buf = list(torch.load(args.replay, weights_only=False)["memory"])
+        buf = [s for s in buf if isinstance(s, dict) and s.get("v") == T.SEQ_FORMAT_VERSION]
+        cases = [(f"replay {os.path.basename(args.replay)} ({len(buf)} sequences)", buf)]
+    else:
+        cases = [("small factory (40 nodes x 80 hyperedges)", synthetic_seqs(24, 40, 80, cfg, rng)),
+                 ("large factory (250 nodes x 1200 hyperedges)", synthetic_seqs(24, 250, 1200, cfg, rng))]
+
+    for name, buf in cases:
+        policy = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM).to(dev)
+        target = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM).to(dev)
+        target.load_state_dict(policy.state_dict())
+        opt = torch.optim.Adam(policy.parameters(), lr=cfg.LR)
+        parts = {k: [] for k in ("build batch (CPU + copy to device)", "graph encoder + LSTM unroll (x2 nets)",
+                                 "targets, losses, backward, step", "TOTAL per update")}
+        for i in range(args.updates + 3):
+            b = timed_update(policy, target, opt, random.sample(buf, min(seqs_per_batch, len(buf))), cfg, dev, parts)
+            if i < 3:  # warm-up (kernel compilation, allocator)
+                for v in parts.values():
+                    v.clear()
+        mb = (b["X"].numel() + b["H"].numel()) * 4 / 1e6
+        print(f"\n{name}: {seqs_per_batch} sequences/update, padded batch {tuple(b['H'].shape)} = {mb:.0f} MB on {dev}")
+        for k, v in parts.items():
+            print(f"  {k:38s} {1000 * np.median(v):8.1f} ms")
+        print(f"  -> {1 / np.median(parts['TOTAL per update']):.2f} updates/s")
+
+
+if __name__ == "__main__":
+    main()
