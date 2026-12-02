@@ -47,6 +47,8 @@ def translateGNNtoFactorio(x, y, action, item, rotation, receiver, verbose) -> s
                 reply = receiver.take(x, y)
             case 6:  # change_recipe
                 reply = receiver.change_recipe(x, y, item) if item else "ERROR: no recipe specified"
+            case 7:  # wait: no command, the env just advances game time
+                pass
             case _:
                 pass  # No-op for unknown
 

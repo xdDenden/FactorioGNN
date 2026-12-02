@@ -5,6 +5,7 @@ from typing import List, Dict, Any, Optional
 import logging as logger
 
 import factorio_rcon
+import numpy as np
 from typing import TypedDict, Any, List
 
 import RunConfig
@@ -195,6 +196,23 @@ class Rcon_reciever:
         if "ERROR" in message and RunConfig.Config.VERBOSE:
             print(f"Build Error from server: {message}")
         return message
+
+    def placeable(self, x0: int, y0: int, item_ids, grid: int = 17) -> Dict[int, Any]:
+        """
+        {item_id: bool array [rotations, grid*grid]}: where the game would accept each building, with exactly
+        the same check /build uses. 1 rotation for square buildings, 4 where the rotation changes the footprint.
+        """
+        if not item_ids:
+            return {}
+        reply = self._send_command_with_retry(f"/placeable {int(x0)} {int(y0)} " + " ".join(str(int(i)) for i in item_ids))
+        result = {}
+        for part in (reply or "").split():
+            item, *rotations = part.split(":")
+            rows = [np.unpackbits(np.frombuffer(bytes.fromhex(h), dtype=np.uint8))[:grid * grid] for h in rotations]
+            result[int(item)] = np.stack(rows).astype(bool)
+        if set(result) != {int(i) for i in item_ids}:
+            raise ValueError(f"unexpected /placeable reply: {str(reply)[:80]}")
+        return result
 
     # ---- game-time control (see /tick_mode, /advance in control.lua) ----
     def set_tick_mode(self, ticks_per_step: int) -> str:

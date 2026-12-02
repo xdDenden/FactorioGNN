@@ -24,7 +24,8 @@ N_ACTIONS = max(ACTION_MAP.values()) + 1
 N_ROTATIONS = 4 + 1
 
 # Feature Dimension
-N_CONTINUOUS_FEATURES = 5
+# x, y, energy, is_crafting, log products_finished, log fuel, log input, log output
+N_CONTINUOUS_FEATURES = 8
 FEATURE_DIM = (
         N_CONTINUOUS_FEATURES +
         N_MACHINE_TYPES +
@@ -124,6 +125,10 @@ def preprocess_features_for_gnn(feature_list: List[Dict[str, Any]],
         output_tensor[i, 3] = float(features.get('is_crafting') or 0.0)
         # Point 3: Changed to Log10 for better scaling
         output_tensor[i, 4] = math.log10(1.0 + float(features.get('products_finished') or 0.0))
+        # Machine contents: without these the agent cannot tell an empty furnace from a full one
+        output_tensor[i, 5] = math.log10(1.0 + float(features.get('fuel_count') or 0.0))
+        output_tensor[i, 6] = math.log10(1.0 + float(features.get('input_count') or 0.0))
+        output_tensor[i, 7] = math.log10(1.0 + float(features.get('output_count') or 0.0))
 
         # One-Hot Encoding - Point 3: Use last index as default "N/A"
         current_idx = N_CONTINUOUS_FEATURES
@@ -188,6 +193,12 @@ class HypergraphConv(nn.Module):
     """
     Hypergraph convolution layer using O(N*E) elementwise degree normalization
     instead of dense diagonal matrix multiplications.
+
+    out = (average over the node's hyperedges) @ weight + x @ self_weight
+
+    The second term is a skip connection. Without it, nodes that share exactly the same hyperedges
+    (e.g. two unconnected furnaces in one grid square) got identical embeddings, so nothing downstream
+    could tell an empty furnace from a full one. It is part of every RQ1 variant on purpose.
     """
 
     def __init__(self, in_features, out_features):
@@ -196,8 +207,13 @@ class HypergraphConv(nn.Module):
         self.out_features = out_features
         self.weight = nn.Parameter(torch.FloatTensor(in_features, out_features))
         nn.init.xavier_uniform_(self.weight)
+        self.self_weight = nn.Parameter(torch.FloatTensor(in_features, out_features))
+        nn.init.xavier_uniform_(self.self_weight)
 
     def forward(self, x, H):
+        return self._aggregate(x, H) + x @ self.self_weight
+
+    def _aggregate(self, x, H):
         if H.dim() == 2:
             # Single instance case
             N, E = H.shape
@@ -317,14 +333,24 @@ class FactorioHGNN(nn.Module):
         if x.dim() == 2 and x.shape[0] == 0:
             g = torch.zeros(batch_size, self.hidden_dim, device=device)
         else:
-            x_emb = self.relu(self.hgc1(x, H))
-            x_emb = self.relu(self.hgc2(x_emb, H))
-            g = self.attention_pool(x_emb, mask=mask)
-            if g.dim() == 1:
-                g = g.unsqueeze(0)
+            g = self.embed_graphs(x, H, mask=mask)
 
         h_n, c_n = self.lstm(g, hidden_state)
         return h_n, (h_n, c_n)
+
+    def embed_graphs(self, x, H, mask=None):
+        """
+        The non-recurrent part: node features + incidence matrix -> one pooled vector per graph.
+        x: (N, F) or (B, N, F), H: (N, E) or (B, N, E), mask: (B, N) for padded batches.
+        The sequence learner embeds every graph of every sequence in ONE batched call with this,
+        then runs only the LSTM step by step.
+        """
+        x_emb = self.relu(self.hgc1(x, H))
+        x_emb = self.relu(self.hgc2(x_emb, H))
+        g = self.attention_pool(x_emb, mask=mask)
+        if g.dim() == 1:
+            g = g.unsqueeze(0)
+        return g
 
     def get_action_q(self, h_n):
         return self.action_head(h_n)

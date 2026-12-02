@@ -25,6 +25,7 @@ import torch.multiprocessing as mp
 import glob
 import queue
 import csv
+import re
 
 STOP_TRAIN_FILE = ".stop_train"
 
@@ -70,23 +71,154 @@ class TimingTracker:
         print("="*70 + "\n")
 
 
-class ReplayBuffer:
-    def __init__(self, capacity):
-        self.buffer = deque(maxlen=capacity)
+SEQ_FORMAT_VERSION = 4  # 4: sparse H + working-edge reward; 3: rotation masks + new reward; bump when the stored sequence layout changes (old checkpoints' buffers get dropped)
 
-    def push(self, state, action, reward, next_state, done, next_masks):
-        """
-        state: (node_tensor, H_tensor, (h, c))
-        action: (act_idx, item_idx, rot_idx, heatmap_idx)
-        next_masks: pack_masks(...) output for next_state (used to mask the DDQN target)
-        """
-        self.buffer.append((state, action, reward, next_state, done, next_masks))
+# Which Q-heads an action uses (craft has no target cell, wait has no item/target)
+ITEM_ACTIONS = (2, 3, 4, 6)   # craft, build, insert_into, change_recipe
+NO_MAP_ACTIONS = (2, 7)       # craft, wait
+BUILD_ACTION = 3
 
-    def sample(self, batch_size):
-        return random.sample(self.buffer, batch_size)
+
+def head_usage(act_idx):
+    """Float masks (uses_item, uses_rot, uses_map) for a tensor of action indices."""
+    uses_item = torch.zeros_like(act_idx, dtype=torch.float32)
+    for a in ITEM_ACTIONS:
+        uses_item += (act_idx == a).float()
+    uses_rot = (act_idx == BUILD_ACTION).float()
+    uses_map = torch.ones_like(act_idx, dtype=torch.float32)
+    for a in NO_MAP_ACTIONS:
+        uses_map -= (act_idx == a).float()
+    return uses_item, uses_rot, uses_map
+
+
+def pack_sparse(t, values=True):
+    """
+    Sparse copy of a 2-D tensor for the replay: (rows, cols, [nnz, 2] positions, float16 values or None).
+    Both things stored per state are almost all zeros:
+      - node features: 8 continuous values + a few one-hot entries out of FEATURE_DIM (172) per node
+      - incidence matrix [nodes, hyperedges]: every node sits in only a few hyperedges (values=False, all ones)
+    Stored densely they grew with the size of the factory and made each autosave ~20 GB, which filled the disk
+    and crashed Docker ("no space left on device", Dec 2026).
+    """
+    t = t.detach().cpu()
+    rows, cols = int(t.shape[0]), int(t.shape[1])
+    idx = (t != 0).nonzero()
+    vals = t[idx[:, 0], idx[:, 1]].to(torch.float16) if values else None
+    idx = idx.to(torch.int16 if max(rows, cols) < 32767 else torch.int32)
+    return rows, cols, idx, vals
+
+
+def unpack_into(dst, packed):
+    """Writes a pack_sparse() result into the top-left corner of the (zeroed) 2-D tensor `dst`."""
+    _, _, idx, vals = packed
+    if len(idx):
+        dst[idx[:, 0].long(), idx[:, 1].long()] = 1.0 if vals is None else vals.to(dst.dtype)
+
+
+def pack_H(H):
+    return pack_sparse(H, values=False)
+
+
+class SequenceReplay:
+    """
+    Replay of fixed-length step sequences (R2D2 style) instead of single transitions, so the LSTM gets
+    gradients through time. Each sequence = burn-in states + trained states + up to N_STEP look-ahead states.
+    Sampling is uniform.
+    """
+    def __init__(self, capacity_seqs):
+        self.buffer = deque(maxlen=max(1, capacity_seqs))
+
+    def push(self, seq):
+        self.buffer.append(seq)
+
+    def sample(self, k):
+        return random.sample(self.buffer, k)
 
     def __len__(self):
         return len(self.buffer)
+
+
+class SequenceBuilder:
+    """
+    Collects one episode step by step on the actor and cuts it into overlapping replay sequences.
+
+    Train windows are [k*L, (k+1)*L). Window k's sequence starts BURN_IN steps earlier (clipped at the
+    episode start) and runs N_STEP states past the window, so every trained step has its n-step target.
+    Window k is emitted as soon as state (k+1)*L + N_STEP - 1 exists; at the episode end the remaining
+    windows are flushed with a shorter look-ahead (the target then bootstraps from the last state).
+    States are stored once per window overlap as sparse float16 node features and a sparse incidence matrix
+    (pack_sparse: only the non-zero positions; dense copies made autosaves ~20 GB).
+    """
+    def __init__(self, burn_in, seq_len, n_step):
+        self.B, self.L, self.n = int(burn_in), int(seq_len), int(n_step)
+        self.states = []  # per state: nodes, H, masks, h, c (LSTM state BEFORE this state), action, reward
+        self.base = 0     # episode index of self.states[0]
+        self.k = 0        # next window to emit
+
+    @property
+    def count(self):
+        return self.base + len(self.states)
+
+    def add_state(self, nodes, H, packed_masks, hidden):
+        # A state that never got an action (env.step raised) is replaced by the new one
+        if self.states and self.states[-1]["action"] is None:
+            self.states.pop()
+        self.states.append({
+            "nodes": pack_sparse(nodes),
+            "H": pack_H(H),
+            "masks": packed_masks,
+            "h": hidden[0].detach().cpu(),
+            "c": hidden[1].detach().cpu(),
+            "action": None,
+            "reward": 0.0,
+        })
+
+    def set_action(self, action, reward):
+        self.states[-1]["action"] = tuple(int(a) for a in action)
+        self.states[-1]["reward"] = float(reward)
+
+    def _emit(self, k, end):
+        start = max(0, k * self.L - self.B)
+        win_start = k * self.L
+        win_end = min((k + 1) * self.L, end - 1)  # every trained step needs at least one next state
+        if win_end <= win_start:
+            return None
+        sl = self.states[start - self.base:end - self.base]
+        return {
+            "v": SEQ_FORMAT_VERSION,
+            "nodes": [st["nodes"] for st in sl],
+            "H": [st["H"] for st in sl],
+            "masks": [st["masks"] for st in sl],
+            "actions": torch.tensor([st["action"] or (0, 0, 0, 0) for st in sl], dtype=torch.long),
+            "rewards": torch.tensor([st["reward"] for st in sl], dtype=torch.float32),
+            "h0": sl[0]["h"],
+            "c0": sl[0]["c"],
+            "burn_in": win_start - start,
+            "train_len": win_end - win_start,
+        }
+
+    def pop_ready(self, final=False):
+        out = []
+        while True:
+            win_start = self.k * self.L
+            if final:
+                if win_start >= self.count - 1:
+                    break
+                end = min(self.count, (self.k + 1) * self.L + self.n)
+            else:
+                end = (self.k + 1) * self.L + self.n
+                if self.count < end:
+                    break
+            seq = self._emit(self.k, end)
+            if seq is not None:
+                out.append(seq)
+            self.k += 1
+            # Drop states the next window doesn't need anymore (keep from its burn-in start)
+            drop = max(0, self.k * self.L - self.B) - self.base
+            if drop > 0:
+                del self.states[:drop]
+                self.base += drop
+        return out
 
 
 def apply_mask_to_logits(logits, mask):
@@ -114,7 +246,8 @@ def select_action(model, node_feats, H, hidden_state, epsilon, device, masks):
     Always advances the LSTM hidden_state even on random exploratory steps.
     """
     act_mask, item_mask, space_mask, *extra = masks
-    build_spatial_by_item = extra[0] if extra else {}
+    item_spatial = extra[0] if extra else {}  # {(action, item): cells legal for that item}
+    item_rotations = extra[1] if len(extra) > 1 else {}  # {building: [4, 289] rotations that fit}
 
     with torch.no_grad():
         h_n, h_next = model.encode(node_feats, H, hidden_state)
@@ -129,12 +262,15 @@ def select_action(model, node_feats, H, hidden_state, epsilon, device, masks):
         valid_items = np.nonzero(item_mask[act])[0]
         item = int(random.choice(valid_items)) if len(valid_items) > 0 else 0
 
-        # 3. Select Rotation (Unmasked for now)
-        rot = random.randint(0, 3)
-
-        active_space_mask = build_spatial_by_item.get(item, space_mask[act]) if act == 3 else space_mask[act]
+        active_space_mask = item_spatial.get((act, item), space_mask[act])
         valid_locs = np.nonzero(active_space_mask)[0]
         heatmap_idx = int(random.choice(valid_locs)) if len(valid_locs) > 0 else 0
+
+        # 3. Rotation last: only ones that fit on the chosen cell
+        rot = random.randint(0, 3)
+        if act == BUILD_ACTION and item in item_rotations:
+            valid_rots = np.nonzero(item_rotations[item][:, heatmap_idx])[0]
+            rot = int(random.choice(valid_rots)) if len(valid_rots) > 0 else rot
         return act, item, rot, heatmap_idx, h_next
 
     # Greedy autoregressive selection with masking at each stage
@@ -146,10 +282,13 @@ def select_action(model, node_feats, H, hidden_state, epsilon, device, masks):
     item_t = torch.tensor([item], dtype=torch.long, device=device)
 
     q_rot, q_map = model.get_rot_and_map_q(h_n, act_t, item_t)
-    rot = q_rot.view(-1).argmax().item()
 
-    active_space_mask = build_spatial_by_item.get(item, space_mask[act]) if act == 3 else space_mask[act]
+    active_space_mask = item_spatial.get((act, item), space_mask[act])
     heatmap_idx = apply_mask_to_logits(q_map.view(-1), active_space_mask).argmax().item()
+
+    if act == BUILD_ACTION and item in item_rotations:
+        q_rot = apply_mask_to_logits(q_rot.view(-1), item_rotations[item][:, heatmap_idx])
+    rot = q_rot.view(-1).argmax().item()
 
     return act, item, rot, heatmap_idx, h_next
 
@@ -184,10 +323,13 @@ def dump_actor_state(actor_id, current_map, epsilon, step, episode_reward, total
         pass
 
 
-def append_episode_metrics(actor_id, row):
-    """One CSV row per finished episode (per-actor file, so processes never write to the same file)."""
+def append_episode_metrics(actor_id, row, kind="episodes"):
+    """
+    One CSV row per finished episode (per-actor file, so processes never write to the same file).
+    kind="episodes": training episodes, kind="eval": greedy evaluation episodes on held-out maps.
+    """
     os.makedirs("metrics", exist_ok=True)
-    path = os.path.join("metrics", f"episodes_actor_{actor_id}.csv")
+    path = os.path.join("metrics", f"{kind}_actor_{actor_id}.csv")
     new_file = not os.path.exists(path)
     if not new_file:
         # If the columns changed (new metrics added), start a fresh file instead of appending misaligned rows
@@ -207,10 +349,18 @@ def append_episode_metrics(actor_id, row):
 
 
 def _atomic_torch_save(obj, target_path):
-    """Writes to a .tmp file first and atomically renames so interrupted saves never corrupt existing files."""
+    """Writes to a .tmp file first and atomically renames so interrupted saves never corrupt existing files.
+    A failed write (e.g. disk full) removes its .tmp instead of leaving a half-written file behind."""
     tmp_path = f"{target_path}.tmp"
-    torch.save(obj, tmp_path)
-    os.replace(tmp_path, target_path)
+    try:
+        torch.save(obj, tmp_path)
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _prune_old_files(pattern, max_keep):
@@ -226,47 +376,85 @@ def _prune_old_files(pattern, max_keep):
             pass
 
 
+MIN_FREE_DISK_GB = 5.0  # never let an autosave take the disk below this (Docker/Factorio need space too)
+
+
+def _free_gb(path):
+    try:
+        return shutil.disk_usage(os.path.dirname(os.path.abspath(path)) or ".").free / 1e9
+    except OSError:
+        return float("inf")
+
+
 def save_checkpoint(base_path, policy_net, target_net, optimizer, memory, total_steps_ingested, updates_done, cfg):
+    """
+    - autosave.pth                   : networks + optimizer + REPLAY BUFFER (only the newest copy has the buffer)
+    - autosave_u<updates>_<time>.pth : networks + optimizer, rolling (NUM_AUTOSAVES), ~20 MB each
+    - jimbo_dqn_weights[_u...].pth   : policy weights only, rolling (NUM_WEIGHTAUTOSAVE)
+    The buffer is the big part, so keeping it in every rolling copy multiplied the disk use.
+    Before writing the buffer the free disk space is checked; if it is short, the buffer is skipped with a
+    warning instead of filling the disk. A failed save never stops training.
+    """
     timestamp = time.strftime("%Y%m%d_%H%M%S")
-
-    # 1. Rolling Full Checkpoint (autosave_<updates>_<timestamp>.pth)
     stem, ext = os.path.splitext(base_path)
-    rolling_ckpt_path = f"{stem}_u{updates_done}_{timestamp}{ext}"
-    print(f"\n[Autosave] Saving rolling checkpoint to {rolling_ckpt_path}...")
-
-    ckpt_data = {
+    nets = {
         'policy_net': policy_net.state_dict(),
         'target_net': target_net.state_dict(),
         'optimizer': optimizer.state_dict(),
-        'memory': memory.buffer,
         'total_steps_ingested': total_steps_ingested,
-        'updates_done': updates_done
+        'updates_done': updates_done,
     }
-    _atomic_torch_save(ckpt_data, rolling_ckpt_path)
-    # Also update the latest pointer file atomically for quick access
-    _atomic_torch_save(ckpt_data, base_path)
-    _prune_old_files(f"{stem}_u*{ext}", getattr(cfg, 'NUM_AUTOSAVES', 5))
 
-    # 2. Rolling Weights-Only File (jimbo_dqn_weights_<updates>_<timestamp>.pth)
+    # 1. Rolling small checkpoints (no buffer)
+    rolling_ckpt_path = f"{stem}_u{updates_done}_{timestamp}{ext}"
+    print(f"\n[Autosave] Saving rolling checkpoint to {rolling_ckpt_path}...")
+    try:
+        _atomic_torch_save(nets, rolling_ckpt_path)
+        _prune_old_files(f"{stem}_u*{ext}", getattr(cfg, 'NUM_AUTOSAVES', 2))
+    except Exception as e:
+        print(f"[Autosave] WARNING: rolling checkpoint failed: {e}")
+
+    # 2. Newest full checkpoint with the replay buffer (overwritten each time)
+    #    Needs room for the new copy next to the old one until the rename, plus the safety margin.
+    old_size = os.path.getsize(base_path) / 1e9 if os.path.exists(base_path) else 0.0
+    free = _free_gb(base_path)
+    if free - max(old_size, 1.0) < MIN_FREE_DISK_GB:
+        print(f"[Autosave] WARNING: only {free:.1f} GB free, replay buffer NOT saved "
+              f"(needs ~{max(old_size, 1.0):.1f} GB + {MIN_FREE_DISK_GB:.0f} GB margin). Networks are saved.")
+    else:
+        try:
+            _atomic_torch_save({**nets, 'memory': memory.buffer}, base_path)
+        except Exception as e:
+            print(f"[Autosave] WARNING: full checkpoint failed: {e}")
+
+    # 3. Rolling weights-only files
     weights_base = getattr(cfg, 'WEIGHTS_PATH', 'jimbo_dqn_weights.pth')
     w_stem, w_ext = os.path.splitext(weights_base)
     rolling_weights_path = f"{w_stem}_u{updates_done}_{timestamp}{w_ext}"
     print(f"[Autosave] Saving rolling weights to {rolling_weights_path}...")
-
-    cpu_weights = {k: v.cpu() for k, v in policy_net.state_dict().items()}
-    _atomic_torch_save(cpu_weights, rolling_weights_path)
-    _atomic_torch_save(cpu_weights, weights_base)
-    _prune_old_files(f"{w_stem}_u*{w_ext}", getattr(cfg, 'NUM_WEIGHTAUTOSAVE', 5))
+    try:
+        cpu_weights = {k: v.cpu() for k, v in policy_net.state_dict().items()}
+        _atomic_torch_save(cpu_weights, rolling_weights_path)
+        _atomic_torch_save(cpu_weights, weights_base)
+        _prune_old_files(f"{w_stem}_u*{w_ext}", getattr(cfg, 'NUM_WEIGHTAUTOSAVE', 2))
+    except Exception as e:
+        print(f"[Autosave] WARNING: weights export failed: {e}")
 
     print("[Autosave] Rolling autosave & weights export complete.\n")
 
 
 def load_checkpoint(base_path, policy_net, target_net, optimizer, memory):
-    """Loads the newest valid rolling checkpoint, automatically falling back if the latest is corrupted."""
+    """
+    Loads the newest valid checkpoint. autosave.pth (with the replay buffer) is preferred unless a rolling
+    checkpoint is newer (e.g. the buffer was skipped for lack of disk space); a rolling one restores the
+    networks and optimizer with an empty buffer. Falls back to older files if one is corrupted.
+    """
     stem, ext = os.path.splitext(base_path)
-    candidates = sorted(glob.glob(f"{stem}_u*{ext}"), key=os.path.getmtime, reverse=True)
+    candidates = glob.glob(f"{stem}_u*{ext}")
     if os.path.exists(base_path):
         candidates.append(base_path)
+    # newest first: save_checkpoint writes autosave.pth after the rolling file, so it wins unless it was skipped
+    candidates.sort(key=os.path.getmtime, reverse=True)
 
     if not candidates:
         return 0, 0
@@ -280,11 +468,12 @@ def load_checkpoint(base_path, policy_net, target_net, optimizer, memory):
             optimizer.load_state_dict(checkpoint['optimizer'])
             # Drop transitions from older checkpoints that were stored without next_masks (5-tuples).
             # Mixing 5- and 6-tuples makes zip(*transitions) in the learner fail.
-            old_buf = checkpoint['memory']
+            # Only sequences in the current format; older single-transition buffers are dropped.
+            old_buf = checkpoint.get('memory', [])
             memory.buffer.clear()
-            memory.buffer.extend(t for t in old_buf if len(t) == 6)
+            memory.buffer.extend(t for t in old_buf if isinstance(t, dict) and t.get("v") == SEQ_FORMAT_VERSION)
             if len(memory.buffer) < len(old_buf):
-                print(f"Dropped {len(old_buf) - len(memory.buffer)} old-format transitions without next_masks.")
+                print(f"Dropped {len(old_buf) - len(memory.buffer)} replay entries in an old format.")
             print(f"Successfully loaded checkpoint: {path}")
             return checkpoint.get('total_steps_ingested', 0), checkpoint.get('updates_done', 0)
         except Exception as e:
@@ -295,8 +484,9 @@ def load_checkpoint(base_path, policy_net, target_net, optimizer, memory):
 
 
 class MapScheduler:
-    def __init__(self, pool_path):
+    def __init__(self, pool_path, maps=None):
         self.pool_path = pool_path
+        self.maps = list(maps) if maps is not None else None  # fixed subset (train or eval maps)
         self.queue = []
 
     def get_next_map(self):
@@ -304,10 +494,43 @@ class MapScheduler:
         if not self.queue:
             print("Map queue empty. Refilling and shuffling...")
             # Filter for .zip to avoid system files like .DS_Store
-            self.queue = [f for f in os.listdir(self.pool_path) if f.endswith('.zip')]
+            self.queue = list(self.maps) if self.maps is not None else \
+                [f for f in os.listdir(self.pool_path) if f.endswith('.zip')]
             random.shuffle(self.queue)
 
         return self.queue.pop()
+
+
+def _natural_key(name):
+    """AiPlayground2 < AiPlayground10 (plain sorting would put 10 first)."""
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r'(\d+)', name)]
+
+
+def split_maps(cfg):
+    """
+    (train_maps, eval_maps). When evaluation is on, the last EVAL_HOLDOUT_MAPS maps (natural sort order)
+    are held out and never trained on, so the eval curve measures generalisation, not memorisation.
+    """
+    maps = sorted((f for f in os.listdir(cfg.SAVES_POOL) if f.endswith('.zip')), key=_natural_key)
+    k = int(getattr(cfg, 'EVAL_HOLDOUT_MAPS', 0))
+    if int(getattr(cfg, 'EVAL_EVERY_EPISODES', 0)) <= 0 or k <= 0 or k >= len(maps):
+        return maps, []
+    return maps[:-k], maps[-k:]
+
+
+def actor_epsilon(cfg, actor_id, actor_steps):
+    """
+    Linear decay from EPSILON_START to this actor's floor over EPSILON_DECAY steps.
+    Floor: Ape-X per-actor epsilon (PER_ACTOR_EPSILON) or the shared EPSILON_END.
+    """
+    if getattr(cfg, 'PER_ACTOR_EPSILON', False):
+        n = max(1, int(cfg.NUM_ACTORS))
+        frac = actor_id / (n - 1) if n > 1 else 0.0
+        floor = cfg.EPSILON_BASE ** (1.0 + cfg.EPSILON_ALPHA * frac)
+    else:
+        floor = cfg.EPSILON_END
+    start = max(cfg.EPSILON_START, floor)
+    return max(floor, start - (start - floor) * (actor_steps / max(1, cfg.EPSILON_DECAY)))
 
 
 
@@ -316,218 +539,236 @@ def should_stop():
     return os.path.exists(STOP_TRAIN_FILE)
 
 def pack_masks(masks):
+    """Compact (bool) copy of get_action_masks' output for the replay buffer."""
     act_mask, item_mask, space_mask, *extra = masks
-    build_spatial = extra[0] if extra else {}
+    item_spatial = extra[0] if extra else {}
+    item_rotations = extra[1] if len(extra) > 1 else {}
     return (
         np.asarray(act_mask, dtype=np.bool_),
         np.asarray(item_mask, dtype=np.bool_),
         np.asarray(space_mask, dtype=np.bool_),
-        {int(k): np.asarray(v, dtype=np.bool_) for k, v in build_spatial.items()}
+        {(int(a), int(i)): np.asarray(v, dtype=np.bool_) for (a, i), v in item_spatial.items()},
+        {int(i): np.packbits(np.asarray(v, dtype=np.bool_), axis=1) for i, v in item_rotations.items()},
     )
 
+
+def packed_rotations(packed, cell):
+    """Which of the 4 rotations fit on `cell` (from pack_masks' bit-packed [4, 289] array)."""
+    return ((packed[:, cell >> 3] >> (7 - (cell & 7))) & 1).astype(np.bool_)
+
 # 1. THE ACTOR LOOP (Runs in multiple processes)
-# Replace actor_loop and learner_loop in train_dqn.py (Lines 268-595)
+
+def run_episode(actor_id, actor, local_policy, shared_policy, exp_queue, device, cfg, target_save,
+                epsilon_fn, collect=True, on_step=None):
+    """
+    Plays one episode on `target_save`.
+    collect=True : training episode, steps are cut into replay sequences and sent to the learner.
+    collect=False: evaluation episode, nothing is sent (pass epsilon_fn=lambda t: 0.0).
+    Returns (steps, episode_reward, last_epsilon, task_metrics) or None if the episode could not start.
+    """
+    actor.prepare_map_and_ores(os.path.join(cfg.SAVES_POOL, target_save))
+    if should_stop():
+        return None
+
+    env = actor.env
+    obs = env.reset()
+    if obs is None:
+        return None
+
+    hidden_state = (torch.zeros(1, cfg.LSTM_HIDDEN_DIM, device=device),
+                    torch.zeros(1, cfg.LSTM_HIDDEN_DIM, device=device))
+    builder = SequenceBuilder(cfg.BURN_IN, cfg.SEQ_LEN, cfg.N_STEP) if collect else None
+    pending, pending_steps = [], 0
+
+    def send(seqs, force=False):
+        nonlocal pending, pending_steps
+        pending.extend(seqs)
+        pending_steps += sum(sq["train_len"] for sq in seqs)
+        if pending and (force or pending_steps >= cfg.CHUNK_SIZE):
+            exp_queue.put(pending)
+            pending, pending_steps = [], 0
+
+    local_policy.load_state_dict(shared_policy.state_dict())
+    steps_since_sync = 0
+    episode_reward = 0.0
+    valid_items = []
+    epsilon = epsilon_fn(0)
+    t = 0
+
+    for t in range(cfg.MAX_TIMESTEPS):
+        if should_stop():
+            print(f"[Actor {actor_id}] Stop signal detected. Aborting episode cleanly...")
+            break
+
+        if t > 0:
+            obs = env._last_obs
+
+        if steps_since_sync >= cfg.SYNC_INTERVAL:
+            local_policy.load_state_dict(shared_policy.state_dict())
+            steps_since_sync = 0
+
+        node_feats, H = obs
+        node_feats, H = node_feats.to(device), H.to(device)
+
+        # 1. Protect scan_research RCON call
+        if t == 0 or t % 50 == 0:
+            try:
+                valid_items = get_available_items(env.receiver.scan_research())
+            except Exception as res_err:
+                print(f"\n[Actor {actor_id}] scan_research failed at step {t}: {res_err}. Reconnecting RCON...")
+                try:
+                    env.receiver.disconnect()
+                    time.sleep(1.0)
+                    env.receiver.connect()
+                    valid_items = get_available_items(env.receiver.scan_research())
+                except Exception as recon_err:
+                    print(f"[Actor {actor_id}] RCON reconnect failed ({recon_err}), aborting episode.")
+                    break
+
+        masks = get_action_masks(**env.mask_kwargs(valid_items))
+        epsilon = epsilon_fn(t)
+
+        if builder is not None:
+            # Stored with the LSTM state BEFORE this observation (the sequence's starting state)
+            builder.add_state(node_feats, H, pack_masks(masks), hidden_state)
+
+        act, item, rot, map_idx, next_hidden = select_action(
+            local_policy, node_feats, H, hidden_state, epsilon, device, masks
+        )
+
+        y_grid, x_grid = map_idx // 17, map_idx % 17
+        x_norm = -1.0 + (x_grid / 16.0) * 2.0
+        y_norm = -1.0 + (y_grid / 16.0) * 2.0
+
+        # 2. Protect env.step RCON call
+        try:
+            next_obs, reward, done, info = env.step(act, item, rot, x_norm, y_norm)
+        except Exception as step_err:
+            print(f"\n[Actor {actor_id}] Transient error at step {t}: {step_err}. Reconnecting RCON...")
+            traceback.print_exc()
+            try:
+                env.receiver.disconnect()
+                time.sleep(1.0)
+                env.receiver.connect()
+            except Exception as recon_err:
+                print(f"[Actor {actor_id}] RCON reconnect failed ({recon_err}), aborting episode.")
+                break
+            continue
+
+        episode_reward += reward
+
+        if next_obs is not None:
+            if builder is not None:
+                builder.set_action((act, item, rot, map_idx), reward)
+                send(builder.pop_ready())
+            hidden_state = next_hidden
+
+        steps_since_sync += 1
+        if on_step is not None:
+            on_step(t, epsilon, episode_reward, info, done)
+
+        if done or should_stop():
+            break
+
+    if builder is not None:
+        # The state after the last action: bootstrap target for the final n-step returns
+        if builder.states and builder.states[-1]["action"] is not None and env._last_obs is not None:
+            try:
+                final_masks = pack_masks(get_action_masks(**env.mask_kwargs(valid_items)))
+                builder.add_state(env._last_obs[0], env._last_obs[1], final_masks, hidden_state)
+            except Exception as e:
+                print(f"[Actor {actor_id}] Could not add final state ({e}); last steps bootstrap one step earlier.")
+        send(builder.pop_ready(final=True), force=True)
+
+    return t + 1, episode_reward, epsilon, env.task_metrics()
+
 
 def actor_loop(actor_id, shared_policy, exp_queue, device, cfg, initial_steps=0):
     print(f"[Actor {actor_id}] Booting up on {device}...")
 
-    map_scheduler = MapScheduler(cfg.SAVES_POOL)
+    train_maps, eval_maps = split_maps(cfg)
+    map_scheduler = MapScheduler(cfg.SAVES_POOL, maps=train_maps)
     actor = Actor.ActorWorker(actor_id)
     local_policy = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM).to(device)
     local_policy.eval()
 
-    actor_steps = initial_steps
-    last_log_time = time.time()
-    last_log_steps = actor_steps
-    episodes_completed = 0
+    # Greedy evaluation: only actor 0, on the held-out maps
+    eval_every = int(getattr(cfg, 'EVAL_EVERY_EPISODES', 0)) if actor_id == 0 else 0
+    eval_scheduler = MapScheduler(cfg.SAVES_POOL, maps=eval_maps) if (eval_every > 0 and eval_maps) else None
+    if actor_id == 0 and eval_scheduler is not None:
+        print(f"[Actor 0] Greedy eval every {eval_every} episodes on held-out maps: {', '.join(eval_maps)}")
+    train_episodes_since_eval = 0
 
+    actor_steps = initial_steps
+    episodes_completed = 0
     # Each actor runs cfg.NUM_EPISODES episodes (matches StreamlitUpdate.py telemetry)
     max_episodes = getattr(cfg, 'NUM_EPISODES', 2)
 
     try:
         while episodes_completed < max_episodes and not should_stop():
+            is_eval = eval_scheduler is not None and train_episodes_since_eval >= eval_every
             try:
-                target_save = map_scheduler.get_next_map()
-                map_source_path = os.path.join(cfg.SAVES_POOL, target_save)
-
+                target_save = (eval_scheduler if is_eval else map_scheduler).get_next_map()
                 if should_stop():
                     break
 
-                actor.prepare_map_and_ores(map_source_path)
-                if should_stop():
-                    break
+                steps_at_start = actor_steps
+                log = {"time": time.time(), "steps": actor_steps}
 
-                obs = actor.env.reset()
-                if obs is None:
-                    continue
-
-                patches = actor.env.current_patches
-                hidden_state = (torch.zeros(1, cfg.LSTM_HIDDEN_DIM, device=device),
-                                torch.zeros(1, cfg.LSTM_HIDDEN_DIM, device=device))
-
-                local_buffer = []
-                steps_since_sync = 0
-                episode_reward = 0.0
-
-                local_policy.load_state_dict(shared_policy.state_dict())
-
-                valid_items = []
-                t = 0
-                epsilon = max(cfg.EPSILON_END, cfg.EPSILON_START - (cfg.EPSILON_START - cfg.EPSILON_END) * (actor_steps / cfg.EPSILON_DECAY))
-
-                for t in range(cfg.MAX_TIMESTEPS):
-                    if should_stop():
-                        print(f"[Actor {actor_id}] Stop signal detected. Aborting episode cleanly...")
-                        break
-
-                    if t > 0:
-                        obs = actor.env._last_obs
-
-                    if steps_since_sync >= cfg.SYNC_INTERVAL:
-                        local_policy.load_state_dict(shared_policy.state_dict())
-                        steps_since_sync = 0
-
-                    node_feats, H = obs
-                    node_feats, H = node_feats.to(device), H.to(device)
-
-                    raw_entities = actor.env._last_raw_entities
-                    raw_player = actor.env._last_raw_player
-                    inv_list = raw_player.get('inventory', [])
-                    inventory = {item.get('name'): item.get('count', 0) for item in inv_list}
-
-                    # 1. Protect scan_research RCON call
-                    if t == 0 or t % 50 == 0:
-                        try:
-                            valid_items = get_available_items(actor.env.receiver.scan_research())
-                        except Exception as res_err:
-                            print(f"\n[Actor {actor_id}] scan_research failed at step {t}: {res_err}. Reconnecting RCON...")
-                            try:
-                                actor.env.receiver.disconnect()
-                                time.sleep(1.0)
-                                actor.env.receiver.connect()
-                                valid_items = get_available_items(actor.env.receiver.scan_research())
-                            except Exception as recon_err:
-                                print(f"[Actor {actor_id}] RCON reconnect failed ({recon_err}), aborting episode.")
-                                break
-
-                    masks = get_action_masks(
-                        entities=raw_entities, player_info=raw_player, inventory=inventory,
-                        available_items=valid_items, bounds=actor.env.current_bounds,
-                        patches=patches, move_state=actor.env.move_state
-                    )
-
-                    epsilon = max(
-                        cfg.EPSILON_END,
-                        cfg.EPSILON_START - (cfg.EPSILON_START - cfg.EPSILON_END) * (actor_steps / cfg.EPSILON_DECAY)
-                    )
-
-                    act, item, rot, map_idx, next_hidden = select_action(
-                        local_policy, node_feats, H, hidden_state, epsilon, device, masks
-                    )
-
-                    y_grid, x_grid = map_idx // 17, map_idx % 17
-                    x_norm = -1.0 + (x_grid / 16.0) * 2.0
-                    y_norm = -1.0 + (y_grid / 16.0) * 2.0
-
-                    # 2. Protect env.step RCON call
-                    try:
-                        next_obs, reward, done, info = actor.env.step(act, item, rot, x_norm, y_norm)
-                    except Exception as step_err:
-                        print(f"\n[Actor {actor_id}] Transient error at step {t}: {step_err}. Reconnecting RCON...")
-                        traceback.print_exc()
-                        try:
-                            actor.env.receiver.disconnect()
-                            time.sleep(1.0)
-                            actor.env.receiver.connect()
-                        except Exception as recon_err:
-                            print(f"[Actor {actor_id}] RCON reconnect failed ({recon_err}), aborting episode.")
-                            break
-                        continue
-
-                    episode_reward += reward
-
-                    if next_obs is not None:
-                        s_nodes_cpu, s_H_cpu = node_feats.detach().cpu(), H.detach().cpu()
-                        ns_nodes_cpu, ns_H_cpu = next_obs[0].detach().cpu(), next_obs[1].detach().cpu()
-                        h_cpu = (hidden_state[0].detach().cpu(), hidden_state[1].detach().cpu())
-                        nh_cpu = (next_hidden[0].detach().cpu(), next_hidden[1].detach().cpu())
-                        action_tuple = (act, item, rot, map_idx)
-
-                        #this *should* store the masks and append them to the buffer such
-                        #that get zero extra mask calls
-                        next_masks = get_action_masks(
-                            entities=actor.env._last_raw_entities,
-                            player_info=actor.env._last_raw_player,
-                            inventory={i.get('name'): i.get('count', 0) for i in
-                                       actor.env._last_raw_player.get('inventory', [])},
-                            available_items=valid_items,
-                            bounds=actor.env.current_bounds,
-                            patches=patches,
-                            move_state=actor.env.move_state
-                        )
-
-                        local_buffer.append((
-                            (s_nodes_cpu, s_H_cpu, h_cpu),
-                            action_tuple,
-                            reward,
-                            (ns_nodes_cpu, ns_H_cpu, nh_cpu),
-                            done,pack_masks(next_masks)
-                        ))
-
-                        if len(local_buffer) >= cfg.CHUNK_SIZE:
-                            exp_queue.put(local_buffer)
-                            local_buffer = []
-
-                        hidden_state = next_hidden
-
-                    steps_since_sync += 1
-                    actor_steps += 1
-
+                def on_step(t, epsilon, episode_reward, info, done):
                     # Calculate Iterations / Sec and update dashboard
                     if t % 50 == 0 or done:
-                        current_time = time.time()
-                        elapsed = current_time - last_log_time
-                        steps_diff = actor_steps - last_log_steps
-                        steps_per_sec = steps_diff / elapsed if elapsed > 0 else 0.0
-
-                        dump_actor_state(actor_id, target_save, epsilon, t, episode_reward, actor_steps, steps_per_sec,
+                        now = time.time()
+                        cur = steps_at_start + t + 1
+                        elapsed = now - log["time"]
+                        steps_per_sec = (cur - log["steps"]) / elapsed if elapsed > 0 else 0.0
+                        dump_actor_state(actor_id, target_save, epsilon, t, episode_reward, cur, steps_per_sec,
                                          reward_breakdown=info.get("reward_breakdown", {}),
                                          episode=episodes_completed + 1,
                                          episodes_completed=episodes_completed)
+                        log["time"], log["steps"] = now, cur
 
-                        last_log_time = current_time
-                        last_log_steps = actor_steps
+                if is_eval:
+                    result = run_episode(actor_id, actor, local_policy, shared_policy, exp_queue, device, cfg,
+                                         target_save, epsilon_fn=lambda t: 0.0, collect=False, on_step=on_step)
+                else:
+                    result = run_episode(actor_id, actor, local_policy, shared_policy, exp_queue, device, cfg,
+                                         target_save,
+                                         epsilon_fn=lambda t: actor_epsilon(cfg, actor_id, steps_at_start + t),
+                                         collect=True, on_step=on_step)
+                if result is None:
+                    continue
+                steps, episode_reward, epsilon, metrics = result
 
-                    if done:
-                        break
-
-                    if should_stop():
-                        break
-
-                if len(local_buffer) > 0:
-                    exp_queue.put(local_buffer)
+                if not is_eval:
+                    actor_steps += steps
 
                 # Unshaped task metrics: these (not the shaped return) are what RQ1 variants are compared on
-                metrics = actor.env.task_metrics()
                 append_episode_metrics(actor_id, {
                     "experiment": getattr(cfg, "EXPERIMENT_NAME", "default"),
+                    "run_id": os.environ.get("FACTORIO_RUN_ID", ""),
                     "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
                     "actor_id": actor_id,
-                    "episode": episodes_completed + 1,
+                    "episode": episodes_completed + (0 if is_eval else 1),
                     "map": target_save,
-                    "steps": t + 1,
+                    "steps": steps,
                     "total_actor_steps": actor_steps,
                     "epsilon": round(epsilon, 4),
                     "episode_reward": round(episode_reward, 4),
                     **metrics,
-                })
-                print(f"[Actor {actor_id}] Episode {episodes_completed + 1} done: reward={episode_reward:.2f}, "
+                }, kind="eval" if is_eval else "episodes")
+                tag = "EVAL (greedy, held-out map)" if is_eval else f"Episode {episodes_completed + 1}"
+                print(f"[Actor {actor_id}] {tag} done: reward={episode_reward:.2f}, "
                       f"working={metrics['working_machines_final']}, edges={metrics['functional_edges_final']}, "
                       f"production={metrics['production_weighted']}, failed={metrics['failed_action_rate']:.2%}, "
                       f"ticks/step={metrics['ticks_per_step_mean']} (min {metrics['ticks_per_step_min']}, "
                       f"max {metrics['ticks_per_step_max']})\n    top failures: {metrics['top_failure_reasons']}")
 
-                episodes_completed += 1
+                if is_eval:
+                    train_episodes_since_eval = 0
+                else:
+                    episodes_completed += 1
+                    train_episodes_since_eval += 1
                 dump_actor_state(actor_id, target_save, epsilon, 0, 0.0, actor_steps, 0.0,
                                  reward_breakdown={},
                                  episode=episodes_completed + 1,
@@ -536,7 +777,10 @@ def actor_loop(actor_id, shared_policy, exp_queue, device, cfg, initial_steps=0)
             except Exception as e:
                 if should_stop():
                     break
+                if is_eval:
+                    train_episodes_since_eval = 0  # don't retry a crashing eval map forever
                 print(f"\n[Actor {actor_id}] CRASHED: {e}")
+                traceback.print_exc()
                 if actor.container is not None:
                     try:
                         print(actor.container.logs(tail=20).decode('utf-8'))
@@ -551,6 +795,198 @@ def actor_loop(actor_id, shared_policy, exp_queue, device, cfg, initial_steps=0)
 
 #TODO: Readd comments from earlier commit
 
+def build_sequence_batch(seqs, cfg, device):
+    """
+    Lays a batch of sequences out on a common time axis of length BURN_IN + SEQ_LEN + N_STEP.
+    Sequences with a shorter burn-in (episode start) are left-padded, so every trained window starts at
+    index BURN_IN. All graphs of all sequences are padded into ONE tensor batch for the graph encoder.
+    """
+    B, n = cfg.BURN_IN, cfg.N_STEP
+    T = B + cfg.SEQ_LEN + n
+    S = len(seqs)
+
+    offsets = [B - sq["burn_in"] for sq in seqs]
+    valid = torch.zeros(S, T, dtype=torch.bool)
+    flat = []  # (seq, pos, nodes, H)
+    for i, sq in enumerate(seqs):
+        for j in range(len(sq["nodes"])):
+            p = offsets[i] + j
+            valid[i, p] = True
+            flat.append((i, p, sq["nodes"][j], sq["H"][j]))
+
+    G = len(flat)
+    max_n = max(f[2][0] for f in flat)
+    max_e = max(f[3][1] for f in flat)
+    feat = flat[0][2][1]
+    X = torch.zeros(G, max_n, feat)
+    Hb = torch.zeros(G, max_n, max_e)
+    node_mask = torch.zeros(G, max_n, dtype=torch.bool)
+    for g, (_, _, nodes, H) in enumerate(flat):  # both pack_sparse()
+        unpack_into(X[g], nodes)
+        unpack_into(Hb[g], H)
+        node_mask[g, :nodes[0]] = True
+
+    return {
+        "S": S, "T": T, "offsets": offsets,
+        "valid": valid.to(device),
+        "flat_i": torch.tensor([f[0] for f in flat], device=device),
+        "flat_p": torch.tensor([f[1] for f in flat], device=device),
+        "X": X.to(device), "H": Hb.to(device), "node_mask": node_mask.to(device),
+        "h0": torch.cat([sq["h0"].view(1, -1) for sq in seqs]).to(device),
+        "c0": torch.cat([sq["c0"].view(1, -1) for sq in seqs]).to(device),
+    }
+
+
+def unroll(net, batch, burn_in):
+    """
+    Graph encoder on every graph at once, then the LSTM step by step from each sequence's stored state.
+    Burn-in steps run without gradient (they only warm up the recurrent state, R2D2).
+    Returns h for every (sequence, time) position: (S, T, lstm_hidden).
+    """
+    g_flat = net.embed_graphs(batch["X"], batch["H"], mask=batch["node_mask"])
+    g = torch.zeros(batch["S"], batch["T"], g_flat.shape[-1], device=g_flat.device, dtype=g_flat.dtype)
+    g = g.index_put((batch["flat_i"], batch["flat_p"]), g_flat)
+
+    h, c = batch["h0"], batch["c0"]
+    outs = []
+    for t in range(batch["T"]):
+        v = batch["valid"][:, t].unsqueeze(1)
+        if t < burn_in:
+            with torch.no_grad():
+                nh, nc = net.lstm(g[:, t], (h, c))
+        else:
+            if t == burn_in:
+                h, c = h.detach(), c.detach()
+            nh, nc = net.lstm(g[:, t], (h, c))
+        # Padded positions keep the previous state (left padding keeps the stored start state)
+        h = torch.where(v, nh, h)
+        c = torch.where(v, nc, c)
+        outs.append(h)
+    return torch.stack(outs, dim=1)
+
+
+@torch.no_grad()
+def masked_greedy_value(policy_net, target_net, p_h, t_h, masks, device):
+    """
+    Masked Double-DQN value of a batch of states: the policy net picks the (legal) action branch by branch,
+    the target net evaluates it. Branching-style value = mean over the heads that action uses.
+    """
+    R = p_h.shape[0]
+    ar = torch.arange(R, device=device)
+    act_m = torch.as_tensor(np.stack([m[0] for m in masks]), dtype=torch.bool, device=device)
+    item_m_all = torch.as_tensor(np.stack([m[1] for m in masks]), dtype=torch.bool, device=device)
+    space_m_all = torch.as_tensor(np.stack([m[2] for m in masks]), dtype=torch.bool, device=device)
+
+    # Guard against all-False rows so argmax always lands on a legal index
+    act_m[~act_m.any(dim=1), 7] = True  # wait is always legal
+    next_act = policy_net.get_action_q(p_h).masked_fill(~act_m, -1e9).argmax(dim=1)
+
+    item_m = item_m_all[ar, next_act]
+    item_m[~item_m.any(dim=1), 0] = True
+    next_item = policy_net.get_item_q(p_h, next_act).masked_fill(~item_m, -1e9).argmax(dim=1)
+
+    # Cells: per-action default, overridden by the item-specific mask (build placement, insert targets)
+    space_m = space_m_all[ar, next_act]
+    na, ni = next_act.tolist(), next_item.tolist()
+    for r in range(R):
+        custom = masks[r][3].get((na[r], ni[r]))
+        if custom is not None:
+            space_m[r] = torch.as_tensor(custom, dtype=torch.bool, device=device)
+    space_m[~space_m.any(dim=1), 0] = True
+
+    p_rot, p_map = policy_net.get_rot_and_map_q(p_h, next_act, next_item)
+    next_map = p_map.view(R, -1).masked_fill(~space_m, -1e9).argmax(dim=1)
+
+    # Rotation last, like select_action: only rotations that fit on the chosen cell
+    rot_m = torch.ones(R, 4, dtype=torch.bool)
+    for r, cell in enumerate(next_map.tolist()):
+        packed = masks[r][4].get(ni[r]) if na[r] == BUILD_ACTION else None
+        if packed is not None:
+            allowed = packed_rotations(packed, cell)
+            if allowed.any():
+                rot_m[r] = torch.from_numpy(allowed)
+    next_rot = p_rot.masked_fill(~rot_m.to(device), -1e9).argmax(dim=1)
+
+    t_act = target_net.get_action_q(t_h)
+    t_item = target_net.get_item_q(t_h, next_act)
+    t_rot, t_map = target_net.get_rot_and_map_q(t_h, next_act, next_item)
+
+    uses_item, uses_rot, uses_map = head_usage(next_act)
+    q = (t_act[ar, next_act]
+         + t_item[ar, next_item] * uses_item
+         + t_rot[ar, next_rot] * uses_rot
+         + t_map.view(R, -1)[ar, next_map] * uses_map)
+    return q / (1.0 + uses_item + uses_rot + uses_map)
+
+
+def sequence_update(policy_net, target_net, optimizer, seqs, cfg, device):
+    """One gradient step on a batch of sequences with n-step double-DQN targets. Returns the loss."""
+    B, n, gamma = cfg.BURN_IN, cfg.N_STEP, cfg.GAMMA
+    batch = build_sequence_batch(seqs, cfg, device)
+
+    h_online = unroll(policy_net, batch, B)          # with gradient on the trained window
+    with torch.no_grad():
+        h_target = unroll(target_net, batch, B)
+
+    # Trained rows: positions B .. B+train_len-1 of every sequence
+    rows_i, rows_p, boot_p, returns, discounts, actions, boot_masks = [], [], [], [], [], [], []
+    for i, sq in enumerate(seqs):
+        off = batch["offsets"][i]
+        last = off + len(sq["nodes"]) - 1           # last stored state of this sequence
+        rewards = sq["rewards"].tolist()
+        for p in range(B, B + sq["train_len"]):
+            j = p - off
+            n_eff = min(n, last - p)                # shorter look-ahead at the end of an episode
+            ret = sum((gamma ** k) * rewards[j + k] for k in range(n_eff))
+            rows_i.append(i)
+            rows_p.append(p)
+            boot_p.append(p + n_eff)
+            returns.append(ret)
+            discounts.append(gamma ** n_eff)
+            actions.append(sq["actions"][j])
+            boot_masks.append(sq["masks"][j + n_eff])
+
+    ri = torch.tensor(rows_i, device=device)
+    rp = torch.tensor(rows_p, device=device)
+    bp = torch.tensor(boot_p, device=device)
+    R = len(rows_i)
+    ar = torch.arange(R, device=device)
+
+    with torch.no_grad():
+        boot_value = masked_greedy_value(policy_net, target_net,
+                                         h_online[ri, bp].detach(), h_target[ri, bp], boot_masks, device)
+        target_vals = (torch.tensor(returns, dtype=torch.float32, device=device)
+                       + torch.tensor(discounts, dtype=torch.float32, device=device) * boot_value)
+
+    actions_t = torch.stack(actions).to(device)
+    act_idx, item_idx, rot_idx, map_idx = actions_t[:, 0], actions_t[:, 1], actions_t[:, 2], actions_t[:, 3]
+
+    # Online Q-values conditioned on the action/item that was ACTUALLY taken
+    h = h_online[ri, rp]
+    q_act = policy_net.get_action_q(h)
+    q_item = policy_net.get_item_q(h, act_idx)
+    q_rot, q_map = policy_net.get_rot_and_map_q(h, act_idx, item_idx)
+
+    uses_item, uses_rot, uses_map = head_usage(act_idx)
+
+    # Masked losses normalised by the number of rows that use each head
+    def masked_mean(per_row, used):
+        return (per_row * used).sum() / used.sum().clamp(min=1.0)
+
+    loss_act = nn.functional.smooth_l1_loss(q_act[ar, act_idx], target_vals)
+    loss_item = masked_mean(nn.functional.smooth_l1_loss(q_item[ar, item_idx], target_vals, reduction='none'), uses_item)
+    loss_rot = masked_mean(nn.functional.smooth_l1_loss(q_rot[ar, rot_idx], target_vals, reduction='none'), uses_rot)
+    loss_map = masked_mean(nn.functional.smooth_l1_loss(q_map.view(R, -1)[ar, map_idx], target_vals,
+                                                        reduction='none'), uses_map)
+    loss = loss_act + loss_item + loss_rot + loss_map
+
+    optimizer.zero_grad()
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(policy_net.parameters(), max_norm=1.0)
+    optimizer.step()
+    return loss.item(), R
+
+
 # 2. THE LEARNER LOOP (Runs on Main Thread)
 def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
     print(f"[Learner] Starting up on {device}...")
@@ -563,7 +999,12 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
     target_net.eval()
 
     optimizer = optim.Adam(policy_net.parameters(), lr=cfg.LR)
-    memory = ReplayBuffer(cfg.BUFFER_SIZE)
+    # Capacity and batch are configured in trained steps; sequences hold SEQ_LEN trained steps each
+    memory = SequenceReplay(cfg.BUFFER_SIZE // cfg.SEQ_LEN)
+    seqs_per_batch = max(1, cfg.BATCH_SIZE // cfg.SEQ_LEN)
+    min_seqs = max(seqs_per_batch * 5, cfg.MIN_BUFFER_SIZE // cfg.SEQ_LEN)
+    print(f"[Learner] Sequence replay: {memory.buffer.maxlen} sequences x {cfg.SEQ_LEN} steps "
+          f"(burn-in {cfg.BURN_IN}, {cfg.N_STEP}-step returns), {seqs_per_batch} sequences per update.")
 
     total_steps_ingested, updates_done = load_checkpoint(
         cfg.AUTOSAVE_PATH, policy_net, target_net, optimizer, memory
@@ -582,6 +1023,7 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
     last_updates_count = updates_done
     start_time_total = time.time()
     last_steps_ingested = total_steps_ingested
+    rows_since_log = 0
 
     hyperparameters = {k: v for k, v in vars(cfg).items() if not k.startswith('_')}
 
@@ -596,153 +1038,31 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
                     break
                 # Deliberately NOT inside the try: a malformed transition must crash loudly,
                 # not silently drop the chunk.
-                for transition in chunk:
-                    memory.push(*transition)
-                    total_steps_ingested += 1
+                for seq in chunk:
+                    memory.push(seq)
+                    total_steps_ingested += seq["train_len"]
                 chunks_unrolled += 1
 
             if exp_queue.empty() and not any(p.is_alive() for p in actor_processes):
                 print("\n[Learner] All actors have finished their episodes and queue is drained. Finishing training...")
                 break
 
-            if len(memory) >= cfg.MIN_BUFFER_SIZE:
-                transitions = memory.sample(cfg.BATCH_SIZE)
-                batch_state, batch_action, batch_reward, batch_next_state, batch_done, batch_next_masks = zip(*transitions)
-
-                max_nodes = max(state[0].shape[0] for state in batch_state)
-                max_edges = max(state[1].shape[1] for state in batch_state)
-                max_next_nodes = max(n_state[0].shape[0] for n_state in batch_next_state)
-                max_next_edges = max(n_state[1].shape[1] for n_state in batch_next_state)
-                feature_dim = batch_state[0][0].shape[1]
-
-                batched_s_nodes = torch.zeros((cfg.BATCH_SIZE, max_nodes, feature_dim), device=device)
-                batched_s_H = torch.zeros((cfg.BATCH_SIZE, max_nodes, max_edges), device=device)
-                node_masks = torch.zeros((cfg.BATCH_SIZE, max_nodes), dtype=torch.bool, device=device)
-
-                batched_ns_nodes = torch.zeros((cfg.BATCH_SIZE, max_next_nodes, feature_dim), device=device)
-                batched_ns_H = torch.zeros((cfg.BATCH_SIZE, max_next_nodes, max_next_edges), device=device)
-                next_node_masks = torch.zeros((cfg.BATCH_SIZE, max_next_nodes), dtype=torch.bool, device=device)
-
-                batched_h = torch.zeros((cfg.BATCH_SIZE, cfg.LSTM_HIDDEN_DIM), device=device)
-                batched_c = torch.zeros((cfg.BATCH_SIZE, cfg.LSTM_HIDDEN_DIM), device=device)
-                batched_nh = torch.zeros((cfg.BATCH_SIZE, cfg.LSTM_HIDDEN_DIM), device=device)
-                batched_nc = torch.zeros((cfg.BATCH_SIZE, cfg.LSTM_HIDDEN_DIM), device=device)
-
-                for i in range(cfg.BATCH_SIZE):
-                    s_nodes, s_H = batch_state[i][0], batch_state[i][1]
-                    n_nodes, n_edges = s_H.shape
-                    batched_s_nodes[i, :n_nodes, :] = s_nodes.to(device)
-                    batched_s_H[i, :n_nodes, :n_edges] = s_H.to(device)
-                    node_masks[i, :n_nodes] = True
-
-                    ns_nodes, ns_H = batch_next_state[i][0], batch_next_state[i][1]
-                    nn_nodes, nn_edges = ns_H.shape
-                    batched_ns_nodes[i, :nn_nodes, :] = ns_nodes.to(device)
-                    batched_ns_H[i, :nn_nodes, :nn_edges] = ns_H.to(device)
-                    next_node_masks[i, :nn_nodes] = True
-
-                    # Load stored recurrent states (backwards-compatible with old 2-tuple checkpoints)
-                    if len(batch_state[i]) == 3:
-                        batched_h[i] = batch_state[i][2][0].squeeze(0).to(device)
-                        batched_c[i] = batch_state[i][2][1].squeeze(0).to(device)
-                        batched_nh[i] = batch_next_state[i][2][0].squeeze(0).to(device)
-                        batched_nc[i] = batch_next_state[i][2][1].squeeze(0).to(device)
-
-                batch_arange = torch.arange(cfg.BATCH_SIZE, device=device)
-
-                actions_t = torch.tensor(batch_action, dtype=torch.long, device=device)
-                act_idx, item_idx, rot_idx, map_idx = actions_t[:, 0], actions_t[:, 1], actions_t[:, 2], actions_t[:, 3]
-
-                # 1. Online Q-values conditioned on the action/item that was ACTUALLY taken.
-                #    (Without act_idx/item_idx, forward() conditions the item/rot/map heads on its own
-                #    argmax, so q_item_v[taken_item] would be evaluated under the wrong action.)
-                q_act_v, q_item_v, q_rot_v, q_map_v, _ = policy_net(
-                    batched_s_nodes, batched_s_H, (batched_h, batched_c),
-                    mask=node_masks, act_idx=act_idx, item_idx=item_idx
+            if len(memory) >= min_seqs:
+                current_loss, rows_trained = sequence_update(
+                    policy_net, target_net, optimizer, memory.sample(seqs_per_batch), cfg, device
                 )
-
-                # 2. Masked Double DQN target
-                with torch.no_grad():
-                    p_nh, _ = policy_net.encode(
-                        batched_ns_nodes, batched_ns_H, (batched_nh, batched_nc), mask=next_node_masks
-                    )
-
-                    next_act_masks = torch.as_tensor(np.stack([m[0] for m in batch_next_masks]), dtype=torch.bool, device=device)
-                    all_item_masks = torch.as_tensor(np.stack([m[1] for m in batch_next_masks]), dtype=torch.bool, device=device)
-                    all_space_masks = torch.as_tensor(np.stack([m[2] for m in batch_next_masks]), dtype=torch.bool, device=device)
-
-                    # Guard against all-False rows so argmax always lands on a legal index
-                    next_act_masks[~next_act_masks.any(dim=1), 0] = True
-                    next_act_idx = policy_net.get_action_q(p_nh).masked_fill(~next_act_masks, -1e9).argmax(dim=1)
-
-                    next_item_masks = all_item_masks[batch_arange, next_act_idx]
-                    next_item_masks[~next_item_masks.any(dim=1), 0] = True
-                    next_item_idx = policy_net.get_item_q(p_nh, next_act_idx).masked_fill(~next_item_masks, -1e9).argmax(dim=1)
-
-                    # Spatial mask: per-action default, overridden by the per-item mask for BUILD rows
-                    next_space_masks = all_space_masks[batch_arange, next_act_idx]
-                    build_rows = (next_act_idx == 3).nonzero(as_tuple=True)[0]
-                    if build_rows.numel() > 0:
-                        for row, it in zip(build_rows.tolist(), next_item_idx[build_rows].tolist()):
-                            custom = batch_next_masks[row][3].get(it)
-                            if custom is not None:
-                                next_space_masks[row] = torch.as_tensor(custom, dtype=torch.bool, device=device)
-                    next_space_masks[~next_space_masks.any(dim=1), 0] = True
-
-                    p_nq_rot, p_nq_map = policy_net.get_rot_and_map_q(p_nh, next_act_idx, next_item_idx)
-                    next_rot_idx = p_nq_rot.argmax(dim=1)
-                    next_map_idx = p_nq_map.view(cfg.BATCH_SIZE, -1).masked_fill(~next_space_masks, -1e9).argmax(dim=1)
-
-                    # Target net evaluates the policy net's (masked) choices, conditioned on the same act/item
-                    nq_act, nq_item, nq_rot, nq_map, _ = target_net(
-                        batched_ns_nodes, batched_ns_H, (batched_nh, batched_nc),
-                        mask=next_node_masks, act_idx=next_act_idx, item_idx=next_item_idx
-                    )
-
-                    next_uses_item = ((next_act_idx == 2) | (next_act_idx == 3) | (next_act_idx == 4) | (next_act_idx == 6)).float()
-                    next_uses_rot = (next_act_idx == 3).float()
-                    next_uses_map = (next_act_idx != 2).float()
-
-                    max_nq_act = nq_act[batch_arange, next_act_idx]
-                    max_nq_item = nq_item[batch_arange, next_item_idx] * next_uses_item
-                    max_nq_rot = nq_rot[batch_arange, next_rot_idx] * next_uses_rot
-                    max_nq_map = nq_map.view(cfg.BATCH_SIZE, -1)[batch_arange, next_map_idx] * next_uses_map
-
-                    # Branching-style target: mean over the heads the next action actually uses
-                    active_heads = 1.0 + next_uses_item + next_uses_rot + next_uses_map
-                    max_q = (max_nq_act + max_nq_item + max_nq_rot + max_nq_map) / active_heads
-
-                    r_tensor = torch.tensor(batch_reward, dtype=torch.float32, device=device)
-                    d_tensor = torch.tensor(batch_done, dtype=torch.float32, device=device)
-                    target_vals = r_tensor + cfg.GAMMA * max_q * (1.0 - d_tensor)
-
-                chosen_q_act = q_act_v[batch_arange, act_idx]
-                chosen_q_item = q_item_v[batch_arange, item_idx]
-                chosen_q_rot = q_rot_v[batch_arange, rot_idx]
-                chosen_q_map = q_map_v.view(cfg.BATCH_SIZE, -1)[batch_arange, map_idx]
-
-                uses_item = ((act_idx == 2) | (act_idx == 3) | (act_idx == 4) | (act_idx == 6)).float()
-                uses_rot = (act_idx == 3).float()
-                uses_map = (act_idx != 2).float()
-
-                # 3. Masked losses normalised by the number of rows that use each head, not BATCH_SIZE
-                def masked_mean(per_row, used):
-                    return (per_row * used).sum() / used.sum().clamp(min=1.0)
-
-                loss_act = nn.functional.smooth_l1_loss(chosen_q_act, target_vals)
-                loss_item = masked_mean(nn.functional.smooth_l1_loss(chosen_q_item, target_vals, reduction='none'), uses_item)
-                loss_rot = masked_mean(nn.functional.smooth_l1_loss(chosen_q_rot, target_vals, reduction='none'), uses_rot)
-                loss_map = masked_mean(nn.functional.smooth_l1_loss(chosen_q_map, target_vals, reduction='none'), uses_map)
-
-                loss = loss_act + loss_item + loss_rot + loss_map
-
-                optimizer.zero_grad()
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(policy_net.parameters(), max_norm=1.0)
-                optimizer.step()
+                rows_since_log += rows_trained
 
                 updates_done += 1
-                current_loss = loss.item()
+
+                # The caching allocator keeps freed GPU memory reserved; with variable-size padded batches it
+                # keeps growing (on Apple Silicon that is shared system RAM). Hand the unused part back now and then.
+                empty_every = getattr(cfg, 'EMPTY_CACHE_EVERY', 100)
+                if empty_every and updates_done % empty_every == 0:
+                    if device.type == "mps":
+                        torch.mps.empty_cache()
+                    elif device.type == "cuda":
+                        torch.cuda.empty_cache()
 
                 if updates_done % cfg.TARGET_UPDATE == 0:
                     target_net.load_state_dict(policy_net.state_dict())
@@ -760,7 +1080,8 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
                         steps_in_interval = total_steps_ingested - last_steps_ingested
                         ingestion_rate = steps_in_interval / elapsed_interval
 
-                        training_rate = updates_per_sec * cfg.BATCH_SIZE
+                        training_rate = rows_since_log / elapsed_interval  # trained steps per second
+                        rows_since_log = 0
                         utd_ratio = training_rate / ingestion_rate if ingestion_rate > 0 else 0.0
 
                         try:
@@ -823,6 +1144,9 @@ def main():
             os.remove(STOP_TRAIN_FILE)
         except OSError:
             pass
+
+    # Same id in every actor's CSV rows, so the dashboard can tell training runs apart (inherited by spawn)
+    os.environ["FACTORIO_RUN_ID"] = time.strftime("%Y%m%d_%H%M%S")
 
     cpu_device = torch.device("cpu")
     if torch.cuda.is_available():

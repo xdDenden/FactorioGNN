@@ -1,6 +1,48 @@
 -- control.lua
 local json = require("json")
 
+-- Item count of one inventory (0 if the entity doesn't have it)
+local function inv_count(inv)
+    if inv and inv.valid then return inv.get_item_count() end
+    return 0
+end
+
+-- Name of the first item in an inventory (furnace source is a single slot, so this is "what is smelting")
+local function inv_first_item(inv)
+    if inv and inv.valid and not inv.is_empty() then
+        for i = 1, #inv do
+            local stack = inv[i]
+            if stack.valid_for_read then return stack.name end
+        end
+    end
+    return nil
+end
+
+-- What is inside a machine: lets Python mask take/insert and gives the GNN fuel/input/output state.
+--   fuel_count   : items in the fuel slot (burner entities)
+--   fuel_item    : which fuel is in it (a burner fuel slot holds one item type)
+--   input_count  : items waiting to be processed (furnace source / assembler input / lab input)
+--   input_item   : item in the furnace source slot (furnaces only accept one item type at a time)
+--   output_count : finished items ready to be taken (furnace result / assembler output)
+local function add_inventory_info(entity, entity_data)
+    local fuel_ok, fuel = pcall(function() return entity.get_fuel_inventory() end)
+    if fuel_ok and fuel then
+        entity_data.fuel_count = inv_count(fuel)
+        entity_data.fuel_item = inv_first_item(fuel)
+    end
+    if entity.type == "furnace" then
+        local src = entity.get_inventory(defines.inventory.furnace_source)
+        entity_data.input_count = inv_count(src)
+        entity_data.input_item = inv_first_item(src)
+        entity_data.output_count = inv_count(entity.get_inventory(defines.inventory.furnace_result))
+    elseif entity.type == "assembling-machine" then
+        entity_data.input_count = inv_count(entity.get_inventory(defines.inventory.assembling_machine_input))
+        entity_data.output_count = inv_count(entity.get_inventory(defines.inventory.assembling_machine_output))
+    elseif entity.type == "lab" then
+        entity_data.input_count = inv_count(entity.get_inventory(defines.inventory.lab_input))
+    end
+end
+
 local function scan_entities()
     local entities_list = {}
     local surface = game.surfaces[1]
@@ -203,6 +245,8 @@ local function scan_entities()
 			--entity_data.products_finished = entity.products_finished or "None" --products finished
 			--entity_data.mining_target = entity.mining_target and entity.mining_target.name or "none"
 		end
+
+        add_inventory_info(entity, entity_data)
 
         table.insert(entities_list, entity_data)
     end
@@ -590,6 +634,56 @@ commands.add_command("build", "", function(event)
   end
 end)
 
+-- Where does each building fit? /placeable <x0> <y0> <building ids...>
+-- Same check as /build for every cell of the 17x17 view starting at (x0, y0), so the build mask is exact.
+-- Reply: "<id>:<hex>[:<hex>:<hex>:<hex>] ..." 289 bits per rotation (row by row, padded to 37 bytes);
+-- one rotation for square buildings, four where turning the building changes its footprint.
+commands.add_command("placeable", "", function(event)
+    local params = {}
+    for word in (event.parameter or ""):gmatch("%S+") do
+        table.insert(params, tonumber(word))
+    end
+    local surface = game.surfaces[1]
+    local x0, y0 = params[1], params[2]
+    local manual = defines.build_check_type.manual
+    local hex = {}
+    for i = 0, 15 do hex[i] = string.format("%x", i) end
+
+    local parts = {}
+    for p = 3, #params do
+        local building = buildings[params[p]]
+        if building then
+            local box = prototypes.entity[building].collision_box
+            local width = box.right_bottom.x - box.left_top.x
+            local height = box.right_bottom.y - box.left_top.y
+            local rotations = 4
+            if math.abs(width - height) < 0.01 and building ~= "offshore-pump" then rotations = 1 end
+            local part = {tostring(params[p])}
+            for r = 0, rotations - 1 do
+                local out, nibble, bits = {}, 0, 0
+                for gy = 0, 16 do
+                    for gx = 0, 16 do
+                        local ok = surface.can_place_entity{name = building, position = {x0 + gx, y0 + gy},
+                            force = "AI", direction = r * 4, build_check_type = manual}
+                        nibble = nibble * 2 + (ok and 1 or 0)
+                        bits = bits + 1
+                        if bits == 4 then
+                            out[#out + 1] = hex[nibble]
+                            nibble, bits = 0, 0
+                        end
+                    end
+                end
+                -- 289 bits = 72 nibbles + 1 bit; pad to 37 whole bytes
+                out[#out + 1] = hex[nibble * 8]
+                out[#out + 1] = "0"
+                part[#part + 1] = table.concat(out)
+            end
+            parts[#parts + 1] = table.concat(part, ":")
+        end
+    end
+    rcon.print(table.concat(parts, " "))
+end)
+
 commands.add_command("rotate", "Rotate building at position: /rotate <x> <y> <direction(0-3)>", function(event)
     local params = {}
     for param in string.gmatch(event.parameter or "", "%S+") do
@@ -668,11 +762,28 @@ commands.add_command("mine", "", function(event)
         force = "AI"
     }[1]
 
-    --find the entity we want to mine
-    local entity = game.surfaces[1].find_entities_filtered{
-        position = {x, y},
-        radius = 1
-    }[1]
+    --find the entity we want to mine: whole target tile, ore/trees/rocks first, never the character
+    local candidates = game.surfaces[1].find_entities_filtered{
+        area = {{x, y}, {x + 1, y + 1}}
+    }
+    local entity = nil
+    -- Exact tile first: a neighbouring tree overlaps this tile too and used to be chopped instead,
+    -- which left a tile in the Python mine mask that had no tree any more.
+    for _, exact in ipairs({true, false}) do
+        for _, wanted in ipairs({"resource", "tree", "simple-entity"}) do
+            for _, e in pairs(candidates) do
+                local on_tile = math.floor(e.position.x) == math.floor(x) and math.floor(e.position.y) == math.floor(y)
+                if e.valid and e.type == wanted and (on_tile or not exact) then entity = e break end
+            end
+            if entity then break end
+        end
+        if entity then break end
+    end
+    if not entity then
+        for _, e in pairs(candidates) do
+            if e.valid and e.type ~= "character" and e.type ~= "character-corpse" then entity = e break end
+        end
+    end
 
     if not character then
         rcon.print("ERROR: No AI character found")
@@ -682,7 +793,14 @@ commands.add_command("mine", "", function(event)
         rcon.print("ERROR: Nothing to mine at (" .. x .. ", " .. y .. ")")
         return
     end
-    if character.mine_entity(entity, true) then
+    -- mine_entity returns false for ore although the ore WAS mined: the tile still has ore left, so the
+    -- entity is not removed. Judge ore by whether its amount went down (or the tile is used up).
+    local amount_before = entity.type == "resource" and entity.amount or nil
+    local mined = character.mine_entity(entity, true)
+    if amount_before and (not entity.valid or entity.amount < amount_before) then
+        mined = true
+    end
+    if mined then
         rcon.print("OK: mined at " .. x .. ", " .. y)
     else
         rcon.print("ERROR: Could not mine at (" .. x .. ", " .. y .. ")")
@@ -1039,14 +1157,31 @@ commands.add_command("c_recipe", "Set recipe in machine: /c_recipe <x> <y> <reci
     local machine = entities[1]
 
     -- 2. Set the recipe (unchanged mechanism; wrapped so a Lua error is reported instead of swallowed)
-    local ok, err = pcall(function() machine.recipe = recipe_name end)
+    -- Factorio 2.0: LuaEntity has no writable `recipe` key ("LuaEntity doesn't contain key recipe"),
+    -- the API is set_recipe()/get_recipe().
+    local ok, removed = pcall(function() return machine.set_recipe(recipe_name) end)
     if not ok then
-        rcon.print("ERROR: setting recipe failed: " .. tostring(err))
+        rcon.print("ERROR: setting recipe failed: " .. tostring(removed))
         return
     end
 
+    -- set_recipe() takes the old contents out of the machine and returns them as a list. Give them back to
+    -- the agent, like the game does for a player (they used to be lost). What does not fit is dropped next
+    -- to the machine.
+    local character = surface.find_entities_filtered{name = "character", force = "AI"}[1]
+    for _, item in pairs(removed or {}) do
+        local stack = {name = item.name, count = item.count, quality = item.quality}
+        if character then
+            stack.count = stack.count - character.insert(stack)
+        end
+        if stack.count > 0 then
+            surface.spill_item_stack{position = machine.position, stack = stack}
+        end
+    end
+
     -- 3. Verify it worked
-    if machine.recipe and machine.recipe.name == recipe_name then
+    local current = machine.get_recipe()
+    if current and current.name == recipe_name then
         rcon.print("OK: Recipe " .. recipe_name .. " set in " .. machine.name .. " at (" .. x .. ", " .. y .. ")")
     else
         rcon.print("ERROR: Recipe '" .. recipe_name .. "' is incompatible with " .. machine.name)
@@ -1095,16 +1230,17 @@ commands.add_command("take", "Take items from machine: /take <x> <y>", function(
         rcon.print("ERROR: Cannot take items from character!")
         return
     end
-    -- Liste aller möglichen Inventar-Typen
-    local inventory_types = {
-        defines.inventory.chest,
-        defines.inventory.furnace_result,
-        defines.inventory.furnace_source,
-        defines.inventory.assembling_machine_output,
-        defines.inventory.assembling_machine_input,
-        defines.inventory.lab_input,
-        defines.inventory.fuel,
-    }
+    -- Only OUTPUT inventories. Taking from fuel / source / input slots used to undo the agent's own
+    -- inserts (coal went back out of the drill it just fuelled). The inventory ids overlap between
+    -- entity types, so pick them per type instead of trying every id on every machine.
+    local inventory_types = {}
+    if machine.type == "furnace" then
+        inventory_types = {defines.inventory.furnace_result}
+    elseif machine.type == "assembling-machine" then
+        inventory_types = {defines.inventory.assembling_machine_output}
+    elseif machine.type == "container" then
+        inventory_types = {defines.inventory.chest}
+    end
 
     local items_taken = false
 
@@ -1218,7 +1354,7 @@ commands.add_command("reset", "", function(event)
     end
 
     -- Set game speed
-    game.speed = 4
+    game.speed = 10  -- tick mode: only sets how fast each /advance finishes; 10 was the measured sweet spot for 7 servers
 
     -- Spawn new AI character
     surface.create_entity{

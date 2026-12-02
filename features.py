@@ -78,7 +78,7 @@ def map_items(char_info: CharInfo, bounds: Tuple[int, int, int, int]) -> Dict[st
         item_id = ITEM_MAP.get(clean_name, 0)
 
         if item_id != 0:
-            inventory_map[item_id] = count
+            inventory_map[item_id] = inventory_map.get(item_id, 0) + count  # one entry per stack: sum them
 
     return {
         "x": norm_x,
@@ -135,7 +135,13 @@ def to_feature_row(e: Entity, bounds: Tuple[int, int, int, int]) -> Dict[str, An
         "mining_target": None,
         "rotation": None,
         "products_finished": None,
+        "fuel_count": None,
+        "input_count": None,
+        "output_count": None,
     }
+    for field in ("fuel_count", "input_count", "output_count"):
+        if hasattr(e, field):
+            base[field] = getattr(e, field)
 
     # Optional fields per entity type
     if hasattr(e, "status"):

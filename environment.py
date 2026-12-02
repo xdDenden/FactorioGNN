@@ -13,31 +13,115 @@ from FactorioHGNN import preprocess_features_for_gnn, create_functional_hypergra
 from GNNtoFactorio import translateGNNtoFactorio
 from ActionMasking import get_action_masks
 from OrePatchDetector import OrePatchDetector
-from mappings import ID_TO_ITEM, ID_TO_ACTION
+from mappings import ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP
 
 
-# ============================================================
+# ============================================================================================================
 # REWARD DEFINITION
-# Kept in one place so it is identical across all RQ1 ablations (H_grid only / pairwise / dual).
-# Per-step rewards stay roughly within [-0.1, 5] (previously -0.5 ... 300).
-# ============================================================
+# ============================================================================================================
+# Kept in one place so it is identical across all RQ1 ablations (H_grid only / pairwise / dual hypergraph).
+#
+# Guiding principle: the agent is paid for what the FACTORY does, not for what it looks like. Every structural
+# signal that could be satisfied without anything happening in the game has been exploited so far:
+#   - raw edge counts           -> unpowered assemblers + power poles until the map ran out of space (Dec 2026)
+#   - recipe-valued production  -> switching recipes re-valued old output
+#   - potential-based shaping   -> charged every step, so building LESS raised the score
+# So every reward below is tied to something the game itself reports as having happened (a machine working,
+# a product finished, an item crafted/obtained), and nothing structural is paid on its own.
+#
+# Rough size per 2000-step episode (so no single part can drown the others):
+#   failed_action      -0.5 .. -1.3 in practice
+#   crafting           <= ~2.0 (capped)
+#   working edges      ~0.7 for the first working link, ~2.4 for 10, ~4.6 for 100 (log scale, one-time record)
+#   working machines   0.01 per machine per step -> up to 20 per machine that runs the whole episode
+#   firsts             1 .. 5 each, once per machine type / recipe
+#   production         0.05 .. 0.5 per finished product
+#   milestones         <= ~13 in total, once per item
+# ============================================================================================================
 REWARD = {
-    # An action the game rejected (reported via "ERROR" from control.lua)
-    "failed_action": -0.1,
+    # --------------------------------------------------------------------------------------------------------
+    # FAILED ACTION  (every step the game answers "ERROR")
+    # Intent: an attempt that does nothing should cost a little, so the agent prefers actions that do something.
+    # Why so small: the masks already remove everything that is structurally impossible (game-exact build
+    # cells, insert compatibility, reach). What is left are failures the agent cannot see coming (an item got
+    # used up, the target moved out of reach while walking). At -0.1 avoiding failure dominated the return and
+    # the agent learned to only walk around; at -0.02 it is a tie-breaker, not a goal.
+    # --------------------------------------------------------------------------------------------------------
+    "failed_action": -0.02,
 
-    # Hand crafting of useful early items, decaying, capped
+    # --------------------------------------------------------------------------------------------------------
+    # HAND CRAFTING  (successful /craft of an item in USEFUL_EARLY_CRAFTS)
+    # Intent: bootstrap. Before anything can be automated the agent has to learn that crafting turns its
+    # inventory into buildings and intermediates. This is the very first step of every factory.
+    # Why decaying + capped: craft i pays craft_k / (1 + craft_alpha * i) and stops after craft_cap crafts
+    # (~2.0 in total). It is used up within the first few dozen steps of an episode, so it can never become the
+    # goal itself; once learned it is a constant that no longer steers the policy (greedy evals show 2.03).
+    # --------------------------------------------------------------------------------------------------------
     "craft_k": 0.2,
     "craft_alpha": 0.2,
     "craft_cap": 30,
 
-    # Potential-based shaping (Ng et al. 1999): r += gamma * Phi(s') - Phi(s)
-    # Phi_edges   = edge_k    * ln(1 + functional edges)       (diminishing: no edge spam)
-    # Phi_working = working_k * machines currently working     (must stay working to keep it)
-    # Building then tearing down nets <= 0, so place/mine loops cannot be farmed.
+    # --------------------------------------------------------------------------------------------------------
+    # WORKING EDGES  (new record of connections between machines that have actually run)
+    # Intent: the step between "a machine works" and "the factory works" is connecting machines: a drill
+    # feeding a furnace, an inserter feeding an assembler, a steam engine powering it. Production alone is
+    # paid too late for exploration to find it, so the connection is paid as soon as it is real.
+    #
+    # An edge from Edging.py only counts when ALL of these hold (see FactorioEnv._working_edge_count):
+    #   1. It touches an EDGE_ANCHOR machine (drill, furnace, assembler, lab, boiler, steam engine, ...).
+    #      Pole-to-pole wires, belt chains and pump-to-pipe links on their own never count.
+    #   2. Every endpoint that reports a status to us (machines, inserters) has been "working" at least once in
+    #      this episode. Poles, belts, pipes and chests report no status and are covered by rule 1.
+    #      An idle inserter reports "waiting for source items", an unpowered assembler "no power", so neither
+    #      counts until it really does something.
+    #   3. Power supply counts once per powered machine, not once per pole that reaches it. More poles around
+    #      the same assembler add nothing.
+    # Paid as edge_k * (ln(1 + new record) - ln(1 + old record)), only when the record of this episode rises:
+    #   - log scale: the first links are worth the most, a hundred more links are worth less than the first few
+    #     (spam does not scale)
+    #   - record: nothing is ever taken back, and tearing down + rebuilding the same thing pays nothing
+    # History: until Dec 2026 any pole-to-assembler link counted, even without a power source. The agent learned
+    # to fill the map with unpowered assemblers and poles (~240 edges = ln(241) = 5.5 per episode) while real
+    # production fell to almost zero.
+    # --------------------------------------------------------------------------------------------------------
     "edge_k": 1.0,
-    "working_k": 0.5,
 
-    # Automated output (products_finished of machines), high-water mark, per item
+    # --------------------------------------------------------------------------------------------------------
+    # WORKING MACHINES  (every step, for every PAID_WORKING machine whose status is "working" right now)
+    # Intent: a factory is something that keeps running. This is the dense, steady signal that a built and
+    # supplied machine is worth more the longer it runs, and that keeping it supplied (fuel, ore, power) pays.
+    # Why it can't be farmed: "working" is the game's own status. A machine stops by itself when its input,
+    # fuel or power runs out or its output is full (a drill with nothing in front of it blocks after one item),
+    # so the only way to keep collecting is to keep the machine supplied and its output moving.
+    # Infrastructure (offshore pump, boiler, steam engine) is excluded, see PAID_WORKING: a lone offshore pump
+    # always reports "working". It pays through the machines it ends up powering instead.
+    # --------------------------------------------------------------------------------------------------------
+    "working_step": 0.01,
+
+    # --------------------------------------------------------------------------------------------------------
+    # FIRSTS  (once per episode: first time a machine type works / a recipe is finished by a machine)
+    # Intent: discovery bonuses for each new rung of the tech ladder (burner drill -> furnace -> power ->
+    # assembler -> circuits). They are big compared to the dense rewards on purpose: reaching a new stage is
+    # rare during exploration and should stand out clearly in the n-step returns.
+    # Why it can't be farmed: once per type per episode, and things that already work when the episode starts
+    # are part of the baseline (see reset). The offshore pump is excluded for the same reason as above.
+    # --------------------------------------------------------------------------------------------------------
+    "first_working": {
+        "burner-mining-drill": 2.0, "stone-furnace": 2.0, "electric-mining-drill": 3.0,
+        "assembling-machine-1": 5.0, "boiler": 1.0, "steam-engine": 3.0, "lab": 5.0,
+    },
+    "first_working_default": 1.0,
+    "first_product": {"iron-gear-wheel": 2.0, "copper-cable": 2.0, "electronic-circuit": 5.0},
+    "first_product_default": 1.0,
+
+    # --------------------------------------------------------------------------------------------------------
+    # PRODUCTION  (every product a machine finished since the last step)
+    # Intent: the actual objective. Automated output, valued by how far up the chain it is (a circuit needs
+    # cables and plates, a plate only ore), so a longer chain is worth more than many short ones.
+    # Why it can't be farmed: counted per machine from the game's products_finished counter (FactorioEnv.
+    # _new_production). Switching a recipe can't re-value old output, a rebuilt machine starts from 0, and a
+    # failed scan can't pay the same products twice. Refunded ingredients on recipe change are not products.
+    # --------------------------------------------------------------------------------------------------------
     "production": {
         "electronic-circuit": 0.5,
         "iron-gear-wheel": 0.15,
@@ -45,7 +129,13 @@ REWARD = {
     },
     "production_default": 0.05,  # plates, bricks, everything else
 
-    # One-time inventory milestones (small: reachable by hand, so they must not dominate)
+    # --------------------------------------------------------------------------------------------------------
+    # MILESTONES  (once per episode: first time an item shows up in the agent's inventory)
+    # Intent: a curriculum through the material chain (ore -> plate -> gear/cable -> circuit). Whether the agent
+    # mined, crafted or took the item from a machine doesn't matter; it learned how to get it.
+    # Why small and one-time: everything here can be reached by hand, so it must not compete with automation.
+    # Items in the starting inventory are part of the baseline and pay nothing.
+    # --------------------------------------------------------------------------------------------------------
     "milestones": {
         "iron-ore": 0.5, "copper-ore": 0.5, "coal": 0.5, "stone": 0.5,
         "iron-plate": 1.0, "copper-plate": 1.0,
@@ -62,8 +152,8 @@ USEFUL_EARLY_CRAFTS = {
     "boiler", "steam-engine", "offshore-pump"
 }
 
-# Entities that actually produce/process something. Used for the "working machines" potential and
-# for deciding which functional edges count (an edge must touch one of these).
+# Entities that actually produce/process something (incl. power generation). Used for the working-machines
+# metric and as the base of the sets below.
 PRODUCTION_ENTITIES = {
     "burner-mining-drill", "electric-mining-drill", "pumpjack",
     "stone-furnace", "steel-furnace",
@@ -72,7 +162,17 @@ PRODUCTION_ENTITIES = {
     "boiler", "steam-engine", "offshore-pump",
 }
 
-STATUS_WORKING = 1
+STATUS_WORKING = 1  # defines.entity_status.working (checked live: Factorio 2.0.72)
+
+# Machines that are paid for working: they mine, smelt, craft or research something. Infrastructure
+# (offshore pump, boiler, steam engine) is left out so it can't be spammed for a steady income.
+PAID_WORKING = PRODUCTION_ENTITIES - {"offshore-pump", "boiler", "steam-engine"}
+
+# An edge has to touch one of these to count as a working edge. The offshore pump is not one: it reports
+# "working" as soon as it stands in water, so pump-to-pipe links would be free. Its link to a boiler still
+# counts, through the boiler, once the boiler has run.
+EDGE_ANCHORS = PRODUCTION_ENTITIES - {"offshore-pump"}
+NO_RECIPE = {"", "No Recipe", "None"}
 
 
 class PatchNode:
@@ -105,6 +205,7 @@ class FactorioEnv:
         self.current_bounds = None
         self.current_patches = []
         self.patch_nodes = []
+        self.tree_tiles = set()  # exact tiles with a tree on them (mine mask); updated when one is chopped
 
         # Movement State Tracking
         self.move_state = {'active': False, 'target': (0.0, 0.0), 'timer': 0}
@@ -113,19 +214,28 @@ class FactorioEnv:
     # ------------------------------------------------------------------ episode bookkeeping
     def _reset_episode_state(self):
         self.milestones = set()
-        self.max_total_production_seen = 0.0
+        self.production_total = 0.0   # weighted value of everything machines finished this episode
+        self._finished = {}           # (machine, x, y) -> last seen products_finished
+        self.first_working = set()
+        self.first_products = set()
+        self.max_edges = 0
         self.successful_crafts = 0
         self.patch_nodes = []
+        self.tree_tiles = set()
         self.reward_breakdown = self._init_reward_breakdown()
         self.move_state = {'active': False, 'target': (0.0, 0.0), 'timer': 0}
 
-        # Potential-based shaping state
-        self._phi_edges = 0.0
-        self._phi_working = 0.0
+        self._placeable_key = None    # cache key / result of the game's own placement check
+        self._placeable = None
 
         # Graph cache (functional hypergraph is only rebuilt when the set of buildings changes)
-        self._current_edge_count = 0
+        self._current_edge_count = 0   # structural functional edges (old metric, kept for comparison)
+        self._functional_edges = []    # edges of the last graph rebuild (Edging.py)
         self._last_signature = None
+
+        # Which machines have run in this episode (for the working-edge reward)
+        self._worked = set()           # (name, x, y) seen with status "working" at least once
+        self._reports_status = set()   # (name, x, y) of entities in the last scan that report a status at all
         if hasattr(self, "_last_H_func"):
             del self._last_H_func
         self.graph_rebuilds = 0
@@ -134,6 +244,7 @@ class FactorioEnv:
         self.steps = 0
         self.failed_actions = 0
         self.working_sum = 0
+        self.producing_sum = 0
         self.raw_products = 0
         self.actions_by_type = Counter()
         self.failures_by_type = Counter()
@@ -148,8 +259,9 @@ class FactorioEnv:
         return {
             "failed_action": {"sum": 0.0, "count": 0},
             "crafting_reward": {"sum": 0.0, "count": 0},
-            "edge_shaping": {"sum": 0.0, "count": 0},
-            "working_shaping": {"sum": 0.0, "count": 0},
+            "edge_record": {"sum": 0.0, "count": 0},
+            "working_reward": {"sum": 0.0, "count": 0},
+            "first_reward": {"sum": 0.0, "count": 0},
             "production_reward": {"sum": 0.0, "count": 0},
             "milestone_reward": {"sum": 0.0, "count": 0},
         }
@@ -176,6 +288,12 @@ class FactorioEnv:
             time.sleep(2.0)
             # 2. Process into Patches (Midpoints)
             if raw_ores:
+                # Trees: exact tiles for the mine mask (a forest's convex hull is mostly empty ground)
+                self.tree_tiles = {
+                    (math.floor(float(o['x'])), math.floor(float(o['y'])))
+                    for o in raw_ores
+                    if o.get('type') == 'tree' or 'tree' in str(o.get('name', ''))
+                }
                 detector = OrePatchDetector(raw_ores)
                 patches = detector.process_patches()
 
@@ -193,11 +311,14 @@ class FactorioEnv:
             self._record_tick()
 
             # Baselines so the agent is only rewarded for NEW progress
-            self.max_total_production_seen = self._weighted_production()
+            self._new_production()
+            self.first_working = self._working_types()
+            self.first_products = {e.get('recipe_name') for e in self._last_raw_entities
+                                   if self._int(e.get('products_finished')) > 0}
+            self.max_edges = self._working_edge_count()
             for item in self._last_raw_player.get("inventory", []):
                 if item.get("count", 0) > 0:
                     self.milestones.add(item.get("name", "unknown"))
-            self._phi_edges, self._phi_working = self._potentials()
 
             return obs
         except Exception as e:
@@ -206,6 +327,44 @@ class FactorioEnv:
 
     def close(self):
         self.receiver.disconnect()
+
+    def mask_kwargs(self, available_items):
+        """Everything get_action_masks needs for the current state (same call for training, eval and play)."""
+        player = self._last_raw_player
+        # char_info lists one entry per STACK: sum them ({name: count} kept only the last stack)
+        inventory = Counter()
+        for i in player.get('inventory', []):
+            inventory[i.get('name')] += i.get('count', 0)
+        return dict(
+            entities=self._last_raw_entities,
+            player_info=player,
+            inventory=dict(inventory),
+            available_items=available_items,
+            bounds=self.current_bounds,
+            patches=self.current_patches,
+            move_state=self.move_state,
+            tree_tiles=self.tree_tiles,
+            placeable=self._get_placeable(inventory),
+        )
+
+    def _get_placeable(self, inventory):
+        """
+        Asks the game where each building in the inventory fits in the current view (whole footprint, trees,
+        water, cliffs, the character itself). Only asked again when something relevant changed.
+        None -> the masks fall back to the centre-tile check.
+        """
+        ids = tuple(sorted(ITEM_MAP[n] for n, c in inventory.items()
+                           if c > 0 and n in MACHINE_NAME_MAP and ITEM_MAP.get(n, 0) > 0))
+        pos = self._last_raw_player.get('pos', {})
+        key = (self.current_bounds, ids, self._last_signature, len(self.tree_tiles), pos.get('x'), pos.get('y'))
+        if key != self._placeable_key:
+            try:
+                self._placeable = self.receiver.placeable(self.current_bounds[0], self.current_bounds[2], ids)
+                self._placeable_key = key
+            except Exception as e:
+                print(f"[actor {self.actor_id}] /placeable failed ({e}); using the centre-tile build mask")
+                return None
+        return self._placeable
 
     # ------------------------------------------------------------------ observation
     @staticmethod
@@ -222,6 +381,7 @@ class FactorioEnv:
         if scan_entities or not hasattr(self, '_last_raw_entities'):
             raw_entities = self.receiver.scan_entities()
             self._last_raw_entities = raw_entities
+            self._note_working(raw_entities)
         else:
             raw_entities = self._last_raw_entities
 
@@ -256,7 +416,8 @@ class FactorioEnv:
         if (signature != self._last_signature or not hasattr(self, '_last_H_func')
                 or self._last_H_func.shape[0] != total_nodes):
             functional_edges = Edging.translateEntitesToEdges(self.receiver, raw_entities=raw_entities)
-            self._current_edge_count = self._count_functional_edges(functional_edges)
+            self._functional_edges = functional_edges or []
+            self._current_edge_count = self._count_functional_edges(self._functional_edges)
 
             # No zero row concatenation (dont ask lol)
             # We pass 'total_nodes' (which includes the player) directly to the creator
@@ -293,6 +454,43 @@ class FactorioEnv:
                 count += 1
         return count
 
+    @staticmethod
+    def _entity_key(name, x, y):
+        return (name or '', x, y)
+
+    def _note_working(self, raw_entities):
+        """Remembers every entity seen working in this episode (called after each entity scan)."""
+        self._reports_status = set()
+        for e in raw_entities or []:
+            if 'status' not in e:      # poles, belts, pipes, chests: the scan reports no status for them
+                continue
+            key = self._entity_key(e.get('machine_name'), e.get('x'), e.get('y'))
+            self._reports_status.add(key)
+            if self._int(e.get('status')) == STATUS_WORKING:
+                self._worked.add(key)
+
+    def _working_edge_count(self):
+        """
+        Functional edges that have done something (the WORKING EDGES reward, see REWARD["edge_k"]):
+          1. the edge touches an EDGE_ANCHOR machine (pole wires, belt chains, pump-to-pipe never count),
+          2. every endpoint that reports a status has been "working" at least once this episode,
+          3. power supply counts once per powered machine, however many poles reach it.
+        Recomputed every step from the cached edges, because machines start working without the layout changing.
+        """
+        counted = set()
+        for e in self._functional_edges:
+            relation = e.get('relation_type')
+            if relation == 'power_wire':
+                continue
+            a = self._entity_key(e.get('from_name'), e.get('from_x'), e.get('from_y'))
+            b = self._entity_key(e.get('to_name'), e.get('to_x'), e.get('to_y'))
+            if a[0] not in EDGE_ANCHORS and b[0] not in EDGE_ANCHORS:
+                continue
+            if any(k in self._reports_status and k not in self._worked for k in (a, b)):
+                continue
+            counted.add(('power', b) if relation == 'power_supply' else (a, b))
+        return len(counted)
+
     def _record_tick(self):
         tick = self._last_raw_player.get('tick')
         if tick is None:
@@ -326,11 +524,18 @@ class FactorioEnv:
                 self.move_state['target'] = (final_x, final_y)
                 self.move_state['timer'] = 0
 
+        if action_idx == 7:  # Action: WAIT (no command, only game time passes)
+            should_send_rcon = False
+            log_msg = "Wait"
+
         if should_send_rcon:
             log_msg = translateGNNtoFactorio(
                 final_x, final_y, action_idx, item_idx, rotation_idx, self.receiver, verbose=self.cfg.VERBOSE
             )
         action_failed = "FAILED" in log_msg
+        if action_idx == 1 and (not action_failed or "Nothing to mine" in log_msg):
+            # A chopped tree is gone, and so is one that turned out not to be there
+            self.tree_tiles.discard((int(final_x), int(final_y)))
         act_name = ID_TO_ACTION.get(action_idx, str(action_idx))
         self.actions_by_type[act_name] += 1
         if action_failed:
@@ -379,25 +584,37 @@ class FactorioEnv:
             if e.get('machine_name', '') in PRODUCTION_ENTITIES and int(e.get('status', 0) or 0) == STATUS_WORKING
         )
 
-    def _weighted_production(self):
-        total = 0.0
-        raw = 0
-        for e in self._last_raw_entities:
-            finished = e.get('products_finished', 0)
-            try:
-                finished = int(finished)
-            except (TypeError, ValueError):  # Lua sends "None" for some entities
-                continue
-            recipe = e.get('recipe_name', '')
-            total += finished * REWARD["production"].get(recipe, REWARD["production_default"])
-            raw += finished
-        self._last_raw_products = raw
-        return total
+    @staticmethod
+    def _int(value):
+        try:
+            return int(value)
+        except (TypeError, ValueError):  # Lua sends "None" for some entities
+            return 0
 
-    def _potentials(self):
-        phi_e = REWARD["edge_k"] * math.log1p(self._current_edge_count)
-        phi_w = REWARD["working_k"] * self._working_machines()
-        return phi_e, phi_w
+    def _working_types(self):
+        return {e.get('machine_name', '') for e in self._last_raw_entities
+                if self._int(e.get('status')) == STATUS_WORKING}
+
+    def _new_production(self):
+        """
+        (weighted value, count, recipes) of products finished since the last call.
+        Counted per machine, so changing a recipe can't re-value old output. A lower count means the machine
+        was rebuilt. Machines missing from a scan keep their count, so a failed scan can't pay twice.
+        """
+        value, count, recipes = 0.0, 0, set()
+        for e in self._last_raw_entities:
+            finished = self._int(e.get('products_finished'))
+            key = (e.get('machine_name', ''), e.get('x'), e.get('y'))
+            last = self._finished.get(key, 0)
+            new = finished - last if finished >= last else finished
+            self._finished[key] = finished
+            if new > 0:
+                recipe = e.get('recipe_name') or ''
+                value += new * REWARD["production"].get(recipe, REWARD["production_default"])
+                count += new
+                if recipe not in NO_RECIPE:
+                    recipes.add(recipe)
+        return value, count, recipes
 
     def _compute_reward(self, action_failed, action_idx, item_idx=0):
         reward = 0.0
@@ -416,24 +633,33 @@ class FactorioEnv:
                 reward += self._add("crafting_reward", r)
                 self.successful_crafts += 1
 
-        # 3. Potential-based shaping on topology (edges) and sustained operation (working machines)
-        phi_e, phi_w = self._potentials()
-        r_e = self.gamma * phi_e - self._phi_edges
-        r_w = self.gamma * phi_w - self._phi_working
-        if abs(r_e) > 1e-9:
-            reward += self._add("edge_shaping", r_e)
-        if abs(r_w) > 1e-9:
-            reward += self._add("working_shaping", r_w)
-        self._phi_edges, self._phi_working = phi_e, phi_w
-        self.working_sum += self._working_machines()
+        # 3. New record of working edges (never taken back), see REWARD["edge_k"]
+        edges = self._working_edge_count()
+        if edges > self.max_edges:
+            r = REWARD["edge_k"] * (math.log1p(edges) - math.log1p(self.max_edges))
+            reward += self._add("edge_record", r)
+            self.max_edges = edges
 
-        # 4. Automated production (high-water mark: mining & re-placing a machine cannot farm it)
-        current = self._weighted_production()
-        if current > self.max_total_production_seen:
-            r = current - self.max_total_production_seen
-            reward += self._add("production_reward", r)
-            self.max_total_production_seen = current
-        self.raw_products = max(self.raw_products, getattr(self, "_last_raw_products", 0))
+        # 4. Machines working right now, new products, and firsts
+        paid = sum(1 for e in self._last_raw_entities
+                   if e.get('machine_name', '') in PAID_WORKING and self._int(e.get('status')) == STATUS_WORKING)
+        if paid:
+            reward += self._add("working_reward", REWARD["working_step"] * paid)
+        self.working_sum += self._working_machines()
+        self.producing_sum += paid
+
+        value, count, recipes = self._new_production()
+        if count:
+            reward += self._add("production_reward", value)
+            self.production_total += value
+            self.raw_products += count
+
+        for name in (self._working_types() & PRODUCTION_ENTITIES) - {"offshore-pump"} - self.first_working:
+            reward += self._add("first_reward", REWARD["first_working"].get(name, REWARD["first_working_default"]))
+            self.first_working.add(name)
+        for recipe in recipes - self.first_products:
+            reward += self._add("first_reward", REWARD["first_product"].get(recipe, REWARD["first_product_default"]))
+            self.first_products.add(recipe)
 
         # 5. One-time inventory milestones
         for item in self._last_raw_player.get("inventory", []):
@@ -455,8 +681,16 @@ class FactorioEnv:
         return {
             "working_machines_final": self._working_machines(),
             "working_machines_mean": self.working_sum / max(self.steps, 1),
+            # Without pumps/boilers/engines: a lone offshore pump always reports "working"
+            "producing_machines_mean": self.producing_sum / max(self.steps, 1),
+            # Structural edge count (what used to be rewarded) vs. edges that have actually done something
             "functional_edges_final": self._current_edge_count,
-            "production_weighted": round(self.max_total_production_seen, 3),
+            "working_edges_final": self._working_edge_count(),
+            # Efficiency: finished products per production machine standing at the end (a metric, not a
+            # reward: as a reward it would pay for building nothing)
+            "products_per_machine": round(self.raw_products / max(1, sum(
+                1 for e in self._last_raw_entities if e.get('machine_name', '') in PAID_WORKING)), 3),
+            "production_weighted": round(self.production_total, 3),
             "products_finished": self.raw_products,
             "milestones": len(self.milestones),
             "failed_action_rate": self.failed_actions / max(self.steps, 1),
@@ -466,6 +700,10 @@ class FactorioEnv:
             **{f"fail_rate_{a}": (round(self.failures_by_type[a] / self.actions_by_type[a], 3)
                                   if self.actions_by_type[a] else None)
                for a in ID_TO_ACTION.values()},
+            # How often each action was chosen (the agent's behaviour, not just its failures)
+            **{f"actions_{a}": self.actions_by_type[a] for a in ID_TO_ACTION.values()},
+            # Where the (shaped) return came from
+            **{f"reward_{k}": round(v["sum"], 4) for k, v in self.reward_breakdown.items()},
             "top_failure_reasons": "; ".join(f"{r} x{c}" for r, c in self.failure_reasons.most_common(5)),
             "ticks_per_step_mean": float(ticks.mean()) if ticks.size else None,
             "ticks_per_step_std": float(ticks.std()) if ticks.size else None,

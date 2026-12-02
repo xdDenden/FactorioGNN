@@ -17,15 +17,31 @@ class Config:
     Random_Seed: int = 67
     GAMMA: float = 0.99  # Discount factor for future rewards
     LR: float = 1e-4  # Learning rate for the optimizer
-    BATCH_SIZE: int = 128  # Number of samples per training batch
-    BUFFER_SIZE: int = 50000  # Maximum size of the replay buffer
+    BATCH_SIZE: int = 128  # Trained steps per update (= BATCH_SIZE // SEQ_LEN sequences per batch)
+    BUFFER_SIZE: int = 50000  # Replay capacity in trained steps (= BUFFER_SIZE // SEQ_LEN sequences)
     EPSILON_START: float = 1.0  # Initial value of epsilon for epsilon-greedy policy
-    EPSILON_END: float = 0.05  # Minimum value of epsilon for epsilon-greedy policy
-    EPSILON_DECAY: int = 50000  # Decay rate for epsilon over time
+    EPSILON_END: float = 0.05  # Minimum epsilon (only used when PER_ACTOR_EPSILON is False)
+    EPSILON_DECAY: int = 50000  # Steps (per actor) to decay from EPSILON_START down to the actor's floor
+
+    # Per-actor exploration (Ape-X): actor i's floor is EPSILON_BASE ** (1 + EPSILON_ALPHA * i / (N - 1)),
+    # e.g. 6 actors -> 0.40, 0.11, 0.03, 0.009, 0.002, 0.0007. Some actors always explore, others exploit.
+    PER_ACTOR_EPSILON: bool = True
+    EPSILON_BASE: float = 0.4
+    EPSILON_ALPHA: float = 7.0
+
+    # Sequence replay (R2D2-style): the LSTM is trained through time instead of one step from a stored state
+    SEQ_LEN: int = 20  # trained steps per stored sequence
+    BURN_IN: int = 10  # steps replayed before them only to warm up the LSTM state (no gradient)
+    N_STEP: int = 5  # n-step returns: reward of the next N_STEP steps before bootstrapping
+
+    # Greedy evaluation (clean learning curve without exploration noise)
+    EVAL_EVERY_EPISODES: int = 10  # actor 0 plays one epsilon=0 episode every N training episodes (0 = off)
+    EVAL_HOLDOUT_MAPS: int = 3  # maps from SAVES_POOL reserved for evaluation only (when evaluation is on)
     TARGET_UPDATE: int = 200  # Frequency of target network updates (in gradient steps)
+    EMPTY_CACHE_EVERY: int = 100  # Release PyTorch's cached-but-unused GPU memory every N updates (0 = never)
     NUM_EPISODES: int = 100  # Total number of episodes to train the model
-    NUM_AUTOSAVES: int = 5 # Rolling cache of autosaves
-    NUM_WEIGHTAUTOSAVE: int = 5 #Rolling cache of the weights autosaves
+    NUM_AUTOSAVES: int = 2 # Rolling cache of autosaves
+    NUM_WEIGHTAUTOSAVE: int = 2 #Rolling cache of the weights autosaves
 
     # Distributed / Multiprocessing Settings
     NUM_ACTORS: int = 6
@@ -33,7 +49,7 @@ class Config:
     SYNC_INTERVAL: int = 128
 
     # Environment timing / experiment bookkeeping
-    TICKS_PER_STEP: int = 0  # 0 = game runs freely (measure first); >0 = exactly N game ticks per agent step
+    TICKS_PER_STEP: int = 50  # 0 = game runs freely (measure first); >0 = exactly N game ticks per agent step
     EXPERIMENT_NAME: str = "dual_hypergraph"  # written into metrics/episodes_actor_*.csv to tell runs apart
 
     @property

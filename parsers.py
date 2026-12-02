@@ -86,12 +86,24 @@ def default_parser(t: str, kv: Dict[str, str]) -> Entity:
         setattr(e, "mining_target", kv["mining_target"])
     return e
 
+INVENTORY_FIELDS = ("fuel_count", "input_count", "output_count")
+
+
 def parse_entity(type_name: str, kv: Dict[str, str]) -> Entity:
     """
     Top-level parser function.
     Uses a specific parser if registered, else the generic fallback.
+    Machine contents (fuel/input/output counts from control.lua) are attached to every entity,
+    whichever parser built it, so the specific parsers don't have to list them.
     """
-    return parsers.get(type_name, default_parser)(type_name, kv)
+    e = parsers.get(type_name, default_parser)(type_name, kv)
+    for field in INVENTORY_FIELDS:
+        if field in kv:
+            try:
+                setattr(e, field, int(float(kv[field])))
+            except (TypeError, ValueError):
+                pass
+    return e
 
 def parse_resource(data: Dict[str, Any]) -> Resource:
     return Resource(

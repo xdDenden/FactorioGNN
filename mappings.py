@@ -186,7 +186,10 @@ ACTION_MAP = {
     "build": 3,
     "insert_into": 4,
     "take": 5,
-    "change_recipe": 6
+    "change_recipe": 6,
+    # Explicit no-op: lets game time pass without touching anything. Always legal, zero reward.
+    # (Without it the only always-safe action was moveto, so the agent learned to keep walking.)
+    "wait": 7
 }
 
 # Map technology internal names to a unique integer ID

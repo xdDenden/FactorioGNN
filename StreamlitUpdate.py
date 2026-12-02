@@ -12,10 +12,10 @@ import urllib.request
 import docker
 from pathlib import Path
 from RunConfig import Config
+from metrics_view import render_metrics
 
 st.set_page_config(page_title="Factorio AI Dashboard", layout="wide")
 
-CSV_FILE = "training_log.csv"
 TRAIN_PID_FILE = ".train.pid"
 PLAY_PID_FILE = ".play.pid"
 STOP_TRAIN_FILE = ".stop_train"
@@ -348,6 +348,10 @@ with main_tabs[1]:
         with c_rl1:
             st.subheader("RL Hyperparameters")
             max_timesteps = st.number_input("MAX_TIMESTEPS", min_value=10, value=int(cfg.MAX_TIMESTEPS), step=100)
+            ticks_per_step = st.number_input(
+                "TICKS_PER_STEP", min_value=0, value=int(cfg.TICKS_PER_STEP), step=10,
+                help="Game ticks per agent step (60 ticks = 1 s). 0 = game runs freely (step length varies with load).",
+            )
             num_episodes = st.number_input("NUM_EPISODES (Per Actor)", min_value=1, value=int(cfg.NUM_EPISODES), step=1)
             gamma = st.number_input("GAMMA", min_value=0.0, max_value=1.0, value=float(cfg.GAMMA), format="%.4f")
             lr = st.number_input("LR (Learning Rate)", min_value=1e-7, max_value=1.0, value=float(cfg.LR), format="%.6f")
@@ -358,8 +362,14 @@ with main_tabs[1]:
         with c_rl2:
             st.subheader("Exploration & Checkpoints")
             eps_start = st.number_input("EPSILON_START", min_value=0.0, max_value=1.0, value=float(cfg.EPSILON_START), format="%.3f")
-            eps_end = st.number_input("EPSILON_END", min_value=0.0, max_value=1.0, value=float(cfg.EPSILON_END), format="%.3f")
+            eps_end = st.number_input("EPSILON_END", min_value=0.0, max_value=1.0, value=float(cfg.EPSILON_END), format="%.3f",
+                                      help="Only used when PER_ACTOR_EPSILON is off.")
             eps_decay = st.number_input("EPSILON_DECAY", min_value=1, value=int(cfg.EPSILON_DECAY), step=1000)
+            per_actor_eps = st.checkbox("PER_ACTOR_EPSILON (Ape-X: a different exploration floor per actor)",
+                                        value=bool(cfg.PER_ACTOR_EPSILON))
+            eps_base = st.number_input("EPSILON_BASE", min_value=0.0, max_value=1.0, value=float(cfg.EPSILON_BASE), format="%.3f",
+                                       help="Actor i floor = BASE ** (1 + ALPHA * i / (N-1)).")
+            eps_alpha = st.number_input("EPSILON_ALPHA", min_value=0.0, value=float(cfg.EPSILON_ALPHA), step=0.5)
             target_update = st.number_input("TARGET_UPDATE", min_value=1, value=int(cfg.TARGET_UPDATE), step=10)
             num_autosaves = st.number_input("NUM_AUTOSAVES", min_value=1, value=int(cfg.NUM_AUTOSAVES), step=1)
             num_weightautosave = st.number_input("NUM_WEIGHTAUTOSAVE", min_value=1, value=int(cfg.NUM_WEIGHTAUTOSAVE), step=1)
@@ -371,6 +381,16 @@ with main_tabs[1]:
             st.subheader("Model Architecture")
             hidden_dim = st.number_input("HIDDEN_DIM", min_value=16, value=int(cfg.HIDDEN_DIM), step=16)
             lstm_hidden_dim = st.number_input("LSTM_HIDDEN_DIM", min_value=16, value=int(cfg.LSTM_HIDDEN_DIM), step=16)
+            st.subheader("Sequence Replay & Eval")
+            seq_len = st.number_input("SEQ_LEN", min_value=1, value=int(cfg.SEQ_LEN), step=5,
+                                      help="Trained steps per replay sequence. BATCH_SIZE // SEQ_LEN sequences per update.")
+            burn_in = st.number_input("BURN_IN", min_value=0, value=int(cfg.BURN_IN), step=5,
+                                      help="Steps replayed only to warm up the LSTM state (no gradient).")
+            n_step = st.number_input("N_STEP", min_value=1, value=int(cfg.N_STEP), step=1, help="n-step returns.")
+            eval_every = st.number_input("EVAL_EVERY_EPISODES", min_value=0, value=int(cfg.EVAL_EVERY_EPISODES), step=1,
+                                         help="Actor 0 plays one greedy episode on a held-out map every N episodes (0 = off).")
+            eval_holdout = st.number_input("EVAL_HOLDOUT_MAPS", min_value=0, value=int(cfg.EVAL_HOLDOUT_MAPS), step=1,
+                                           help="Maps kept out of training for evaluation.")
 
         with c_paths:
             st.subheader("Docker & Paths")
@@ -396,6 +416,7 @@ with main_tabs[1]:
             cfg.CHUNK_SIZE = int(chunk_size)
             cfg.SYNC_INTERVAL = int(sync_interval)
             cfg.MAX_TIMESTEPS = int(max_timesteps)
+            cfg.TICKS_PER_STEP = int(ticks_per_step)
             cfg.NUM_EPISODES = int(num_episodes)
             cfg.GAMMA = float(gamma)
             cfg.LR = float(lr)
@@ -405,6 +426,14 @@ with main_tabs[1]:
             cfg.EPSILON_START = float(eps_start)
             cfg.EPSILON_END = float(eps_end)
             cfg.EPSILON_DECAY = int(eps_decay)
+            cfg.PER_ACTOR_EPSILON = bool(per_actor_eps)
+            cfg.EPSILON_BASE = float(eps_base)
+            cfg.EPSILON_ALPHA = float(eps_alpha)
+            cfg.SEQ_LEN = int(seq_len)
+            cfg.BURN_IN = int(burn_in)
+            cfg.N_STEP = int(n_step)
+            cfg.EVAL_EVERY_EPISODES = int(eval_every)
+            cfg.EVAL_HOLDOUT_MAPS = int(eval_holdout)
             cfg.TARGET_UPDATE = int(target_update)
             cfg.NUM_AUTOSAVES = int(num_autosaves)
             cfg.NUM_WEIGHTAUTOSAVE = int(num_weightautosave)
@@ -535,20 +564,7 @@ def render_live_telemetry():
                 st.warning("Waiting for live data from the Learner...")
 
             st.divider()
-            st.header("Historical Training Log")
-            if os.path.exists(CSV_FILE):
-                try:
-                    df = pd.read_csv(CSV_FILE)
-                    st.dataframe(df.tail(10), width="stretch")
-                    chart_col1, chart_col2 = st.columns(2)
-                    with chart_col1:
-                        st.line_chart(df, x="step_count" if 'step_count' in df.columns else None, y="reward")
-                    with chart_col2:
-                        st.line_chart(df, x="step_count" if 'step_count' in df.columns else None, y="avg_loss")
-                except Exception as e:
-                    st.error(f"Error reading CSV: {e}")
-            else:
-                st.info("No training CSV found yet.")
+            render_metrics()
 
         for i in range(num_actors):
             with tabs[i + 1]:
@@ -585,6 +601,7 @@ def render_live_telemetry():
                     st.info(f"Waiting for actor {i} to start exploring and report in...")
     else:
         st.info("No active telemetry files found yet. Configure your parameters in the **Startup Parameters** tab or click **▶️ Start Train** in the sidebar.")
+        render_metrics()  # earlier runs stay viewable without live telemetry
 
 with main_tabs[0]:
     render_live_telemetry()

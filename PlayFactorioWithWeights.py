@@ -160,24 +160,12 @@ def play(weights_path=None):
                     node_feats = node_feats.to(device)
                     H = H.to(device)
 
-                    # Update Masks
-                    raw_entities = env._last_raw_entities
-                    raw_player = env._last_raw_player
-                    inventory = {item.get('name'): item.get('count', 0) for item in raw_player.get('inventory', [])}
-                    bounds = env.current_bounds
+                    # Update Masks (same call as training: includes tree tiles and machine contents)
                     if t == 0 or t % 50 == 0:
                         research = env.receiver.scan_research()
                         valid_items = get_available_items(research)
 
-                    masks = get_action_masks(
-                        entities=raw_entities,
-                        player_info=raw_player,
-                        inventory=inventory,
-                        available_items=valid_items,
-                        bounds=bounds,
-                        patches=patches,
-                        move_state=env.move_state
-                    )
+                    masks = get_action_masks(**env.mask_kwargs(valid_items))
 
                     act, item, rot, map_idx, next_hidden = select_action(
                         model, node_feats, H, hidden_state, epsilon_inference, device, masks
