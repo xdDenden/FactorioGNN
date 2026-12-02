@@ -387,6 +387,9 @@ with main_tabs[1]:
             burn_in = st.number_input("BURN_IN", min_value=0, value=int(cfg.BURN_IN), step=5,
                                       help="Steps replayed only to warm up the LSTM state (no gradient).")
             n_step = st.number_input("N_STEP", min_value=1, value=int(cfg.N_STEP), step=1, help="n-step returns.")
+            replay_cap = st.number_input("MAX_REPLAY_RATIO", min_value=0.0, value=float(cfg.MAX_REPLAY_RATIO), step=1.0,
+                                         help="Max trained steps per new actor step. The learner waits for actor data "
+                                              "beyond it, so updates/s follows the actors. 0 = no cap.")
             eval_every = st.number_input("EVAL_EVERY_EPISODES", min_value=0, value=int(cfg.EVAL_EVERY_EPISODES), step=1,
                                          help="Actor 0 plays one greedy episode on a held-out map every N episodes (0 = off).")
             eval_holdout = st.number_input("EVAL_HOLDOUT_MAPS", min_value=0, value=int(cfg.EVAL_HOLDOUT_MAPS), step=1,
@@ -432,6 +435,7 @@ with main_tabs[1]:
             cfg.SEQ_LEN = int(seq_len)
             cfg.BURN_IN = int(burn_in)
             cfg.N_STEP = int(n_step)
+            cfg.MAX_REPLAY_RATIO = float(replay_cap)
             cfg.EVAL_EVERY_EPISODES = int(eval_every)
             cfg.EVAL_HOLDOUT_MAPS = int(eval_holdout)
             cfg.TARGET_UPDATE = int(target_update)
@@ -542,7 +546,12 @@ def render_live_telemetry():
                 b2.metric("GPU Training Rate", f"{train_rate} samples/sec")
 
                 safe_qsize_for_math = raw_qsize if isinstance(raw_qsize, (int, float)) else 0
-                if utd > 8:
+                cap = state.get("replay_ratio_cap", 0) or 0
+                waiting = state.get("learner_waiting_share", 0) or 0
+                if cap and waiting > 0.05:
+                    # Expected with the cap: the actors set the pace and updates/s follows them
+                    bottleneck = f"🟡 Actor Limited (capped at {cap:g}x, learner waits {waiting:.0%})"
+                elif utd > 8:
                     bottleneck = "🔴 Actor Limited (GPU Starving)"
                 elif safe_qsize_for_math > 100:
                     bottleneck = "🔴 Learner Limited (CPU Waiting)"

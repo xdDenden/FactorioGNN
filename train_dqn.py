@@ -685,6 +685,10 @@ def run_episode(actor_id, actor, local_policy, shared_policy, exp_queue, device,
 
 def actor_loop(actor_id, shared_policy, exp_queue, device, cfg, initial_steps=0):
     print(f"[Actor {actor_id}] Booting up on {device}...")
+    # One CPU thread per actor. PyTorch defaults to one thread per core in EVERY process, so N actors meant
+    # N x cores threads fighting over the same cores (plus N Factorio servers and the learner). An actor runs the
+    # network on one small graph per step, which gains nothing from more threads.
+    torch.set_num_threads(1)
 
     train_maps, eval_maps = split_maps(cfg)
     map_scheduler = MapScheduler(cfg.SAVES_POOL, maps=train_maps)
@@ -1028,6 +1032,16 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
     start_time_total = time.time()
     last_steps_ingested = total_steps_ingested
     rows_since_log = 0
+    current_loss = 0.0
+
+    # Replay ratio cap: trained steps per NEW step from the actors. Without it the learner trains as fast as the
+    # GPU allows; with 15 actors on an RTX 3080 that was 40 trained steps per new step, i.e. the whole replay
+    # (only ~6k steps early on) every few seconds -> overfitting to a handful of episodes. Classic DQN uses ~8.
+    # Counted from the start of this process (a resumed buffer gives no credit: the learner waits for new data).
+    ratio_cap = float(getattr(cfg, 'MAX_REPLAY_RATIO', 0) or 0)
+    steps_at_start = total_steps_ingested
+    rows_trained_session = 0
+    waited_since_log = 0.0
 
     hyperparameters = {k: v for k, v in vars(cfg).items() if not k.startswith('_')}
 
@@ -1051,11 +1065,13 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
                 print("\n[Learner] All actors have finished their episodes and queue is drained. Finishing training...")
                 break
 
-            if len(memory) >= min_seqs:
+            ahead_of_data = ratio_cap > 0 and rows_trained_session >= ratio_cap * (total_steps_ingested - steps_at_start)
+            if len(memory) >= min_seqs and not ahead_of_data:
                 current_loss, rows_trained = sequence_update(
                     policy_net, target_net, optimizer, memory.sample(seqs_per_batch), cfg, device
                 )
                 rows_since_log += rows_trained
+                rows_trained_session += rows_trained
 
                 updates_done += 1
 
@@ -1072,54 +1088,61 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
                     target_net.load_state_dict(policy_net.state_dict())
                     shared_policy.load_state_dict({k: v.cpu() for k, v in policy_net.state_dict().items()})
                     print(f"[Learner] Target updated & weights synced to CPU at {updates_done} updates. Loss: {current_loss:.4f}")
-
-                    current_time = time.time()
-                    if current_time - last_json_update > cfg.UPDATE_INTERVAL_SEC:
-                        elapsed_interval = current_time - last_json_update
-                        elapsed_tot = current_time - start_time_total
-
-                        updates_in_interval = updates_done - last_updates_count
-                        updates_per_sec = updates_in_interval / elapsed_interval
-
-                        steps_in_interval = total_steps_ingested - last_steps_ingested
-                        ingestion_rate = steps_in_interval / elapsed_interval
-
-                        training_rate = rows_since_log / elapsed_interval  # trained steps per second
-                        rows_since_log = 0
-                        utd_ratio = training_rate / ingestion_rate if ingestion_rate > 0 else 0.0
-
-                        try:
-                            current_qsize = exp_queue.qsize()
-                        except NotImplementedError:
-                            current_qsize = "N/A on Mac"
-
-                        state_dict = {
-                            "steps_ingested": total_steps_ingested,
-                            "updates_done": updates_done,
-                            "buffer_size": len(memory),
-                            "queue_size": current_qsize,
-                            "current_loss": round(current_loss, 4),
-                            "updates_per_sec": round(updates_per_sec, 2),
-                            "ingestion_rate": round(ingestion_rate, 2),
-                            "training_rate": round(training_rate, 2),
-                            "utd_ratio": round(utd_ratio, 2),
-                            "elapsed_total": elapsed_tot,
-                            "hyperparameters": hyperparameters,
-                            "num_actors": cfg.NUM_ACTORS
-                        }
-                        dump_dashboard_state(state_dict)
-                        last_json_update = current_time
-                        last_updates_count = updates_done
-                        last_steps_ingested = total_steps_ingested
-
-                if time.time() - last_autosave_time >= autosave_interval:
-                    save_checkpoint(
-                        cfg.AUTOSAVE_PATH, policy_net, target_net, optimizer,
-                        memory, total_steps_ingested, updates_done, cfg
-                    )
-                    last_autosave_time = time.time()
             else:
                 time.sleep(0.05)
+                if ahead_of_data:
+                    waited_since_log += 0.05
+
+            # Telemetry and autosave on a timer (not tied to updates: with the replay cap updates can be slow)
+            current_time = time.time()
+            if current_time - last_json_update > cfg.UPDATE_INTERVAL_SEC:
+                elapsed_interval = current_time - last_json_update
+                elapsed_tot = current_time - start_time_total
+
+                updates_in_interval = updates_done - last_updates_count
+                updates_per_sec = updates_in_interval / elapsed_interval
+
+                steps_in_interval = total_steps_ingested - last_steps_ingested
+                ingestion_rate = steps_in_interval / elapsed_interval
+
+                training_rate = rows_since_log / elapsed_interval  # trained steps per second
+                rows_since_log = 0
+                utd_ratio = training_rate / ingestion_rate if ingestion_rate > 0 else 0.0
+                waiting_share = min(1.0, waited_since_log / elapsed_interval)
+                waited_since_log = 0.0
+
+                try:
+                    current_qsize = exp_queue.qsize()
+                except NotImplementedError:
+                    current_qsize = "N/A on Mac"
+
+                state_dict = {
+                    "steps_ingested": total_steps_ingested,
+                    "updates_done": updates_done,
+                    "buffer_size": len(memory),
+                    "queue_size": current_qsize,
+                    "current_loss": round(current_loss, 4),
+                    "updates_per_sec": round(updates_per_sec, 2),
+                    "ingestion_rate": round(ingestion_rate, 2),
+                    "training_rate": round(training_rate, 2),
+                    "utd_ratio": round(utd_ratio, 2),
+                    "replay_ratio_cap": ratio_cap,
+                    "learner_waiting_share": round(waiting_share, 3),  # time the learner waited for actor data
+                    "elapsed_total": elapsed_tot,
+                    "hyperparameters": hyperparameters,
+                    "num_actors": cfg.NUM_ACTORS
+                }
+                dump_dashboard_state(state_dict)
+                last_json_update = current_time
+                last_updates_count = updates_done
+                last_steps_ingested = total_steps_ingested
+
+            if updates_done > 0 and time.time() - last_autosave_time >= autosave_interval:
+                save_checkpoint(
+                    cfg.AUTOSAVE_PATH, policy_net, target_net, optimizer,
+                    memory, total_steps_ingested, updates_done, cfg
+                )
+                last_autosave_time = time.time()
 
     finally:
         if updates_done > 0:

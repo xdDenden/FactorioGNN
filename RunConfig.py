@@ -38,6 +38,7 @@ class Config:
     EVAL_EVERY_EPISODES: int = 10  # actor 0 plays one epsilon=0 episode every N training episodes (0 = off)
     EVAL_HOLDOUT_MAPS: int = 3  # maps from SAVES_POOL reserved for evaluation only (when evaluation is on)
     TARGET_UPDATE: int = 200  # Frequency of target network updates (in gradient steps)
+    MAX_REPLAY_RATIO: float = 8.0  # Max trained steps per new actor step; the learner waits beyond it (0 = no cap)
     EMPTY_CACHE_EVERY: int = 100  # Release PyTorch's cached-but-unused GPU memory every N updates (0 = never)
     NUM_EPISODES: int = 100  # Total number of episodes to train the model
     NUM_AUTOSAVES: int = 2 # Rolling cache of autosaves
