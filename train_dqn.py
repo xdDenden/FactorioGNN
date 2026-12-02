@@ -25,6 +25,7 @@ import timeit
 import torch.multiprocessing as mp
 import glob
 import queue
+import pickle
 import csv
 import re
 
@@ -628,7 +629,12 @@ def run_episode(actor_id, actor, local_policy, shared_policy, exp_queue, device,
         pending.extend(seqs)
         pending_steps += sum(sq["train_len"] for sq in seqs)
         if pending and (force or pending_steps >= cfg.CHUNK_SIZE):
-            exp_queue.put(pending)
+            # Sent as plain bytes, not as torch tensors: torch would move every tensor of the chunk into its own
+            # shared memory segment, and the learner keeps one memory mapping per segment alive for as long as
+            # the sequence sits in the replay (~100 per sequence). On Linux that runs into the per-process map
+            # limit (vm.max_map_count, 65530) after a few thousand sequences: "unable to mmap ... Cannot
+            # allocate memory" (Kubeflow, 38 actors, Dec 2026). Bytes are copied through the queue's pipe instead.
+            exp_queue.put(pickle.dumps(pending, protocol=pickle.HIGHEST_PROTOCOL))
             pending, pending_steps = [], 0
 
     local_policy.load_state_dict(shared_policy.state_dict())
@@ -1094,7 +1100,7 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
             max_chunks_per_step = 40
             while not exp_queue.empty() and chunks_unrolled < max_chunks_per_step:
                 try:
-                    chunk = exp_queue.get_nowait()
+                    chunk = pickle.loads(exp_queue.get_nowait())  # see run_episode.send: bytes, not shared tensors
                 except queue.Empty:
                     break
                 # Deliberately NOT inside the try: a malformed transition must crash loudly,

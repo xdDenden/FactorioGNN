@@ -93,8 +93,7 @@ What to watch:
   help while the learner keeps up. The GPU is shared with other users (others were already using 25 GB and
   83% of it during the checks), so its speed varies. If the learner never waits and the replay ratio stays
   below the cap, the GPU is the limit, not the actors.
-- **Shm** (`/dev/shm`) is where actors hand replay data to the learner. It must not fill up.
-
+- **Shm** (`/dev/shm`): PyTorch's shared memory (the policy weights the actors read). It must not fill up.
 ## Notes
 
 - **Stopping:** the dashboard's Stop button, or `touch ~/FactorioGNN/.stop_train`. Each actor stops its own
