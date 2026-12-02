@@ -32,11 +32,16 @@ from mappings import ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP
 # Rough size per 2000-step episode (so no single part can drown the others):
 #   failed_action      -0.5 .. -1.3 in practice
 #   crafting           <= ~2.0 (capped)
-#   working edges      ~0.7 for the first working link, ~2.4 for 10, ~4.6 for 100 (log scale, one-time record)
-#   working machines   0.01 per machine per step -> up to 20 per machine that runs the whole episode
+#   working edges      ~2.1 for the first working link, ~7.2 for 10, ~13.8 for 100 (log scale, one-time record)
+#   working machines   0.02 per machine per step -> up to 40 per machine that runs the whole episode
 #   firsts             1 .. 5 each, once per machine type / recipe
 #   production         0.05 .. 0.5 per finished product
-#   milestones         <= ~13 in total, once per item
+#   milestones         <= ~6.5 in total, once per item
+#
+# Reweighted Dec 2026 after run 20261202_202110_linux (38 actors, 1.17M steps): the less random the agent acted,
+# the fewer machines ran (0.50 -> 0.28 on average) and the fewer it built, while the largest spread between
+# episodes came from milestones, which can be reached by hand. Since then: edges x3 (was 1.0; spread 0.49, almost
+# invisible), working machines x2 (was 0.01), milestones halved. Episode returns before/after are not comparable.
 # ============================================================================================================
 REWARD = {
     # --------------------------------------------------------------------------------------------------------
@@ -84,7 +89,7 @@ REWARD = {
     # to fill the map with unpowered assemblers and poles (~240 edges = ln(241) = 5.5 per episode) while real
     # production fell to almost zero.
     # --------------------------------------------------------------------------------------------------------
-    "edge_k": 1.0,
+    "edge_k": 3.0,
 
     # --------------------------------------------------------------------------------------------------------
     # WORKING MACHINES  (every step, for every PAID_WORKING machine whose status is "working" right now)
@@ -96,7 +101,7 @@ REWARD = {
     # Infrastructure (offshore pump, boiler, steam engine) is excluded, see PAID_WORKING: a lone offshore pump
     # always reports "working". It pays through the machines it ends up powering instead.
     # --------------------------------------------------------------------------------------------------------
-    "working_step": 0.01,
+    "working_step": 0.02,
 
     # --------------------------------------------------------------------------------------------------------
     # FIRSTS  (once per episode: first time a machine type works / a recipe is finished by a machine)
@@ -137,10 +142,10 @@ REWARD = {
     # Items in the starting inventory are part of the baseline and pay nothing.
     # --------------------------------------------------------------------------------------------------------
     "milestones": {
-        "iron-ore": 0.5, "copper-ore": 0.5, "coal": 0.5, "stone": 0.5,
-        "iron-plate": 1.0, "copper-plate": 1.0,
-        "iron-gear-wheel": 2.0, "copper-cable": 2.0,
-        "electronic-circuit": 5.0,
+        "iron-ore": 0.25, "copper-ore": 0.25, "coal": 0.25, "stone": 0.25,
+        "iron-plate": 0.5, "copper-plate": 0.5,
+        "iron-gear-wheel": 1.0, "copper-cable": 1.0,
+        "electronic-circuit": 2.5,
     },
     "milestone_default": 0.1,
 }
