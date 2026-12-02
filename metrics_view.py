@@ -6,15 +6,20 @@ Live view of metrics/*.csv for the Streamlit dashboard (aggregated across all ac
 
 Data:   one CSV row per finished episode, per actor (train_dqn.append_episode_metrics).
         episodes_actor_*.csv = training, eval_actor_*.csv = greedy evaluation, *_old_* = archived earlier files.
-Runs:   one file can hold several training runs. New rows carry a run_id; older rows are split where an
-        actor's step counter resets.
+Runs:   each training run writes to its own folder, metrics/runs/<run_id>/, with a run_info.json (machine,
+        device, settings). Export a run = copy its folder (or "Export selected runs" below the run picker);
+        import = put the folder anywhere below metrics/ on the other machine. The old flat metrics/*.csv
+        are still read: there one file can hold several runs, split by run_id or where an actor's step
+        counter resets.
 Chart:  every metric is a rolling mean over the last N episodes of ALL actors, ordered by finish time.
 """
 import glob
+import io
 import json
 import os
 import re
 import time
+import zipfile
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -51,6 +56,7 @@ LABELS = {
     "milestones": ("Milestones", ".1f"),
     "failed_action_rate": ("Failed actions", ".0%"),
     "graph_rebuilds": ("Graph rebuilds", ".0f"),
+    "placeable_fallbacks": ("Build-check fallbacks", ".1f"),
     "epsilon": ("Epsilon", ".3f"),
     "steps": ("Steps per episode", ".0f"),
     "ticks_per_step_mean": ("Ticks per step (mean)", ".1f"),
@@ -66,7 +72,7 @@ PRESETS = {
     "Rewards": ["episode_reward", "reward_core", "reward_failed_action", "reward_crafting_reward",
                 "reward_milestone_reward", "reward_production_reward", "reward_edge_record", "reward_working_reward",
                 "reward_first_reward", "reward_edge_shaping", "reward_working_shaping"],
-    "Health": ["ticks_per_step_mean", "ticks_per_step_max", "steps", "epsilon"],
+    "Health": ["ticks_per_step_mean", "ticks_per_step_max", "steps", "epsilon", "placeable_fallbacks"],
 }
 # Parts that guide the agent towards building. Without them, runs with different shaping can be compared:
 # what is left is failures, crafting, milestones and production.
@@ -151,24 +157,79 @@ def _assign_runs(df):
     return df[df["run"].notna()]
 
 
-def load_metrics(metrics_dir=METRICS_DIR):
-    """All episodes of all runs with derived columns, or an empty frame."""
-    frames = []
-    for path in glob.glob(os.path.join(metrics_dir, "*_actor_*.csv")):
-        kind = os.path.basename(path).split("_actor_")[0]
-        if kind not in ("episodes", "eval"):
-            continue
-        try:
-            stat = os.stat(path)
-        except OSError:
-            continue
-        d = _read_csv(path, stat.st_mtime_ns, stat.st_size)
-        if len(d):
-            frames.append(d.assign(source="train" if kind == "episodes" else "eval"))
-    if not frames:
-        return pd.DataFrame()
+def _metric_folders(metrics_dir):
+    """{folder: [episode/eval CSVs]} for metrics_dir and every folder below it that holds any."""
+    out = {}
+    for root, dirs, files in os.walk(metrics_dir):
+        dirs.sort()
+        for name in sorted(files):
+            if name.endswith(".csv") and name.split("_actor_")[0] in ("episodes", "eval") and "_actor_" in name:
+                out.setdefault(root, []).append(os.path.join(root, name))
+    return out
 
-    df = _assign_runs(pd.concat(frames, ignore_index=True))
+
+def _folder_origin(folder, metrics_dir):
+    """
+    Where a folder's runs come from, for the run label: "machine" from its run_info.json (e.g. "Windows · CUDA"),
+    else the top folder it was copied into (an export made before runs had their own folder), else "" (this
+    machine's flat metrics/*.csv from before run folders existed).
+    """
+    try:
+        with open(os.path.join(folder, "run_info.json")) as f:
+            machine = json.load(f).get("machine", "")
+        if machine:
+            return str(machine)
+    except (OSError, ValueError, AttributeError):
+        pass
+    rel = os.path.relpath(folder, metrics_dir)
+    top = rel.split(os.sep)[0]
+    return "" if rel == "." or top == "runs" else top
+
+
+def _zip_folders(folders, metrics_dir):
+    """The given run folders (relative to metrics_dir) as zip bytes, paths kept, e.g. runs/<run_id>/... .
+    Unzipped into another machine's metrics/ folder, they show up there as the same runs."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for rel in folders:
+            folder = os.path.join(metrics_dir, rel)
+            for name in sorted(os.listdir(folder)):
+                path = os.path.join(folder, name)
+                if os.path.isfile(path) and not name.startswith("."):
+                    z.write(path, os.path.join(rel, name))
+    return buf.getvalue()
+
+
+def load_metrics(metrics_dir=METRICS_DIR):
+    """
+    All episodes of all runs with derived columns, or an empty frame.
+    Every folder is read on its own: metrics/runs/<run_id>/ (one per training run, written by train_dqn),
+    anything copied in from another machine (any folder below metrics/), and the old flat metrics/*.csv.
+    Runs are found per folder, so two machines' runs never merge, even if they ran at the same time.
+    """
+    parts_by_folder = []
+    for folder, paths in _metric_folders(metrics_dir).items():
+        frames = []
+        for path in paths:
+            kind = os.path.basename(path).split("_actor_")[0]
+            try:
+                stat = os.stat(path)
+            except OSError:
+                continue
+            d = _read_csv(path, stat.st_mtime_ns, stat.st_size)
+            if len(d):
+                frames.append(d.assign(source="train" if kind == "episodes" else "eval"))
+        if not frames:
+            continue
+        d = _assign_runs(pd.concat(frames, ignore_index=True))
+        rel = os.path.relpath(folder, metrics_dir)
+        d = d.assign(origin=_folder_origin(folder, metrics_dir), folder="" if rel == "." else rel)
+        if rel != ".":
+            d["run"] = rel.replace(os.sep, "/") + "/" + d["run"].astype(str)
+        parts_by_folder.append(d)
+    if not parts_by_folder:
+        return pd.DataFrame()
+    df = pd.concat(parts_by_folder, ignore_index=True)
     for a in ACTIONS:
         if f"actions_{a}" in df:
             df[f"share_{a}"] = df[f"actions_{a}"] / df["steps"].where(df["steps"] > 0)
@@ -195,6 +256,8 @@ def run_labels(df):
     for run, g in df.groupby("run"):
         n = int((g["source"] == "train").sum())
         exp = str(g["experiment"].iloc[0]) if "experiment" in g else ""
+        origin = str(g["origin"].iloc[0]) if "origin" in g else ""
+        exp = f"{origin} · {exp}" if origin else exp
         info.append((g["timestamp"].min(), run, n, exp, g.loc[g["source"] == "train", "steps"].sum()))
     return {run: f"{t:%d %b %H:%M} · {exp} · {n} ep · {steps / 1000:,.0f}k steps"
             for t, run, n, exp, steps in sorted(info, reverse=True)}
@@ -412,6 +475,12 @@ def render_metrics(metrics_dir=METRICS_DIR):
     if not runs:
         st.info("Pick at least one run.")
         return
+    folders = sorted({f for f in df.loc[df["run"].isin(runs), "folder"].dropna() if f}) if "folder" in df else []
+    if folders:
+        st.download_button(f"Export selected runs ({len(folders)} folder{'s' if len(folders) > 1 else ''}, .zip)",
+                           _zip_folders(folders, metrics_dir), "factorio_runs.zip", "application/zip",
+                           key="mv_export",
+                           help="Unzip into the metrics folder of another machine to see these runs there.")
     data = df[df["run"].isin(runs) & df["source"].isin(sources or [])]
     if "epsilon" in data:
         data = data[data["epsilon"].isna() | data["epsilon"].between(*eps)]

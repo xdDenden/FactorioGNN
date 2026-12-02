@@ -1,5 +1,7 @@
 import shutil
 import time
+import platform
+from dataclasses import asdict
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -323,13 +325,55 @@ def dump_actor_state(actor_id, current_map, epsilon, step, episode_reward, total
         pass
 
 
+def run_metrics_dir():
+    """
+    metrics/runs/<run_id>/ of the current training run (metrics/ itself if no run id is set).
+    One folder per training run, so a run can be copied to another machine as a whole (export = copy the
+    folder, import = put it into that machine's metrics/runs/) and nothing of another run is ever touched.
+    """
+    run_id = os.environ.get("FACTORIO_RUN_ID", "")
+    return os.path.join("metrics", "runs", run_id) if run_id else "metrics"
+
+
+def write_run_info(run_id, device):
+    """
+    metrics/runs/<run_id>/run_info.json: which machine and settings produced the run, so an exported run stays
+    readable on its own (the dashboard labels runs with it, e.g. "Windows · CUDA"). No host name and no RCON
+    settings (password), because these folders are meant to be passed around.
+    """
+    if device.type == "cuda":
+        accel = f"CUDA ({torch.cuda.get_device_name(0)})"
+    else:
+        accel = {"mps": "MPS", "cpu": "CPU"}.get(device.type, device.type)
+    os_name = {"Darwin": "macOS"}.get(platform.system(), platform.system())
+    info = {
+        "run_id": run_id,
+        "experiment": cfg.EXPERIMENT_NAME,
+        "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "machine": f"{os_name} · {accel.split(' (')[0]}",
+        "os": f"{os_name} {platform.release()}",
+        "learner_device": accel,
+        "torch": torch.__version__,
+        "config": {k: v for k, v in asdict(cfg).items() if not k.upper().startswith("RCON_")},
+    }
+    try:
+        folder = run_metrics_dir()
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "run_info.json"), "w") as f:
+            json.dump(info, f, indent=2, default=str)
+    except Exception as e:
+        print(f"Could not write run_info.json: {e}")
+
+
 def append_episode_metrics(actor_id, row, kind="episodes"):
     """
-    One CSV row per finished episode (per-actor file, so processes never write to the same file).
+    One CSV row per finished episode (per-actor file, so processes never write to the same file),
+    in the run's own folder (run_metrics_dir).
     kind="episodes": training episodes, kind="eval": greedy evaluation episodes on held-out maps.
     """
-    os.makedirs("metrics", exist_ok=True)
-    path = os.path.join("metrics", f"{kind}_actor_{actor_id}.csv")
+    folder = run_metrics_dir()
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f"{kind}_actor_{actor_id}.csv")
     new_file = not os.path.exists(path)
     if not new_file:
         # If the columns changed (new metrics added), start a fresh file instead of appending misaligned rows
@@ -1172,8 +1216,11 @@ def main():
         except OSError:
             pass
 
-    # Same id in every actor's CSV rows, so the dashboard can tell training runs apart (inherited by spawn)
-    os.environ["FACTORIO_RUN_ID"] = time.strftime("%Y%m%d_%H%M%S")
+    # Same id in every actor's CSV rows and the name of the run's metrics folder (inherited by spawn).
+    # The OS tag keeps runs started at the same second on two machines apart once they are copied together.
+    os_tag = {"Darwin": "mac"}.get(platform.system(), platform.system().lower())
+    run_id = f"{time.strftime('%Y%m%d_%H%M%S')}_{os_tag}"
+    os.environ["FACTORIO_RUN_ID"] = run_id
 
     cpu_device = torch.device("cpu")
     if torch.cuda.is_available():
@@ -1184,6 +1231,8 @@ def main():
         gpu_device = torch.device("cpu")
 
     print(f"Master process starting. Learner on: {gpu_device}, Actors on: {cpu_device}")
+    write_run_info(run_id, gpu_device)
+    print(f"Metrics of this run: {run_metrics_dir()}")
     if gpu_device.type == "cpu":
         # On Windows/Linux, `pip install torch` gives a CPU-only build unless the CUDA index is used, so an NVIDIA
         # card sits idle and the learner runs several times slower (no error, just slow).

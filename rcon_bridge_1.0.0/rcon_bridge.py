@@ -210,8 +210,13 @@ class Rcon_reciever:
             item, *rotations = part.split(":")
             rows = [np.unpackbits(np.frombuffer(bytes.fromhex(h), dtype=np.uint8))[:grid * grid] for h in rotations]
             result[int(item)] = np.stack(rows).astype(bool)
-        if set(result) != {int(i) for i in item_ids}:
+        if item_ids and not result:
             raise ValueError(f"unexpected /placeable reply: {str(reply)[:80]}")
+        # Items the mod can't build (e.g. "pump" is a building in mappings.py but not in control.lua's list):
+        # nowhere legal. This used to raise, so one such item in the inventory switched the whole build mask
+        # to the rough centre-tile fallback.
+        for i in item_ids:
+            result.setdefault(int(i), np.zeros((1, grid * grid), dtype=bool))
         return result
 
     # ---- game-time control (see /tick_mode, /advance in control.lua) ----

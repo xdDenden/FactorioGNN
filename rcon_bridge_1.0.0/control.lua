@@ -629,8 +629,23 @@ commands.add_command("build", "", function(event)
     -- CASE 4: Success (Crucial Fix: Send confirmation to RCON)
     rcon.print("SUCCESS: Built " .. building .. " (Remaining: " .. (item_count - 1) .. ")")
   else
-    -- CASE 5: Obstructed
-    rcon.print("ERROR: Cannot place " .. building .. " at (" .. x .. ", " .. y .. ")")
+    -- CASE 5: Obstructed. Say what is in the way, so the failure reasons on the dashboard show WHY
+    -- (the build mask should already rule these cells out; a reason here points at a mask bug).
+    local box = prototypes.entity[building].collision_box
+    local area = {{x + box.left_top.x, y + box.left_top.y}, {x + box.right_bottom.x, y + box.right_bottom.y}}
+    local seen, blockers = {}, {}
+    for _, e in pairs(surface.find_entities_filtered{area = area}) do
+      local label = e.type == "tree" and "tree" or e.name
+      if e.type ~= "resource" and not seen[label] then
+        seen[label] = true
+        blockers[#blockers + 1] = label
+      end
+    end
+    local tile = surface.get_tile(x, y)
+    if tile and tile.valid and tile.collides_with("water_tile") then blockers[#blockers + 1] = "water" end
+    table.sort(blockers)
+    rcon.print("ERROR: Cannot place " .. building .. " at (" .. x .. ", " .. y .. ") facing " .. dir_input
+      .. ", blocked by: " .. (#blockers > 0 and table.concat(blockers, ", ") or "nothing found"))
   end
 end)
 

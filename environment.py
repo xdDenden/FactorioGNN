@@ -227,6 +227,7 @@ class FactorioEnv:
 
         self._placeable_key = None    # cache key / result of the game's own placement check
         self._placeable = None
+        self.placeable_fallbacks = 0  # times the exact build check failed and the rough mask was used
 
         # Graph cache (functional hypergraph is only rebuilt when the set of buildings changes)
         self._current_edge_count = 0   # structural functional edges (old metric, kept for comparison)
@@ -362,6 +363,7 @@ class FactorioEnv:
                 self._placeable = self.receiver.placeable(self.current_bounds[0], self.current_bounds[2], ids)
                 self._placeable_key = key
             except Exception as e:
+                self.placeable_fallbacks += 1
                 print(f"[actor {self.actor_id}] /placeable failed ({e}); using the centre-tile build mask")
                 return None
         return self._placeable
@@ -695,6 +697,8 @@ class FactorioEnv:
             "milestones": len(self.milestones),
             "failed_action_rate": self.failed_actions / max(self.steps, 1),
             "graph_rebuilds": self.graph_rebuilds,
+            # Steps where the game's exact build check failed and the rough centre-tile mask was used instead
+            "placeable_fallbacks": self.placeable_fallbacks,
             # Per-action failure rates: tells you which masks let invalid actions through
             # (fixed column set so the CSV header stays the same every episode)
             **{f"fail_rate_{a}": (round(self.failures_by_type[a] / self.actions_by_type[a], 3)
