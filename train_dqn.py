@@ -12,7 +12,6 @@ from tqdm import tqdm
 import os
 import traceback
 import json
-import docker
 import Actor
 from RunConfig import Config
 from OrePatchDetector import OrePatchDetector
@@ -1203,6 +1202,44 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
 # we just use this line instead
 os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
 
+def container_cpu_limit():
+    """
+    CPUs this process may really use: the cgroup quota inside a container/pod (Kubernetes CPU limit), else
+    os.cpu_count(). In a pod, os.cpu_count() reports the whole node (e.g. 128) although the pod may only get 40.
+    """
+    for path in ("/sys/fs/cgroup/cpu.max", "/sys/fs/cgroup/cpu/cpu.cfs_quota_us"):
+        try:
+            with open(path) as f:
+                parts = f.read().split()
+            if path.endswith("cpu.max"):
+                quota, period = parts[0], int(parts[1])
+            else:
+                with open("/sys/fs/cgroup/cpu/cpu.cfs_period_us") as f:
+                    quota, period = parts[0], int(f.read())
+            if quota not in ("max", "-1"):
+                return max(1, int(int(quota) / period))
+        except (OSError, ValueError, IndexError):
+            continue
+    return os.cpu_count() or 1
+
+
+def limit_threads_to_container():
+    """
+    Only when a CPU quota is smaller than the machine (pods): every actor and Factorio server would otherwise size
+    its thread pools to all cores of the node (BLAS in numpy/scikit-learn, torch), and 30 actors x 128 threads
+    under a 40-CPU quota just get throttled. Children inherit these variables (set before the actors start).
+    Mac/Windows without a quota are unchanged.
+    """
+    limit, machine = container_cpu_limit(), os.cpu_count() or 1
+    if limit >= machine:
+        return
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(var, "1")
+    # The learner runs in this process and builds batches on the CPU: give it a few threads, not the node's 128
+    torch.set_num_threads(max(1, min(4, limit // 4)))
+    print(f"[Master] CPU limit {limit} of {machine} cores: actors 1 thread each, learner {torch.get_num_threads()}.")
+
+
 def main():
     mp.set_start_method('spawn', force=True)
 
@@ -1221,6 +1258,7 @@ def main():
     os_tag = {"Darwin": "mac"}.get(platform.system(), platform.system().lower())
     run_id = f"{time.strftime('%Y%m%d_%H%M%S')}_{os_tag}"
     os.environ["FACTORIO_RUN_ID"] = run_id
+    limit_threads_to_container()
 
     cpu_device = torch.device("cpu")
     if torch.cuda.is_available():

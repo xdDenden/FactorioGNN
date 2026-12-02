@@ -61,6 +61,13 @@ class Config:
     HIDDEN_DIM: int = 256
     LSTM_HIDDEN_DIM: int = 256
 
+    # Factorio servers. "docker": one factoriotools/factorio container per actor (needs Docker Desktop / dockerd).
+    # "process": the Factorio headless binary as a child process of each actor (Kubernetes pods, Linux without
+    # Docker). FACTORIO_BINARY is only used by "process" (download: kubeflow/setup.sh).
+    SERVER_BACKEND: str = "docker"
+    FACTORIO_BINARY: str = "~/factorio/bin/x64/factorio"
+    FACTORIO_BIND_ADDRESS: str = "127.0.0.1"  # "process": RCON/game port only reachable from inside the pod
+
     # Docker & File Paths
     CONTAINER_NAME: str = "factorio"  # Name of the Factorio Docker container
     SAVE_FOLDER: str = os.path.join(".", "factorio_data", "saves")  # Path to the saves folder on host
@@ -79,6 +86,33 @@ class Config:
     def __post_init__(self):
         """Automatically load saved user parameters on initialization."""
         self.load()
+        self.apply_env_overrides()
+
+    ENV_PREFIX = "FGNN_"
+
+    def apply_env_overrides(self):
+        """
+        FGNN_<FIELD>=value overrides a field after user_config.json, e.g. FGNN_SERVER_BACKEND=process or
+        FGNN_NUM_ACTORS=28. Meant for pods and jobs: their settings live in the start script or job file, not in a
+        hand-edited user_config.json. Child processes inherit the environment, so actors see the same values.
+        """
+        for f in fields(self):
+            raw = os.environ.get(self.ENV_PREFIX + f.name)
+            if raw is None:
+                continue
+            kind = f.type if isinstance(f.type, type) else {"bool": bool, "int": int, "float": float,
+                                                               "str": str}.get(str(f.type))
+            try:
+                if kind is bool:
+                    value = raw.strip().lower() in ("1", "true", "yes", "on")
+                elif kind in (int, float, str):
+                    value = kind(raw)
+                else:
+                    value = json.loads(raw)
+            except ValueError as e:
+                print(f"[RunConfig] Ignoring {self.ENV_PREFIX}{f.name}={raw!r}: {e}")
+                continue
+            setattr(self, f.name, value)
 
     def load(self, filepath: str = CONFIG_FILE):
         if os.path.exists(filepath):

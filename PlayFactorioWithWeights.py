@@ -11,7 +11,6 @@ import sys
 from pathlib import Path
 import traceback
 import json
-import docker
 import timeit
 import Actor
 from OrePatchDetector import OrePatchDetector

@@ -9,7 +9,10 @@ import glob
 import subprocess
 import signal
 import urllib.request
-import docker
+try:
+    import docker  # only needed for SERVER_BACKEND = "docker"
+except ImportError:
+    docker = None
 from pathlib import Path
 from RunConfig import Config
 from metrics_view import render_metrics
@@ -30,6 +33,8 @@ if "ngrok_url" not in st.session_state:
 
 # --- HELPER FUNCTIONS ---
 def is_docker_running() -> bool:
+    if docker is None:
+        return False
     try:
         client = docker.from_env()
         client.ping()
@@ -141,7 +146,7 @@ def stop_background_process(pid_file: str, stop_file: str, cleanup_containers_pr
                 pass
 
     # 3. Guarantee Docker container cleanup even if an actor was hard-killed mid-boot
-    if cleanup_containers_prefix:
+    if cleanup_containers_prefix and docker is not None:
         try:
             client = docker.from_env()
             for container in client.containers.list(all=True):
@@ -189,7 +194,8 @@ def fetch_ngrok_public_url():
 
 # Load current config
 cfg = Config()
-docker_ok = is_docker_running()
+# The "process" backend starts Factorio itself (pods without Docker), so it doesn't need Docker running
+docker_ok = cfg.SERVER_BACKEND == "process" or is_docker_running()
 
 if not docker_ok:
     st.error(
