@@ -1,0 +1,29 @@
+# Python packages for training, the dashboard and the tools (Python 3.11 or newer).
+# Pinned to the versions the Mac runs, so every machine (Mac, Windows, Kubeflow) trains with the same code.
+#
+# PyTorch is NOT in this file: which build you need depends on the machine.
+#   Mac (MPS):               pip install torch==2.8.0
+#   Windows/Linux, NVIDIA:   pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+#   Kubeflow:                kubeflow/setup.sh does it
+#
+#   pip install -r requirements.txt
+
+numpy==2.3.4
+pandas==2.3.3
+scipy==1.16.3
+scikit-learn==1.8.0
+shapely==2.1.2
+networkx==3.5
+sympy==1.14.0
+matplotlib==3.10.7
+tqdm==4.67.1
+
+# Factorio RCON client (rcon_bridge)
+factorio-rcon-py==1.2.1
+
+# Dashboard
+streamlit==1.56.0
+plotly==6.5.0
+
+# Only for SERVER_BACKEND = "docker" (Mac/Windows); harmless where Docker isn't available
+docker==7.1.0
