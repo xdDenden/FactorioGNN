@@ -78,6 +78,7 @@ class Config:
 
     # Dashboard / UI Settings
     UPDATE_INTERVAL_SEC: float = 5.0  # Update the dashboard JSON every 5 seconds
+    LEARNER_LOG_SEC: float = 30.0  # One row in metrics/runs/<run>/learner.csv (UTD ratio, time per update)
 
     # Debugging
     VERBOSE: bool = False  # Set to False to silence per-step prints

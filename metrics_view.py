@@ -12,6 +12,10 @@ Runs:   each training run writes to its own folder, metrics/runs/<run_id>/, with
         are still read: there one file can hold several runs, split by run_id or where an actor's step
         counter resets.
 Chart:  every metric is a rolling mean over the last N episodes of ALL actors, ordered by finish time.
+Learner: metrics/runs/<run_id>/learner.csv (train_dqn.append_learner_metrics, a row every 30 s) gives each
+        episode the learner's UTD ratio, time per update and waiting share from when it finished (Health preset).
+        A drop in UTD below the cap together with a longer time per update = the GPU got slower, e.g. a shared
+        GPU that someone else started using.
 """
 import glob
 import io
@@ -63,6 +67,9 @@ LABELS = {
     "ticks_per_step_std": ("Ticks per step (std)", ".2f"),
     "ticks_per_step_min": ("Ticks per step (min)", ".0f"),
     "ticks_per_step_max": ("Ticks per step (max)", ".0f"),
+    "utd_ratio": ("UTD ratio (trained per new step)", ".2f"),
+    "learner_update_ms": ("Learner time per update (ms)", ".0f"),
+    "learner_waiting_share": ("Learner waiting for data", ".0%"),
 }
 PRESETS = {
     "Overview": ["episode_reward", "reward_core", "producing_machines_mean", "working_edges_final",
@@ -72,7 +79,8 @@ PRESETS = {
     "Rewards": ["episode_reward", "reward_core", "reward_failed_action", "reward_crafting_reward",
                 "reward_milestone_reward", "reward_production_reward", "reward_edge_record", "reward_working_reward",
                 "reward_first_reward", "reward_edge_shaping", "reward_working_shaping"],
-    "Health": ["ticks_per_step_mean", "ticks_per_step_max", "steps", "epsilon", "placeable_fallbacks"],
+    "Health": ["utd_ratio", "learner_update_ms", "learner_waiting_share",
+               "ticks_per_step_mean", "ticks_per_step_max", "steps", "epsilon", "placeable_fallbacks"],
 }
 # Parts that guide the agent towards building. Without them, runs with different shaping can be compared:
 # what is left is failures, crafting, milestones and production.
@@ -86,6 +94,8 @@ HELP = {"reward_core": "Failures, crafting, milestones and production only, so r
         "working_edges_final": "Connections between machines that have actually run (what the edge reward pays for). "
                                "Recorded from 2 Dec; older runs show –.",
         "products_per_machine": "Products finished per production machine standing at the end of the episode."}
+# learner.csv column -> episode column. Each episode gets the learner's values from when it finished.
+LEARNER_COLUMNS = {"utd_ratio": "utd_ratio", "update_ms": "learner_update_ms", "waiting_share": "learner_waiting_share"}
 NOT_METRICS = {"actor_id", "episode", "total_actor_steps", "global_steps", "run_id"}
 X_AXES = {"Training steps (all actors)": "global_steps", "Time": "timestamp", "Episodes finished": "episode_no"}
 
@@ -124,6 +134,38 @@ def _read_csv(path, mtime, size):
     for c in df.columns.difference(["timestamp", "run_id", "experiment", "map", "top_failure_reasons"]):
         df[c] = pd.to_numeric(df[c], errors="coerce")
     return df.dropna(subset=["timestamp", "actor_id", "steps"])
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def _read_learner_csv(path, mtime, size):
+    """learner.csv as {timestamp + LEARNER_COLUMNS}, sorted by time, or an empty frame."""
+    try:
+        df = pd.read_csv(path, on_bad_lines="skip")
+    except (OSError, ValueError):
+        return pd.DataFrame()
+    if "timestamp" not in df:
+        return pd.DataFrame()
+    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", format="ISO8601")
+    keep = [c for c in LEARNER_COLUMNS if c in df]
+    df = df[["timestamp"] + keep].dropna(subset=["timestamp"])
+    for c in keep:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    return df.rename(columns=LEARNER_COLUMNS).sort_values("timestamp").reset_index(drop=True)
+
+
+def _with_learner(d, folder):
+    """Adds the learner's values (learner.csv of this run folder) at the time each episode finished."""
+    path = os.path.join(folder, "learner.csv")
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return d
+    lr = _read_learner_csv(path, stat.st_mtime_ns, stat.st_size)
+    if lr.empty:
+        return d
+    d = d.sort_values("timestamp", kind="stable")
+    # Nearest row at or before the episode's end; none if the learner hadn't logged for 5 minutes
+    return pd.merge_asof(d, lr, on="timestamp", direction="backward", tolerance=pd.Timedelta(minutes=5))
 
 
 def _assign_runs(df):
@@ -221,7 +263,7 @@ def load_metrics(metrics_dir=METRICS_DIR):
                 frames.append(d.assign(source="train" if kind == "episodes" else "eval"))
         if not frames:
             continue
-        d = _assign_runs(pd.concat(frames, ignore_index=True))
+        d = _with_learner(_assign_runs(pd.concat(frames, ignore_index=True)), folder)
         rel = os.path.relpath(folder, metrics_dir)
         d = d.assign(origin=_folder_origin(folder, metrics_dir), folder="" if rel == "." else rel)
         if rel != ".":

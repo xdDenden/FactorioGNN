@@ -93,6 +93,9 @@ What to watch:
   help while the learner keeps up. The GPU is shared with other users (others were already using 25 GB and
   83% of it during the checks), so its speed varies. If the learner never waits and the replay ratio stays
   below the cap, the GPU is the limit, not the actors.
+- **Afterwards:** the *Health* preset in the dashboard's metrics shows the UTD ratio, the learner's time per
+  update and its waiting share over the whole run (from `metrics/runs/<run>/learner.csv`, a row every 30 s).
+  A stretch where UTD drops below the cap while the time per update rises = the shared GPU was busy.
 - **Shm** (`/dev/shm`): PyTorch's shared memory (the policy weights the actors read). It must not fill up.
 ## Notes
 

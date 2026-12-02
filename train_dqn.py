@@ -371,9 +371,22 @@ def append_episode_metrics(actor_id, row, kind="episodes"):
     in the run's own folder (run_metrics_dir).
     kind="episodes": training episodes, kind="eval": greedy evaluation episodes on held-out maps.
     """
+    _append_csv_row(f"{kind}_actor_{actor_id}.csv", row, f"[Actor {actor_id}] Could not write episode metrics")
+
+
+def append_learner_metrics(row):
+    """
+    learner.csv in the run's folder: one row every LEARNER_LOG_SEC with the learner's pace (UTD ratio, time per
+    update, waiting share). The dashboard's Health preset shows it next to the episode metrics, so a run whose
+    GPU got slower (e.g. a shared GPU that someone else started using) can be recognised afterwards.
+    """
+    _append_csv_row("learner.csv", row, "[Learner] Could not write learner metrics")
+
+
+def _append_csv_row(filename, row, error_text):
     folder = run_metrics_dir()
     os.makedirs(folder, exist_ok=True)
-    path = os.path.join(folder, f"{kind}_actor_{actor_id}.csv")
+    path = os.path.join(folder, filename)
     new_file = not os.path.exists(path)
     if not new_file:
         # If the columns changed (new metrics added), start a fresh file instead of appending misaligned rows
@@ -389,7 +402,7 @@ def append_episode_metrics(actor_id, row, kind="episodes"):
                 writer.writeheader()
             writer.writerow(row)
     except Exception as e:
-        print(f"[Actor {actor_id}] Could not write episode metrics: {e}")
+        print(f"{error_text}: {e}")
 
 
 def _atomic_torch_save(obj, target_path):
@@ -1082,6 +1095,9 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
     last_steps_ingested = total_steps_ingested
     rows_since_log = 0
     current_loss = 0.0
+    # learner.csv (append_learner_metrics): its own interval, longer than the dashboard's, so the rates are steady
+    learner_log_sec = float(getattr(cfg, 'LEARNER_LOG_SEC', 30.0))
+    log = {"t": time.time(), "steps": total_steps_ingested, "rows": 0, "updates": 0, "update_s": 0.0, "waited": 0.0}
 
     # Replay ratio cap: trained steps per NEW step from the actors. Without it the learner trains as fast as the
     # GPU allows; with 15 actors on an RTX 3080 that was 40 trained steps per new step, i.e. the whole replay
@@ -1116,9 +1132,14 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
 
             ahead_of_data = ratio_cap > 0 and rows_trained_session >= ratio_cap * (total_steps_ingested - steps_at_start)
             if len(memory) >= min_seqs and not ahead_of_data:
+                t_update = time.perf_counter()
                 current_loss, rows_trained = sequence_update(
                     policy_net, target_net, optimizer, memory.sample(seqs_per_batch), cfg, device
                 )
+                # loss.item() at the end of sequence_update waits for the GPU, so this includes the GPU's work
+                log["update_s"] += time.perf_counter() - t_update
+                log["updates"] += 1
+                log["rows"] += rows_trained
                 rows_since_log += rows_trained
                 rows_trained_session += rows_trained
 
@@ -1141,6 +1162,7 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
                 time.sleep(0.05)
                 if ahead_of_data:
                     waited_since_log += 0.05
+                    log["waited"] += 0.05
 
             # Telemetry and autosave on a timer (not tied to updates: with the replay cap updates can be slow)
             current_time = time.time()
@@ -1185,6 +1207,32 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
                 last_json_update = current_time
                 last_updates_count = updates_done
                 last_steps_ingested = total_steps_ingested
+
+            if current_time - log["t"] >= learner_log_sec:
+                span = current_time - log["t"]
+                new_steps = total_steps_ingested - log["steps"]
+                try:
+                    qsize = exp_queue.qsize()
+                except NotImplementedError:  # macOS
+                    qsize = ""
+                append_learner_metrics({
+                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "run_id": os.environ.get("FACTORIO_RUN_ID", ""),
+                    "interval_sec": round(span, 1),
+                    "steps_ingested": total_steps_ingested,
+                    "updates_done": updates_done,
+                    "buffer_seqs": len(memory),
+                    "queue_size": qsize,
+                    "ingestion_rate": round(new_steps / span, 2),            # new actor steps per second
+                    "training_rate": round(log["rows"] / span, 2),           # trained steps per second
+                    "utd_ratio": round(log["rows"] / new_steps, 3) if new_steps > 0 else "",
+                    "replay_ratio_cap": ratio_cap,
+                    "updates_per_sec": round(log["updates"] / span, 3),
+                    "update_ms": round(1000 * log["update_s"] / log["updates"], 1) if log["updates"] else "",
+                    "waiting_share": round(min(1.0, log["waited"] / span), 3),  # learner idle because of the cap
+                    "loss": round(current_loss, 5),
+                })
+                log.update(t=current_time, steps=total_steps_ingested, rows=0, updates=0, update_s=0.0, waited=0.0)
 
             if updates_done > 0 and time.time() - last_autosave_time >= autosave_interval:
                 save_checkpoint(
