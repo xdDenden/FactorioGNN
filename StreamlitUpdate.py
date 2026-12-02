@@ -347,7 +347,7 @@ with main_tabs[1]:
             rcon_host = st.text_input("RCON_HOST", value=cfg.RCON_HOST)
             rcon_port = st.number_input("RCON_PORT (Base)", value=int(cfg.RCON_PORT), step=1)
             rcon_pw = st.text_input("RCON_PASSWORD", value=cfg.RCON_PASSWORD, type="password")
-            num_actors = st.number_input("NUM_ACTORS", min_value=1, max_value=64, value=int(cfg.NUM_ACTORS), step=1)
+            num_actors = st.number_input("NUM_ACTORS", min_value=1, max_value=1024, value=int(cfg.NUM_ACTORS), step=1)
             chunk_size = st.number_input("CHUNK_SIZE", min_value=1, value=int(cfg.CHUNK_SIZE), step=1)
             sync_interval = st.number_input("SYNC_INTERVAL", min_value=1, value=int(cfg.SYNC_INTERVAL), step=1)
 
