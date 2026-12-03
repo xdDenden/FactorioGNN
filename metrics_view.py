@@ -70,6 +70,13 @@ LABELS = {
     "utd_ratio": ("UTD ratio (trained per new step)", ".2f"),
     "learner_update_ms": ("Learner time per update (ms)", ".0f"),
     "learner_waiting_share": ("Learner waiting for data", ".0%"),
+    "learner_update_share": ("Learner time: training", ".0%"),
+    "learner_receive_share": ("Learner time: taking data off the queue", ".0%"),
+    "learner_unpack_share": ("Learner time: unpacking data", ".0%"),
+    "learner_ingest_ms_per_seq": ("Learner ms to take in one sequence", ".1f"),
+    "pod_cpu_used": ("Pod CPUs in use", ".1f"),
+    "pod_cpu_throttled_share": ("Pod CPU throttled (share of periods)", ".0%"),
+    "pod_mem_gib": ("Pod memory in use (GiB)", ".1f"),
 }
 PRESETS = {
     "Overview": ["episode_reward", "reward_core", "producing_machines_mean", "working_edges_final",
@@ -79,8 +86,9 @@ PRESETS = {
     "Rewards": ["episode_reward", "reward_core", "reward_failed_action", "reward_crafting_reward",
                 "reward_milestone_reward", "reward_production_reward", "reward_edge_record", "reward_working_reward",
                 "reward_first_reward", "reward_edge_shaping", "reward_working_shaping"],
-    "Health": ["utd_ratio", "learner_update_ms", "learner_waiting_share",
-               "ticks_per_step_mean", "ticks_per_step_max", "steps", "epsilon", "placeable_fallbacks"],
+    "Health": ["utd_ratio", "learner_update_ms", "learner_update_share", "learner_unpack_share",
+               "learner_receive_share", "learner_waiting_share", "pod_cpu_throttled_share", "pod_mem_gib",
+               "ticks_per_step_mean", "steps", "epsilon", "placeable_fallbacks"],
 }
 # Parts that guide the agent towards building. Without them, runs with different shaping can be compared:
 # what is left is failures, crafting, milestones and production.
@@ -95,7 +103,11 @@ HELP = {"reward_core": "Failures, crafting, milestones and production only, so r
                                "Recorded from 2 Dec; older runs show –.",
         "products_per_machine": "Products finished per production machine standing at the end of the episode."}
 # learner.csv column -> episode column. Each episode gets the learner's values from when it finished.
-LEARNER_COLUMNS = {"utd_ratio": "utd_ratio", "update_ms": "learner_update_ms", "waiting_share": "learner_waiting_share"}
+LEARNER_COLUMNS = {"utd_ratio": "utd_ratio", "update_ms": "learner_update_ms", "waiting_share": "learner_waiting_share",
+                   "update_share": "learner_update_share", "receive_share": "learner_receive_share",
+                   "unpack_share": "learner_unpack_share", "ingest_ms_per_seq": "learner_ingest_ms_per_seq",
+                   "cpu_used": "pod_cpu_used", "cpu_throttled_share": "pod_cpu_throttled_share",
+                   "mem_working_set_gib": "pod_mem_gib"}
 NOT_METRICS = {"actor_id", "episode", "total_actor_steps", "global_steps", "run_id"}
 X_AXES = {"Training steps (all actors)": "global_steps", "Time": "timestamp", "Episodes finished": "episode_no"}
 

@@ -1097,7 +1097,9 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
     current_loss = 0.0
     # learner.csv (append_learner_metrics): its own interval, longer than the dashboard's, so the rates are steady
     learner_log_sec = float(getattr(cfg, 'LEARNER_LOG_SEC', 30.0))
-    log = {"t": time.time(), "steps": total_steps_ingested, "rows": 0, "updates": 0, "update_s": 0.0, "waited": 0.0}
+    log = {"t": time.time(), "steps": total_steps_ingested, "rows": 0, "updates": 0, "update_s": 0.0, "waited": 0.0,
+           "get_s": 0.0, "unpack_s": 0.0, "seqs": 0}
+    pod = PodStats()
 
     # Replay ratio cap: trained steps per NEW step from the actors. Without it the learner trains as fast as the
     # GPU allows; with 15 actors on an RTX 3080 that was 40 trained steps per new step, i.e. the whole replay
@@ -1115,16 +1117,23 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
             chunks_unrolled = 0
             max_chunks_per_step = 40
             while not exp_queue.empty() and chunks_unrolled < max_chunks_per_step:
+                t_get = time.perf_counter()
                 try:
-                    chunk = pickle.loads(exp_queue.get_nowait())  # see run_episode.send: bytes, not shared tensors
+                    blob = exp_queue.get_nowait()
                 except queue.Empty:
                     break
+                t_unpack = time.perf_counter()
+                chunk = pickle.loads(blob)  # see run_episode.send: bytes, not shared tensors
                 # Deliberately NOT inside the try: a malformed transition must crash loudly,
                 # not silently drop the chunk.
                 for seq in chunk:
                     memory.push(seq)
                     total_steps_ingested += seq["train_len"]
                 chunks_unrolled += 1
+                # learner.csv: time the learner spends receiving data instead of training
+                log["get_s"] += t_unpack - t_get
+                log["unpack_s"] += time.perf_counter() - t_unpack
+                log["seqs"] += len(chunk)
 
             if exp_queue.empty() and not any(p.is_alive() for p in actor_processes):
                 print("\n[Learner] All actors have finished their episodes and queue is drained. Finishing training...")
@@ -1231,8 +1240,17 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
                     "update_ms": round(1000 * log["update_s"] / log["updates"], 1) if log["updates"] else "",
                     "waiting_share": round(min(1.0, log["waited"] / span), 3),  # learner idle because of the cap
                     "loss": round(current_loss, 5),
+                    # Where the learner's time went (shares of the interval; the rest is telemetry, autosaves, ...)
+                    "update_share": round(min(1.0, log["update_s"] / span), 3),
+                    "receive_share": round(min(1.0, log["get_s"] / span), 3),    # taking chunks off the queue
+                    "unpack_share": round(min(1.0, log["unpack_s"] / span), 3),  # unpickling + pushing into the replay
+                    "ingest_ms_per_seq": round(1000 * (log["get_s"] + log["unpack_s"]) / log["seqs"], 2) if log["seqs"] else "",
+                    "batch_size": cfg.BATCH_SIZE,
+                    "buffer_capacity_seqs": memory.buffer.maxlen,
+                    **pod.sample(),  # CPU in use / limit / throttling and memory of the whole pod
                 })
-                log.update(t=current_time, steps=total_steps_ingested, rows=0, updates=0, update_s=0.0, waited=0.0)
+                log.update(t=current_time, steps=total_steps_ingested, rows=0, updates=0, update_s=0.0, waited=0.0,
+                           get_s=0.0, unpack_s=0.0, seqs=0)
 
             if updates_done > 0 and time.time() - last_autosave_time >= autosave_interval:
                 save_checkpoint(
@@ -1275,6 +1293,58 @@ def container_cpu_limit():
         except (OSError, ValueError, IndexError):
             continue
     return os.cpu_count() or 1
+
+
+class PodStats:
+    """
+    CPU and memory of this pod/container from its cgroup (v2), as differences between two calls: CPUs in use, how
+    often the CPU limit throttled it, and memory against the limit. Every process of the pod shares one cgroup, so
+    when 100 actors and their servers use up the quota, the learner is frozen too until the next period.
+    Without a cgroup v2 (Mac, Windows) every value is "" (empty in learner.csv).
+    """
+    CG = "/sys/fs/cgroup"
+
+    def __init__(self):
+        self.last = self._cpu()
+
+    def _read(self, name):
+        try:
+            with open(os.path.join(self.CG, name)) as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def _cpu(self):
+        text = self._read("cpu.stat")
+        if text is None:
+            return None
+        stat = dict(line.split() for line in text.splitlines() if len(line.split()) == 2)
+        return time.time(), int(stat.get("usage_usec", 0)), int(stat.get("nr_periods", 0)), int(stat.get("nr_throttled", 0))
+
+    def sample(self):
+        out = {"cpu_used": "", "cpu_limit": "", "cpu_throttled_share": "", "mem_working_set_gib": "", "mem_limit_gib": ""}
+        now = self._cpu()
+        if now is not None and self.last is not None:
+            dt = max(1e-6, now[0] - self.last[0])
+            periods = now[2] - self.last[2]
+            out["cpu_used"] = round((now[1] - self.last[1]) / 1e6 / dt, 2)
+            out["cpu_throttled_share"] = round((now[3] - self.last[3]) / periods, 3) if periods > 0 else 0.0
+        self.last = now
+        quota = (self._read("cpu.max") or "").split()
+        if len(quota) == 2 and quota[0] != "max":
+            out["cpu_limit"] = round(int(quota[0]) / int(quota[1]), 2)
+        current, limit, stat = self._read("memory.current"), self._read("memory.max"), self._read("memory.stat")
+        if current is not None:
+            # Working set = what Kubernetes compares with the limit before it kills the pod (page cache it can drop
+            # without killing, such as autosave files just written, is left out)
+            inactive = 0
+            for line in (stat or "").splitlines():
+                if line.startswith("inactive_file "):
+                    inactive = int(line.split()[1])
+            out["mem_working_set_gib"] = round((int(current) - inactive) / 2**30, 2)
+        if limit is not None and limit.strip() != "max":
+            out["mem_limit_gib"] = round(int(limit) / 2**30, 2)
+        return out
 
 
 def limit_threads_to_container():
