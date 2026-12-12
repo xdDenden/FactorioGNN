@@ -1,0 +1,21 @@
+# A fixed address for the learner notebook, so workers don't need its pod IP (which changes on every restart).
+# Workers then connect to   factoriognn-learner:5555
+#
+#   1. Replace LEARNER_NOTEBOOK below with the learner notebook's name (as shown under Notebooks).
+#   2. kubectl auth can-i create services          (must say "yes"; if not, use the pod IP, see README)
+#   3. kubectl apply -f ~/FactorioGNN/kubeflow/learner-service.yaml
+#
+# The selector uses the label Kubeflow puts on every notebook pod (check: kubectl get pods --show-labels).
+# The port name starts with "tcp-" so that Istio treats the traffic as plain TCP.
+apiVersion: v1
+kind: Service
+metadata:
+  name: factoriognn-learner
+spec:
+  selector:
+    notebook-name: LEARNER_NOTEBOOK
+  ports:
+    - name: tcp-learner
+      port: 5555
+      targetPort: 5555
+      protocol: TCP

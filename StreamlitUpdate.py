@@ -195,7 +195,8 @@ def fetch_ngrok_public_url():
 # Load current config
 cfg = Config()
 # The "process" backend starts Factorio itself (pods without Docker), so it doesn't need Docker running
-docker_ok = cfg.SERVER_BACKEND == "process" or is_docker_running()
+# A cluster learner starts no actors at all (they run in worker notebooks), so it doesn't need Docker either
+docker_ok = cfg.SERVER_BACKEND == "process" or bool(getattr(cfg, "CLUSTER_MODE", False)) or is_docker_running()
 
 if not docker_ok:
     st.error(
@@ -347,7 +348,17 @@ with main_tabs[1]:
             rcon_host = st.text_input("RCON_HOST", value=cfg.RCON_HOST)
             rcon_port = st.number_input("RCON_PORT (Base)", value=int(cfg.RCON_PORT), step=1)
             rcon_pw = st.text_input("RCON_PASSWORD", value=cfg.RCON_PASSWORD, type="password")
-            num_actors = st.number_input("NUM_ACTORS", min_value=1, max_value=1024, value=int(cfg.NUM_ACTORS), step=1)
+            num_actors = st.number_input("NUM_ACTORS", min_value=1, max_value=1024, value=int(cfg.NUM_ACTORS), step=1,
+                                         help="Actors on this machine. Ignored with CLUSTER_MODE (workers bring them).")
+            cluster_mode = st.checkbox("CLUSTER_MODE (learner only: actors come from worker notebooks)",
+                                       value=bool(cfg.CLUSTER_MODE),
+                                       help="See kubeflow/README.md. Workers join with kubeflow/worker.sh.")
+            run_total_episodes = st.number_input("RUN_TOTAL_EPISODES (cluster)", min_value=0,
+                                                 value=int(cfg.RUN_TOTAL_EPISODES), step=100,
+                                                 help="Training episodes of the whole run, whichever worker plays "
+                                                      "them. 0 = until Stop.")
+            learner_port = st.number_input("LEARNER_PORT (cluster)", min_value=1024, max_value=65535,
+                                           value=int(cfg.LEARNER_PORT), step=1)
             chunk_size = st.number_input("CHUNK_SIZE", min_value=1, value=int(cfg.CHUNK_SIZE), step=1)
             sync_interval = st.number_input("SYNC_INTERVAL", min_value=1, value=int(cfg.SYNC_INTERVAL), step=1)
 
@@ -422,6 +433,9 @@ with main_tabs[1]:
             cfg.RCON_PORT = int(rcon_port)
             cfg.RCON_PASSWORD = rcon_pw
             cfg.NUM_ACTORS = int(num_actors)
+            cfg.CLUSTER_MODE = bool(cluster_mode)
+            cfg.RUN_TOTAL_EPISODES = int(run_total_episodes)
+            cfg.LEARNER_PORT = int(learner_port)
             cfg.CHUNK_SIZE = int(chunk_size)
             cfg.SYNC_INTERVAL = int(sync_interval)
             cfg.MAX_TIMESTEPS = int(max_timesteps)
@@ -481,20 +495,34 @@ def render_live_telemetry():
     max_timesteps = hparams.get("MAX_TIMESTEPS", cfg.MAX_TIMESTEPS)
     episodes_per_actor = hparams.get("NUM_EPISODES", cfg.NUM_EPISODES)
 
-    total_episodes = episodes_per_actor * num_actors
-    episodes_done = 0
-    progress_units = 0.0
-    for i in range(num_actors):
-        a = load_json(f"actor_{i}_state.json") or {}
-        completed = min(a.get("episodes_completed", 0), episodes_per_actor)
-        episodes_done += completed
-        progress_units += completed
-        if completed < episodes_per_actor:
+    cluster_info = state.get("cluster") if state else None
+    if cluster_info:
+        # Cluster learner: actors come and go, the run's length is RUN_TOTAL_EPISODES across all of them
+        actor_ids = list(cluster_info.get("actor_ids", []))
+        num_actors = len(actor_ids)
+        total_episodes = int(cluster_info.get("budget", 0))
+        episodes_done = int(cluster_info.get("episodes_done", 0))
+        progress_units = float(episodes_done)
+        for i in actor_ids:
+            a = load_json(f"actor_{i}_state.json") or {}
             progress_units += max(0.0, min(a.get("step", 0) / max_timesteps, 1.0))
-    overall_fraction = progress_units / total_episodes if total_episodes > 0 else 0.0
+        overall_fraction = min(1.0, progress_units / total_episodes) if total_episodes > 0 else 0.0
+    else:
+        actor_ids = list(range(num_actors))
+        total_episodes = episodes_per_actor * num_actors
+        episodes_done = 0
+        progress_units = 0.0
+        for i in actor_ids:
+            a = load_json(f"actor_{i}_state.json") or {}
+            completed = min(a.get("episodes_completed", 0), episodes_per_actor)
+            episodes_done += completed
+            progress_units += completed
+            if completed < episodes_per_actor:
+                progress_units += max(0.0, min(a.get("step", 0) / max_timesteps, 1.0))
+        overall_fraction = progress_units / total_episodes if total_episodes > 0 else 0.0
 
     if state or num_actors > 0:
-        tab_names = ["Overall Progress"] + [f"actor {i}" for i in range(num_actors)]
+        tab_names = ["Overall Progress"] + [f"actor {i}" for i in actor_ids]
         tabs = st.tabs(tab_names)
 
         with tabs[0]:
@@ -519,7 +547,28 @@ def render_live_telemetry():
                 else:
                     e1.metric("ETA (Time Remaining)", "Calculating...",
                               help="Needs ~1% of total progress before an estimate is meaningful.")
-                e3.metric("Episodes Per Actor", f"{episodes_per_actor}")
+                if cluster_info:
+                    e3.metric("Actors playing now", f"{num_actors}")
+                else:
+                    e3.metric("Episodes Per Actor", f"{episodes_per_actor}")
+                st.divider()
+            elif cluster_info:
+                st.header("Run")
+                st.metric("Training episodes played", f"{episodes_done:,}",
+                          help="RUN_TOTAL_EPISODES = 0: the run lasts until you press Stop.")
+
+            if cluster_info:
+                st.header("Cluster Workers")
+                workers = cluster_info.get("workers", [])
+                if workers:
+                    wdf = pd.DataFrame(workers)[["host", "actors", "running", "alive", "last_seen_s", "joined", "worker"]]
+                    wdf.columns = ["Host", "Actors", "Playing now", "Connected", "Last heartbeat (s)", "Joined", "Worker id"]
+                    st.dataframe(wdf, hide_index=True, width="stretch")
+                    st.caption(f"Greedy evaluations: actor {cluster_info.get('evaluator')}. "
+                               "Start more workers any time; they join the running training.")
+                else:
+                    st.info("No worker has joined yet. In a CPU notebook run `bash kubeflow/worker.sh start <address>` "
+                            "(see kubeflow/README.md).")
                 st.divider()
 
             if state:
@@ -581,8 +630,8 @@ def render_live_telemetry():
             st.divider()
             render_metrics()
 
-        for i in range(num_actors):
-            with tabs[i + 1]:
+        for tab_no, i in enumerate(actor_ids, start=1):
+            with tabs[tab_no]:
                 actor_state = load_json(f"actor_{i}_state.json")
                 if actor_state:
                     st.header(f"Live Feed: actor {i}")
@@ -594,7 +643,10 @@ def render_live_telemetry():
 
                     current_step = actor_state.get("step", 0)
                     ep1, ep2 = st.columns(2)
-                    ep1.metric("Episode", f"{min(actor_state.get('episode', 1), episodes_per_actor)} / {episodes_per_actor}")
+                    if cluster_info:
+                        ep1.metric("Episode of this actor", f"{actor_state.get('episode', 1)}")
+                    else:
+                        ep1.metric("Episode", f"{min(actor_state.get('episode', 1), episodes_per_actor)} / {episodes_per_actor}")
                     ep2.metric("Current Episode Reward", round(actor_state.get("episode_reward", 0.0), 3))
 
                     progress_val = max(0.0, min(current_step / max_timesteps, 1.0))

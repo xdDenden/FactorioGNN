@@ -49,6 +49,17 @@ class Config:
     CHUNK_SIZE: int = 32
     SYNC_INTERVAL: int = 128
 
+    # Cluster: one learner (GPU pod) + worker notebooks (CPU pods) that join and leave, see cluster.py, worker.py
+    # and kubeflow/README.md. Off = everything on one machine, as on the Mac and Windows
+    CLUSTER_MODE: bool = False  # learner: serve workers on LEARNER_PORT instead of starting NUM_ACTORS actors
+    RUN_TOTAL_EPISODES: int = 0  # cluster: training episodes of the whole run, whoever plays them (0 = until Stop)
+    LEARNER_PORT: int = 5555
+    LEARNER_ADDRESS: str = ""  # worker: host[:port]
+    CLUSTER_KEY_FILE: str = "~/.fgnn_cluster_key"  # shared secret: created by the learner, copied to each worker
+    WORKER_ACTORS: int = 0  # worker: actors in this notebook (0 = as many as its CPUs and memory allow)
+    CPU_PER_ACTOR: float = 1.3  # worker sizing: CPUs per actor including its Factorio server
+    MEM_PER_ACTOR_GIB: float = 1.5  # worker sizing: memory per actor including its Factorio server
+
     # Environment timing / experiment bookkeeping
     TICKS_PER_STEP: int = 50  # 0 = game runs freely (measure first); >0 = exactly N game ticks per agent step
     EXPERIMENT_NAME: str = "dual_hypergraph"  # written into metrics/episodes_actor_*.csv to tell runs apart

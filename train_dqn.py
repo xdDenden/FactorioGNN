@@ -302,10 +302,9 @@ def dump_dashboard_state(state_dict):
     except Exception:
         pass # Ignore write collisions
 
-def dump_actor_state(actor_id, current_map, epsilon, step, episode_reward, total_actor_steps, steps_per_sec,
+def dump_actor_state(link, actor_id, current_map, epsilon, step, episode_reward, total_actor_steps, steps_per_sec,
                      reward_breakdown=None, episode=1, episodes_completed=0):
-    """Safely write individual actor state for Streamlit tabs."""
-    actor_file = f"actor_{actor_id}_state.json"
+    """Live status of one actor for the dashboard's actor tabs (written by the learner's side of `link`)."""
     state_dict = {
         "actor_id": actor_id,
         "current_map": current_map,
@@ -319,9 +318,52 @@ def dump_actor_state(actor_id, current_map, epsilon, step, episode_reward, total
         "reward_breakdown": reward_breakdown or {}
     }
     try:
-        with open(actor_file, 'w') as f:
+        link.report_state(actor_id, state_dict)
+    except Exception as e:  # the dashboard missing one update is no reason to stop playing
+        print(f"[Actor {actor_id}] Could not report status: {e}")
+
+
+def write_actor_state(actor_id, state_dict):
+    """actor_<id>_state.json in the working folder, read by the dashboard."""
+    try:
+        with open(f"actor_{actor_id}_state.json", 'w') as f:
             json.dump(state_dict, f)
     except Exception:
+        pass
+
+
+class LocalLink:
+    """
+    An actor's connection to the learner on the same machine (Mac, Windows, one pod): the experience mp.Queue,
+    the policy in shared memory, and the metrics files written directly. cluster.RemoteLink does the same over
+    the network (CLUSTER_MODE: learner and actors in different pods)
+    """
+
+    def __init__(self, exp_queue, shared_policy):
+        self.exp_queue, self.shared_policy = exp_queue, shared_policy
+
+    def is_evaluator(self, actor_id):
+        return actor_id == 0  # actor 0 plays the greedy evaluation episodes
+
+    def send(self, blob):
+        self.exp_queue.put(blob)
+
+    def sync(self, model):
+        model.load_state_dict(self.shared_policy.state_dict())
+
+    def start_episode(self, actor_id):
+        return True  # each actor counts its own NUM_EPISODES
+
+    def episode_aborted(self, actor_id):
+        pass
+
+    def report_episode(self, actor_id, row, kind):
+        append_episode_metrics(actor_id, row, kind)
+
+    def report_state(self, actor_id, state):
+        write_actor_state(actor_id, state)
+
+    def done(self, actor_id):
         pass
 
 
@@ -581,8 +623,14 @@ def actor_epsilon(cfg, actor_id, actor_steps):
     Floor: Ape-X per-actor epsilon (PER_ACTOR_EPSILON) or the shared EPSILON_END.
     """
     if getattr(cfg, 'PER_ACTOR_EPSILON', False):
-        n = max(1, int(cfg.NUM_ACTORS))
-        frac = actor_id / (n - 1) if n > 1 else 0.0
+        if getattr(cfg, 'CLUSTER_MODE', False):
+            # Actors come and go, so N is unknown: the goldenratio sequence spreads ANY number of actors evenly
+            # over [0, 1) (actor 0 -> 0, the most exploring floor, like in the local formula)
+            # really cool if this works lowkey
+            frac = (actor_id * 0.6180339887498949) % 1.0
+        else:
+            n = max(1, int(cfg.NUM_ACTORS))
+            frac = actor_id / (n - 1) if n > 1 else 0.0
         floor = cfg.EPSILON_BASE ** (1.0 + cfg.EPSILON_ALPHA * frac)
     else:
         floor = cfg.EPSILON_END
@@ -615,7 +663,7 @@ def packed_rotations(packed, cell):
 
 # 1. THE ACTOR LOOP (Runs in multiple processes)
 
-def run_episode(actor_id, actor, local_policy, shared_policy, exp_queue, device, cfg, target_save,
+def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
                 epsilon_fn, collect=True, on_step=None):
     """
     Plays one episode on `target_save`.
@@ -647,10 +695,10 @@ def run_episode(actor_id, actor, local_policy, shared_policy, exp_queue, device,
             # the sequence sits in the replay (~100 per sequence). On Linux that runs into the per-process map
             # limit (vm.max_map_count, 65530) after a few thousand sequences: "unable to mmap ... Cannot
             # allocate memory" (Kubeflow, 38 actors, Dec 2026). Bytes are copied through the queue's pipe instead.
-            exp_queue.put(pickle.dumps(pending, protocol=pickle.HIGHEST_PROTOCOL))
+            link.send(pickle.dumps(pending, protocol=pickle.HIGHEST_PROTOCOL))
             pending, pending_steps = [], 0
 
-    local_policy.load_state_dict(shared_policy.state_dict())
+    link.sync(local_policy)
     steps_since_sync = 0
     episode_reward = 0.0
     valid_items = []
@@ -666,7 +714,7 @@ def run_episode(actor_id, actor, local_policy, shared_policy, exp_queue, device,
             obs = env._last_obs
 
         if steps_since_sync >= cfg.SYNC_INTERVAL:
-            local_policy.load_state_dict(shared_policy.state_dict())
+            link.sync(local_policy)
             steps_since_sync = 0
 
         node_feats, H = obs
@@ -745,7 +793,20 @@ def run_episode(actor_id, actor, local_policy, shared_policy, exp_queue, device,
     return t + 1, episode_reward, epsilon, env.task_metrics()
 
 
-def actor_loop(actor_id, shared_policy, exp_queue, device, cfg, initial_steps=0):
+def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None):
+    """
+    One actor: plays episodes and hands replay data, episode rows and its live status to `link`.
+    One machine: link = LocalLink, actor_id given, NUM_EPISODES episodes per actor.
+    Cluster worker (worker.py): link = cluster.RemoteLink and actor_id=None: the learner hands out the id (and the
+    start of the epsilon decay), `slot` numbers the actors inside the worker (ports, folders), and the actors play
+    until the run's RUN_TOTAL_EPISODES are handed out.
+    """
+    remote = actor_id is None
+    if remote:
+        actor_id, initial_steps = link.join(slot)
+        print(f"[Worker] Slot {slot} is actor {actor_id}" + (" (plays the greedy evaluations)"
+                                                            if link.is_evaluator(actor_id) else "")
+              + (f", continues at {initial_steps:,} steps of epsilon decay" if initial_steps else ""))
     print(f"[Actor {actor_id}] Booting up on {device}...")
     # One CPU thread per actor. PyTorch defaults to one thread per core in EVERY process, so N actors meant
     # N x cores threads fighting over the same cores (plus N Factorio servers and the learner). An actor runs the
@@ -754,15 +815,15 @@ def actor_loop(actor_id, shared_policy, exp_queue, device, cfg, initial_steps=0)
 
     train_maps, eval_maps = split_maps(cfg)
     map_scheduler = MapScheduler(cfg.SAVES_POOL, maps=train_maps)
-    actor = Actor.ActorWorker(actor_id)
+    actor = Actor.ActorWorker(slot if remote else actor_id)  # ports and folders are per machine
     local_policy = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM).to(device)
     local_policy.eval()
 
-    # Greedy evaluation: only actor 0, on the held-out maps
-    eval_every = int(getattr(cfg, 'EVAL_EVERY_EPISODES', 0)) if actor_id == 0 else 0
+    # Greedy evaluation: only one actor (actor 0, or the cluster's evaluator), on the held-out maps
+    eval_every = int(getattr(cfg, 'EVAL_EVERY_EPISODES', 0)) if link.is_evaluator(actor_id) else 0
     eval_scheduler = MapScheduler(cfg.SAVES_POOL, maps=eval_maps) if (eval_every > 0 and eval_maps) else None
-    if actor_id == 0 and eval_scheduler is not None:
-        print(f"[Actor 0] Greedy eval every {eval_every} episodes on held-out maps: {', '.join(eval_maps)}")
+    if eval_every and eval_scheduler is not None:
+        print(f"[Actor {actor_id}] Greedy eval every {eval_every} episodes on held-out maps: {', '.join(eval_maps)}")
     train_episodes_since_eval = 0
 
     actor_steps = initial_steps
@@ -771,9 +832,15 @@ def actor_loop(actor_id, shared_policy, exp_queue, device, cfg, initial_steps=0)
     max_episodes = getattr(cfg, 'NUM_EPISODES', 2)
 
     try:
-        while episodes_completed < max_episodes and not should_stop():
+        while (remote or episodes_completed < max_episodes) and not should_stop():
             is_eval = eval_scheduler is not None and train_episodes_since_eval >= eval_every
+            counted = False  # this training episode was counted against the run's budget (cluster)
             try:
+                if not is_eval:
+                    if not link.start_episode(actor_id):
+                        print(f"[Actor {actor_id}] All episodes of the run are handed out. Done.")
+                        break
+                    counted = True
                 target_save = (eval_scheduler if is_eval else map_scheduler).get_next_map()
                 if should_stop():
                     break
@@ -788,21 +855,23 @@ def actor_loop(actor_id, shared_policy, exp_queue, device, cfg, initial_steps=0)
                         cur = steps_at_start + t + 1
                         elapsed = now - log["time"]
                         steps_per_sec = (cur - log["steps"]) / elapsed if elapsed > 0 else 0.0
-                        dump_actor_state(actor_id, target_save, epsilon, t, episode_reward, cur, steps_per_sec,
+                        dump_actor_state(link, actor_id, target_save, epsilon, t, episode_reward, cur, steps_per_sec,
                                          reward_breakdown=info.get("reward_breakdown", {}),
                                          episode=episodes_completed + 1,
                                          episodes_completed=episodes_completed)
                         log["time"], log["steps"] = now, cur
 
                 if is_eval:
-                    result = run_episode(actor_id, actor, local_policy, shared_policy, exp_queue, device, cfg,
+                    result = run_episode(actor_id, actor, local_policy, link, device, cfg,
                                          target_save, epsilon_fn=lambda t: 0.0, collect=False, on_step=on_step)
                 else:
-                    result = run_episode(actor_id, actor, local_policy, shared_policy, exp_queue, device, cfg,
+                    result = run_episode(actor_id, actor, local_policy, link, device, cfg,
                                          target_save,
                                          epsilon_fn=lambda t: actor_epsilon(cfg, actor_id, steps_at_start + t),
                                          collect=True, on_step=on_step)
                 if result is None:
+                    if counted:
+                        link.episode_aborted(actor_id)
                     continue
                 steps, episode_reward, epsilon, metrics = result
 
@@ -810,7 +879,8 @@ def actor_loop(actor_id, shared_policy, exp_queue, device, cfg, initial_steps=0)
                     actor_steps += steps
 
                 # Unshaped task metrics: these (not the shaped return) are what RQ1 variants are compared on
-                append_episode_metrics(actor_id, {
+                counted = False  # played: it counts even if something below fails
+                link.report_episode(actor_id, {
                     "experiment": getattr(cfg, "EXPERIMENT_NAME", "default"),
                     "run_id": os.environ.get("FACTORIO_RUN_ID", ""),
                     "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -822,7 +892,7 @@ def actor_loop(actor_id, shared_policy, exp_queue, device, cfg, initial_steps=0)
                     "epsilon": round(epsilon, 4),
                     "episode_reward": round(episode_reward, 4),
                     **metrics,
-                }, kind="eval" if is_eval else "episodes")
+                }, "eval" if is_eval else "episodes")
                 tag = "EVAL (greedy, held-out map)" if is_eval else f"Episode {episodes_completed + 1}"
                 print(f"[Actor {actor_id}] {tag} done: reward={episode_reward:.2f}, "
                       f"working={metrics['working_machines_final']}, edges={metrics['functional_edges_final']}, "
@@ -835,12 +905,14 @@ def actor_loop(actor_id, shared_policy, exp_queue, device, cfg, initial_steps=0)
                 else:
                     episodes_completed += 1
                     train_episodes_since_eval += 1
-                dump_actor_state(actor_id, target_save, epsilon, 0, 0.0, actor_steps, 0.0,
+                dump_actor_state(link, actor_id, target_save, epsilon, 0, 0.0, actor_steps, 0.0,
                                  reward_breakdown={},
                                  episode=episodes_completed + 1,
                                  episodes_completed=episodes_completed)
 
             except Exception as e:
+                if counted:
+                    link.episode_aborted(actor_id)  # give the episode back to the run's budget
                 if should_stop():
                     break
                 if is_eval:
@@ -858,6 +930,7 @@ def actor_loop(actor_id, shared_policy, exp_queue, device, cfg, initial_steps=0)
         print(f"[Actor {actor_id}] Received shutdown signal.")
     finally:
         actor.stop()
+        link.done(actor_id)
 
 #TODO: Readd comments from earlier commit
 
@@ -1058,7 +1131,12 @@ def sequence_update(policy_net, target_net, optimizer, seqs, cfg, device):
 
 
 # 2. THE LEARNER LOOP (Runs on Main Thread)
-def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
+def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=None):
+    """
+    Trains on what the actors send. One machine: exp_queue is the actors' mp.Queue and the run ends when all
+    actor processes have ended. Cluster (hub = cluster.Hub): exp_queue is hub.chunks, new weights are also
+    published to the workers, and the run ends when RUN_TOTAL_EPISODES are played (or on Stop).
+    """
     print(f"[Learner] Starting up on {device}...")
 
     policy_net = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM).to(device)
@@ -1084,6 +1162,9 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
     else:
         policy_net.load_state_dict(shared_policy.state_dict())
         target_net.load_state_dict(policy_net.state_dict())
+    if hub is not None:
+        import cluster
+        hub.set_weights(cluster.weights_to_bytes(shared_policy))  # workers are let in from here on
 
     target_net.eval()
 
@@ -1135,7 +1216,8 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
                 log["unpack_s"] += time.perf_counter() - t_unpack
                 log["seqs"] += len(chunk)
 
-            if exp_queue.empty() and not any(p.is_alive() for p in actor_processes):
+            finished = hub.all_done() if hub is not None else not any(p.is_alive() for p in actor_processes)
+            if exp_queue.empty() and finished:
                 print("\n[Learner] All actors have finished their episodes and queue is drained. Finishing training...")
                 break
 
@@ -1166,6 +1248,8 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
                 if updates_done % cfg.TARGET_UPDATE == 0:
                     target_net.load_state_dict(policy_net.state_dict())
                     shared_policy.load_state_dict({k: v.cpu() for k, v in policy_net.state_dict().items()})
+                    if hub is not None:
+                        hub.set_weights(cluster.weights_to_bytes(shared_policy))
                     print(f"[Learner] Target updated & weights synced to CPU at {updates_done} updates. Loss: {current_loss:.4f}")
             else:
                 time.sleep(0.05)
@@ -1210,7 +1294,8 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes):
                     "learner_waiting_share": round(waiting_share, 3),  # time the learner waited for actor data
                     "elapsed_total": elapsed_tot,
                     "hyperparameters": hyperparameters,
-                    "num_actors": cfg.NUM_ACTORS
+                    "num_actors": hub.running_actors() if hub is not None else cfg.NUM_ACTORS,
+                    "cluster": hub.status() if hub is not None else None,
                 }
                 dump_dashboard_state(state_dict)
                 last_json_update = current_time
@@ -1347,7 +1432,7 @@ class PodStats:
         return out
 
 
-def limit_threads_to_container():
+def limit_threads_to_container(learner_only=False):
     """
     Only when a CPU quota is smaller than the machine (pods): every actor and Factorio server would otherwise size
     its thread pools to all cores of the node (BLAS in numpy/scikit-learn, torch), and 30 actors x 128 threads
@@ -1359,9 +1444,44 @@ def limit_threads_to_container():
         return
     for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ.setdefault(var, "1")
-    # The learner runs in this process and builds batches on the CPU: give it a few threads, not the node's 128
-    torch.set_num_threads(max(1, min(4, limit // 4)))
+    # The learner runs in this process and builds batches on the CPU: give it a few threads, not the node's 128.
+    # Cluster learner pod (no actors in it): all but ~2 CPUs (server threads, dashboard).
+    torch.set_num_threads(max(1, min(8, limit - 2)) if learner_only else max(1, min(4, limit // 4)))
     print(f"[Master] CPU limit {limit} of {machine} cores: actors 1 thread each, learner {torch.get_num_threads()}.")
+
+
+def run_cluster_learner(cfg, shared_policy_net, gpu_device):
+    """
+    CLUSTER_MODE: this process only learns. Actors run in worker notebooks (worker.py) that connect over the
+    network, see cluster.py. Ends when RUN_TOTAL_EPISODES are played, or on Stop (dashboard / .stop_train)
+    """
+    import cluster
+    for path in glob.glob("actor_*_state.json"):  # the dashboard's actor tabs of an earlier run
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    hub = cluster.Hub(cfg, os.environ["FACTORIO_RUN_ID"], append_episode_metrics, write_actor_state)
+    cluster.start_server(hub, cfg.LEARNER_PORT, cluster.load_or_create_key(cfg))
+    print(f"[Cluster] Run length: " + (f"{hub.budget} training episodes in total." if hub.budget
+                                        else "until Stop (RUN_TOTAL_EPISODES = 0)."))
+    try:
+        learner_loop(shared_policy_net, hub.chunks, gpu_device, cfg, [], hub=hub)
+        print("[Master] Learner finished.")
+    except KeyboardInterrupt:
+        print("\n[Master] Ctrl+C detected.")
+    finally:
+        # Workers hear it with their next heartbeat and stop their actors; give them a moment to say goodbye
+        hub.request_stop()
+        deadline = time.time() + 3 * cluster.HEARTBEAT_SEC
+        while time.time() < deadline and hub.running_actors() > 0:
+            time.sleep(1)
+        if os.path.exists(STOP_TRAIN_FILE):
+            try:
+                os.remove(STOP_TRAIN_FILE)
+            except OSError:
+                pass
+        print(f"[Master] Shutdown complete ({hub.running_actors()} actors still reported running).")
 
 
 def main():
@@ -1382,7 +1502,7 @@ def main():
     os_tag = {"Darwin": "mac"}.get(platform.system(), platform.system().lower())
     run_id = f"{time.strftime('%Y%m%d_%H%M%S')}_{os_tag}"
     os.environ["FACTORIO_RUN_ID"] = run_id
-    limit_threads_to_container()
+    limit_threads_to_container(learner_only=bool(getattr(cfg, "CLUSTER_MODE", False)))
 
     cpu_device = torch.device("cpu")
     if torch.cuda.is_available():
@@ -1407,13 +1527,18 @@ def main():
     shared_policy_net = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM).to(cpu_device)
     shared_policy_net.share_memory()
 
+    if getattr(cfg, "CLUSTER_MODE", False):
+        run_cluster_learner(cfg, shared_policy_net, gpu_device)
+        return
+
     experience_queue = mp.Queue(maxsize=5000)
+    link = LocalLink(experience_queue, shared_policy_net)
 
     actor_processes = []
 
     # Start ALL actor processes based on Config
     for i in range(cfg.NUM_ACTORS):
-        p = mp.Process(target=actor_loop, args=(i, shared_policy_net, experience_queue, cpu_device, cfg))
+        p = mp.Process(target=actor_loop, args=(i, link, cpu_device, cfg))
         p.start()
         actor_processes.append(p)
 
