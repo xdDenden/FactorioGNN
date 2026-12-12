@@ -1,14 +1,26 @@
-import json
-import numpy as np
+"""
+Action masking: which (action, item, cell, rotation) choices are legal in the current state.
+
+The network only ever picks among legal choices (train_dqn.select_action, dqn_update.masked_greedy_value), so
+every rule here is one less way to waste a step on "[FAILED: ...]". The masks are deliberately close to what
+the game itself would allow (and for building, ARE the game's own answer when /placeable works).
+
+All cells are in the 17x17 view grid around the player (mappings.GRID): bounds are the player's tile +-8, so
+the farthest cell is ~12 tiles away. There is no reach check, neither here nor in control.lua (it builds, mines
+and inserts by script). There used to be two: a 30-tile one here and a 20-tile one in rcon_bridge, and neither
+could ever fail. Measured in Dec 2026 over two short trainings (game paused per step and free-running): the
+largest player-to-target distance in ~1750 actions was 12.1 tiles.
+"""
 import math
-from typing import List, Dict, Tuple, Any, Optional, Set
-from shapely.geometry import Polygon
+from typing import List, Dict, Tuple, Optional, Set
+
+import numpy as np
+
 from OrePatchDetector import OrePatchDetector
+from mappings import (ITEM_MAP, ACTION_MAP, MACHINE_NAME_MAP, INSERT_MAP, GRID,
+                      MOVETO, MINE, CRAFT, BUILD, INSERT_INTO, TAKE, CHANGE_RECIPE, WAIT)
 
-# Import mappings
-from mappings import ITEM_MAP, ACTION_MAP, MACHINE_NAME_MAP, INSERT_MAP
-
-# Directly Usable Recipes
+# Recipes the player can hand craft (ingredients per ONE craft), plus the assembler-only ones at the bottom
 
 RECIPES = {
     # Buildings & Storage
@@ -59,15 +71,7 @@ RECIPES = {
     "chemical-plant": {"electronic-circuit": 5, "iron-gear-wheel": 5, "steel-plate": 5, "pipe": 5},
     "lab": {"electronic-circuit": 10, "iron-gear-wheel": 10, "transport-belt": 4},
 
-    # Smelting Recipes (These are crafted IN furnaces, not crafted as items)
-    # "iron-plate": {"iron-ore": 1},
-    # "copper-plate": {"copper-ore": 1},
-    # "steel-plate": {"iron-plate": 5},
-
-    # Oil Processing also not directly crafted
-    # "basic-oil-processing": {"crude-oil": 100},  # Produces: petroleum-gas: 45
-    # "plastic-bar": {"coal": 1, "petroleum-gas": 20},
-    # "sulfur": {"water": 30, "petroleum-gas": 30},
+    # (Smelting happens in furnaces and oil processing in refineries, so neither is listed here)
 
     # Intermediate Products
     "iron-gear-wheel": {"iron-plate": 2},
@@ -82,10 +86,8 @@ RECIPES = {
     "logistic-science-pack": {"transport-belt": 1, "inserter": 1},
     "chemical-science-pack": {"advanced-circuit": 3, "engine-unit": 2, "sulfur": 1},
 
-    # RECIPES THAT CANNOT BE HAND CRAFTED BUT CAN BE SET IN MACHINES
-    # These are needed for ACTION 6 (Change Recipe), but strictly should not be in ACTION 2 (Craft)
-    # The logic below handles this by checking if ingredients are in inventory
-    # Since you can't hold fluid in inventory, 'sulfur' or 'plastic' naturally fail the hand-craft check
+    # Can't be hand crafted, but they're real recipes (CHANGE_RECIPE needs to know them). Fluids never show up in
+    # the inventory, so the craft check below can never pass for these anyway
     "sulfur": {"water": 30, "petroleum-gas": 30},
     "plastic-bar": {"coal": 1, "petroleum-gas": 20},
     "empty-barrel": {"steel-plate": 1},
@@ -95,7 +97,7 @@ RECIPES = {
 # Entities that accept a recipe via /c_recipe (control.lua filters type = "assembling-machine")
 RECIPE_MACHINES = {"assembling-machine-1", "assembling-machine-2"}
 
-# Define which items are mining drills
+# Buildings that may only go onto a resource
 MINING_DRILLS = {"burner-mining-drill", "electric-mining-drill"}
 OIL_EXTRACTORS = {"pumpjack"}
 
@@ -153,57 +155,23 @@ def machine_accepts(e: Dict, item_name: str, steel_unlocked: bool = False) -> bo
     return False
 
 
-# HELPER FUNCTIONS
-
-def world_to_grid(x: float, y: float, bounds: Tuple[int, int, int, int], grid_steps: int = 17) -> Tuple[int, int]:
-    """
-    Converts world coordinates to the 17x17 grid index used in rconToGNN.py.
-    """
+# ---------------------------------------------------------------- helpers
+def world_to_grid(x: float, y: float, bounds: Tuple[int, int, int, int], grid_steps: int = GRID) -> Tuple[int, int]:
+    """World position -> (gx, gy) cell of the view grid, clamped to the grid's edge."""
     min_x, max_x, min_y, max_y = bounds
+    width = (max_x - min_x) or 1
+    height = (max_y - min_y) or 1
 
-    # Avoid division by zero
-    if max_x == min_x:
-        width = 1
-    else:
-        width = max_x - min_x
+    grid_x = int((x - min_x) / width * (grid_steps - 1))
+    grid_y = int((y - min_y) / height * (grid_steps - 1))
 
-    if max_y == min_y:
-        height = 1
-    else:
-        height = max_y - min_y
-
-    # Normalize to [0, 1]
-    norm_x = (x - min_x) / width
-    norm_y = (y - min_y) / height
-
-    # Scale to grid (0..16)
-    grid_x = int(norm_x * (grid_steps - 1))
-    grid_y = int(norm_y * (grid_steps - 1))
-
-    # Clamp
     grid_x = max(0, min(grid_steps - 1, grid_x))
     grid_y = max(0, min(grid_steps - 1, grid_y))
-
     return grid_x, grid_y
 
 
-def check_reach(p_x, p_y, t_x, t_y, max_dist=30.0):
-    """Checks if target (t_x, t_y) is within reach of player (p_x, p_y)."""
-    return math.sqrt((p_x - t_x) ** 2 + (p_y - t_y) ** 2) <= max_dist
-
-
 def is_player_near_ore_patch_center(px, py, patches, distance_threshold=7.0):
-    """
-    Check if player is within distance_threshold tiles of any ore patch center.
-
-    Args:
-        px, py: Player position
-        patches: List of ore patches with 'center' key
-        distance_threshold: Maximum distance to patch center (default 6-7 tiles)
-
-    Returns:
-        bool: True if player is near any ore patch center
-    """
+    """Is the player within `distance_threshold` tiles of any patch's centre (patches: dicts with 'center')?"""
     for patch in patches:
         center_x, center_y = patch['center']
         distance = math.sqrt((px - center_x) ** 2 + (py - center_y) ** 2)
@@ -213,24 +181,31 @@ def is_player_near_ore_patch_center(px, py, patches, distance_threshold=7.0):
 
 
 
-# CORE MASKING LOGIC
+# ---------------------------------------------------------------- the masks
+_SHARED_DETECTOR = OrePatchDetector(ore_data=[])  # only used for its point-in-patch test (no ores of its own)
 
-_SHARED_DETECTOR = OrePatchDetector(ore_data=[])
-#TODO: Add comments
+
 def get_action_masks(
         entities: List[Dict],
         player_info: Dict,
         inventory: Dict[str, int],
         available_items: List[str],
         bounds: Tuple[int, int, int, int],
-        grid_steps: int = 17,
+        grid_steps: int = GRID,
         patches: Optional[List[Dict]] = None,
         move_state: Optional[Dict] = None,
         tree_tiles: Optional[Set[Tuple[int, int]]] = None,
         placeable: Optional[Dict[int, np.ndarray]] = None
 ):
     """
-    placeable: {item_id: [rotations, 289]} from the game's own placement check (None = centre-tile fallback).
+    entities:        raw entity dicts from /scan_entities (machine_name, x, y, contents, recipe, ...)
+    player_info:     /char_info (position), inventory: {item name: count}
+    available_items: what research has unlocked (mappings.get_available_items)
+    bounds:          the view window (features.compute_bounds), patches: ore patches (OrePatchDetector)
+    move_state:      FactorioEnv.move_state (no new MOVETO while one is running)
+    tree_tiles:      exact tiles with a tree on them
+    placeable:       {item_id: [rotations, 289]} from the game's own placement check (None = centre-tile fallback)
+
     Returns (action_mask, item_mask, spatial_mask, item_spatial, item_rotations).
       action_mask  [n_actions]            legal actions
       item_mask    [n_actions, n_items]   legal items per action
@@ -244,7 +219,7 @@ def get_action_masks(
     num_items = max(ITEM_MAP.values()) + 1
     grid_size = grid_steps * grid_steps
 
-    # Initialize masks (Default to 0/False)
+    # Everything starts illegal; each action below switches on what it can actually do
     action_mask = np.zeros(num_actions, dtype=np.float32)
     item_mask = np.zeros((num_actions, num_items), dtype=np.float32)
     spatial_mask = np.zeros((num_actions, grid_size), dtype=np.float32)
@@ -253,20 +228,12 @@ def get_action_masks(
     px = player_info.get('pos', {}).get('x', 0)
     py = player_info.get('pos', {}).get('y', 0)
 
-    # Convert available items to set for O(1) lookup
     unlocked_set = set(available_items) if available_items else set()
 
-    # Pre-calculate Spatial State
-    # 1. Occupied Grid (For Build)
+    # Which cells hold something (build), a machine with an inventory (insert/take), an assembler (recipe)
     entity_grid = np.zeros((grid_steps, grid_steps), dtype=bool)
-
-    # 2. Insertable Grid (For Insert/Take)
-    insertable_grid = np.zeros((grid_steps, grid_steps), dtype=bool)
-
-    # 3. Recipe Grid (For Change Recipe)
     recipe_grid = np.zeros((grid_steps, grid_steps), dtype=bool)
 
-    # Map entities to grid
     # Only entities INSIDE the observation window. world_to_grid clamps everything else onto the border
     # cells, which made the masks claim machines on edge cells that were actually empty.
     b_min_x, b_max_x, b_min_y, b_max_y = bounds
@@ -278,17 +245,13 @@ def get_action_masks(
         entity_grid[gy, gx] = True
         name = e.get('machine_name', e.get('name', ''))
         if name in INSERT_MAP:
-            insertable_grid[gy, gx] = True
             insertable_cells[gy * grid_steps + gx] = e
         if name in RECIPE_MACHINES:
             recipe_grid[gy, gx] = True
 
-    flat_entity_mask = entity_grid.flatten()
-    flat_empty_mask = ~flat_entity_mask
-    flat_insertable_mask = insertable_grid.flatten()
+    flat_empty_mask = ~entity_grid.flatten()
     flat_recipe_mask = recipe_grid.flatten()
 
-    # Pre-calculate Grid-to-World steps
     min_x, max_x, min_y, max_y = bounds
     # Must match how the env turns a grid index into a world coordinate:
     # x_norm = -1 + 2*gx/(grid_steps-1)  ->  unnormalize -> min_x + gx * (max_x-min_x)/(grid_steps-1)
@@ -298,22 +261,12 @@ def get_action_masks(
 
     loaded_patches = patches if patches is not None else []
 
-    reach_grid = np.zeros((grid_steps, grid_steps), dtype=bool)
-    for gy in range(grid_steps):
-        for gx in range(grid_steps):
-            wx = min_x + (gx * step_x)
-            wy = min_y + (gy * step_y)
-            if check_reach(px, py, wx, wy, max_dist=30):
-                reach_grid[gy, gx] = True
+    # MOVETO: anywhere in view, unless a move is still running
+    action_mask[MOVETO] = 0.0 if (move_state and move_state.get('active')) else 1.0
+    item_mask[MOVETO, 0] = 1.0
+    spatial_mask[MOVETO, :] = 1.0
 
-    flat_reach_mask = reach_grid.flatten()
-
-    # 0. ACTION: MOVE_TO (0)
-    action_mask[0] = 0.0 if (move_state and move_state.get('active')) else 1.0
-    item_mask[0, 0] = 1.0
-    spatial_mask[0, :] = 1.0
-
-    # 1. ACTION: MINE (1)
+    # MINE
     # Ore patches: convex hull (our maps have contiguous patches without holes, and the hull test is cheap).
     # Trees: exact tiles. A forest hull is mostly empty ground, which made ~95% of mines fail.
     ore_patches = [p for p in loaded_patches if p['ore_type'] not in ('crude-oil', 'tree')]
@@ -323,21 +276,19 @@ def get_action_masks(
             flat_idx = gy * grid_steps + gx
             wx = min_x + (gx * step_x) + (step_x / 2)
             wy = min_y + (gy * step_y) + (step_y / 2)
-            if not check_reach(px, py, wx, wy, max_dist=30):
-                continue
             # The tile the env actually sends to /mine for this cell (see FactorioEnv.step / unnormalize_coord)
             tile = (int(round(min_x + gx * step_x)), int(round(min_y + gy * step_y)))
             if (tree_tiles and tile in tree_tiles) or (
                     ore_patches and _SHARED_DETECTOR.is_position_in_patch(wx, wy, patches=ore_patches)):
-                spatial_mask[1, flat_idx] = 1.0
+                spatial_mask[MINE, flat_idx] = 1.0
                 can_mine_any = True
 
     if can_mine_any:
-        action_mask[1] = 1.0
+        action_mask[MINE] = 1.0
     # MINE takes no item: force "none" so a random item never leaks into the item embedding / buffer
-    item_mask[1, 0] = 1.0
+    item_mask[MINE, 0] = 1.0
 
-    # 2. ACTION: CRAFT (2)
+    # CRAFT: every unlocked recipe whose ingredients are in the inventory (no target cell)
     can_craft_any = False
     for item_name, recipe_data in RECIPES.items():
         if item_name not in unlocked_set:
@@ -345,15 +296,15 @@ def get_action_masks(
         if all(inventory.get(ing, 0) >= qty for ing, qty in recipe_data.items()):
             item_id = ITEM_MAP.get(item_name, 0)
             if item_id > 0:
-                item_mask[2, item_id] = 1.0
+                item_mask[CRAFT, item_id] = 1.0
                 can_craft_any = True
 
     if can_craft_any:
-        action_mask[2] = 1.0
-        spatial_mask[2, :] = 1.0
+        action_mask[CRAFT] = 1.0
+        spatial_mask[CRAFT, :] = 1.0
 
-    # 3. ACTION: BUILD (3)
-    valid_build_locs = flat_empty_mask & flat_reach_mask
+    # BUILD: per building in the inventory, the empty cells where it fits (drills only on ore, pumpjacks on oil)
+    valid_build_locs = flat_empty_mask
     miner_spatial_mask = np.zeros(grid_size, dtype=bool)
     pumpjack_spatial_mask = np.zeros(grid_size, dtype=bool)
     regular_spatial_mask = valid_build_locs.copy()
@@ -390,7 +341,7 @@ def get_action_masks(
     for item_name, count in inventory.items():
         if count <= 0 or item_name not in MACHINE_NAME_MAP:
             continue
-        # Index using ITEM_MAP so it aligns with the network's item_head and ID_TO_ITEM!
+        # ITEM_MAP ids, so they line up with the network's item head and ID_TO_ITEM
         item_id = ITEM_MAP.get(item_name, 0)
         if item_id <= 0:
             continue
@@ -408,19 +359,18 @@ def get_action_masks(
         if fits is not None:
             cells = cells & fits.any(axis=0)
         if np.any(cells):
-            item_mask[3, item_id] = 1.0
-            item_spatial[(3, item_id)] = cells.astype(np.float32)
+            item_mask[BUILD, item_id] = 1.0
+            item_spatial[(BUILD, item_id)] = cells.astype(np.float32)
             combined_spatial |= cells
             if fits is not None and fits.shape[0] == 4:
                 item_rotations[item_id] = fits
 
-    if np.any(item_mask[3]) and np.any(combined_spatial):
-        action_mask[3] = 1.0
-        spatial_mask[3, :] = combined_spatial.astype(np.float32)
+    if np.any(item_mask[BUILD]) and np.any(combined_spatial):
+        action_mask[BUILD] = 1.0
+        spatial_mask[BUILD, :] = combined_spatial.astype(np.float32)
 
-    # 4. ACTION: INSERT_INTO (4)
-    # Legal per (item, machine) pair: the machine must accept that item and have room for it.
-    # (Before: any inventory item into any machine, e.g. wood into an assembler.)
+    # INSERT_INTO: per (item, machine) pair, the machine has to accept that item and have room for it
+    # (it used to be any item into any machine, so wood went into assemblers a lot >_<)
     steel_unlocked = "steel-plate" in unlocked_set
     insert_union = np.zeros(grid_size, dtype=bool)
     for item_name, count in inventory.items():
@@ -431,34 +381,31 @@ def get_action_masks(
             continue
         cells = np.zeros(grid_size, dtype=bool)
         for flat_idx, e in insertable_cells.items():
-            if flat_reach_mask[flat_idx] and machine_accepts(e, item_name, steel_unlocked):
+            if machine_accepts(e, item_name, steel_unlocked):
                 cells[flat_idx] = True
         if np.any(cells):
-            item_mask[4, item_id] = 1.0
-            item_spatial[(4, item_id)] = cells.astype(np.float32)
+            item_mask[INSERT_INTO, item_id] = 1.0
+            item_spatial[(INSERT_INTO, item_id)] = cells.astype(np.float32)
             insert_union |= cells
 
     if np.any(insert_union):
-        action_mask[4] = 1.0
-        spatial_mask[4, :] = insert_union.astype(np.float32)
+        action_mask[INSERT_INTO] = 1.0
+        spatial_mask[INSERT_INTO, :] = insert_union.astype(np.float32)
 
-    # 5. ACTION: TAKE (5)
-    # Legal only where finished output is waiting (control.lua /take only empties output slots now).
+    # TAKE: only where finished output is waiting (control.lua's /take only empties output slots)
     take_cells = np.zeros(grid_size, dtype=bool)
     for flat_idx, e in insertable_cells.items():
-        if flat_reach_mask[flat_idx] and _count(e, 'output_count') > 0:
+        if _count(e, 'output_count') > 0:
             take_cells[flat_idx] = True
     if np.any(take_cells):
-        action_mask[5] = 1.0
-        spatial_mask[5, :] = take_cells.astype(np.float32)
+        action_mask[TAKE] = 1.0
+        spatial_mask[TAKE, :] = take_cells.astype(np.float32)
     # TAKE takes no item: force "none"
-    item_mask[5, 0] = 1.0
+    item_mask[TAKE, 0] = 1.0
 
-    # 6. ACTION: CHANGE_RECIPE (6)
-    # Legal IF: assembling machine at target (furnaces/drills/boilers have no settable recipe)
-    # BUG FIX: `iid = ...` used to sit under the `continue`, so it never ran and the mask reused a stale
-    # item id from the insert loop -> "Item ID # is not a recipe!" hundreds of times per episode.
-    valid_recipe_targets = flat_recipe_mask & flat_reach_mask
+    # CHANGE_RECIPE: on assemblers only (furnaces/drills/boilers have no recipe you can set), and never to the
+    # recipe the machine already runs
+    valid_recipe_targets = flat_recipe_mask
     if np.any(valid_recipe_targets):
         for name in RECIPES:
             if name not in unlocked_set or name in NON_ASSEMBLER_RECIPES:
@@ -466,21 +413,20 @@ def get_action_masks(
             iid = ITEM_MAP.get(name, 0)
             if iid <= 0:
                 continue
-            # Not on a machine that already runs this recipe (a pointless change)
             cells = valid_recipe_targets.copy()
             for flat_idx, e in insertable_cells.items():
                 if e.get('recipe_name') == name:
                     cells[flat_idx] = False
             if np.any(cells):
-                item_mask[6, iid] = 1.0
-                item_spatial[(6, iid)] = cells.astype(np.float32)
-        if np.any(item_mask[6]):
-            action_mask[6] = 1.0
-            spatial_mask[6, :] = valid_recipe_targets.astype(np.float32)
+                item_mask[CHANGE_RECIPE, iid] = 1.0
+                item_spatial[(CHANGE_RECIPE, iid)] = cells.astype(np.float32)
+        if np.any(item_mask[CHANGE_RECIPE]):
+            action_mask[CHANGE_RECIPE] = 1.0
+            spatial_mask[CHANGE_RECIPE, :] = valid_recipe_targets.astype(np.float32)
 
-    # 7. ACTION: WAIT (7) — always legal, no item, no target
-    action_mask[7] = 1.0
-    item_mask[7, 0] = 1.0
-    spatial_mask[7, 0] = 1.0
+    # WAIT: always legal, no item, no target (so there is always at least one legal action)
+    action_mask[WAIT] = 1.0
+    item_mask[WAIT, 0] = 1.0
+    spatial_mask[WAIT, 0] = 1.0
 
     return action_mask, item_mask, spatial_mask, item_spatial, item_rotations

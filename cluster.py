@@ -23,7 +23,9 @@ What changes for a run when actors can come and go (compared with one machine):
   - Greedy evaluation: one actor at a time is the evaluator; if its worker disappears, the next actor to join
     takes over.
   - Code check: a worker whose training code differs from the learner's is refused (git pull on both).
+    Comments and docstrings don't count, only the code itself (see code_fingerprint).
 """
+import ast
 import glob
 import hashlib
 import io
@@ -37,21 +39,21 @@ from multiprocessing.managers import BaseManager
 
 import torch
 
-GOLDEN = 0.6180339887498949
+GOLDEN = 0.6180339887498949  # (sqrt(5) - 1) / 2, see train_dqn.actor_epsilon
 HEARTBEAT_SEC = 5.0
 WORKER_TIMEOUT_SEC = 60.0   # a worker without heartbeat for this long counts as gone (its actors too)
 CHUNK_QUEUE_MAX = 500       # replay chunks waiting for the learner (~1-3 MB each); actors block beyond this
 
 # Settings that belong to the machine the worker runs on, not to the run: the worker keeps its own
 LOCAL_FIELDS = {
-    "RCON_HOST", "RCON_PORT", "RCON_PASSWORD", "SERVER_BACKEND", "FACTORIO_BINARY", "FACTORIO_BIND_ADDRESS",
-    "CONTAINER_NAME", "SAVE_FOLDER", "SAVES_POOL", "AUTOSAVE_PATH", "WEIGHTS_PATH", "STATE_FILE",
+    "RCON_HOST", "RCON_PORT", "GAME_PORT", "RCON_PASSWORD", "SERVER_BACKEND", "FACTORIO_BINARY",
+    "FACTORIO_BIND_ADDRESS", "SAVES_POOL", "AUTOSAVE_PATH", "WEIGHTS_PATH", "STATE_FILE",
     "LEARNER_ADDRESS", "LEARNER_PORT", "CLUSTER_KEY_FILE", "WORKER_ACTORS", "CPU_PER_ACTOR", "MEM_PER_ACTOR_GIB",
-    "NUM_ACTORS", "VERBOSE", "SAVE_GRAPHS",
+    "NUM_ACTORS", "VERBOSE",
 }
-# Files that are not part of training (dashboard, tools): may differ between learner and worker
-NOT_TRAINING_CODE = {"StreamlitUpdate.py", "metrics_view.py", "launcher.py", "PlayFactorioWithWeights.py",
-                     "plotting.py", "worker.py"}
+# Top-level files that aren't part of training: may differ between learner and worker
+# (dashboard/ and tools/ aren't hashed at all, only the repo's top level is)
+NOT_TRAINING_CODE = {"launcher.py", "worker.py"}
 WORKER_API = ["hello", "join_actor", "heartbeat", "put_chunk", "get_weights", "start_episode", "episode_aborted",
               "report_episode", "report_state", "actor_done", "bye"]
 
@@ -91,8 +93,22 @@ def _read_key(path):
     return key.encode()
 
 
+def _code_only(source):
+    """The code of a Python file without comments, docstrings and formatting (its syntax tree)."""
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        body = getattr(node, "body", None)
+        if (isinstance(body, list) and body and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str)):
+            node.body = body[1:] or [ast.Pass()]
+    return ast.dump(tree)
+
+
 def code_fingerprint(repo_dir=None):
-    """Hash of the training code (top-level .py files except dashboard/tools), to refuse mismatched workers."""
+    """
+    Hash of the training code (the top-level .py files except NOT_TRAINING_CODE), to refuse mismatched workers.
+    Only the code counts: a fixed comment or docstring on one side doesn't lock the workers out.
+    """
     repo_dir = repo_dir or os.path.dirname(os.path.abspath(__file__))
     h = hashlib.sha256()
     for path in sorted(glob.glob(os.path.join(repo_dir, "*.py"))):
@@ -100,7 +116,11 @@ def code_fingerprint(repo_dir=None):
             continue
         h.update(os.path.basename(path).encode())
         with open(path, "rb") as f:
-            h.update(f.read())
+            source = f.read()
+        try:
+            h.update(_code_only(source).encode())
+        except SyntaxError:  # can't parse it: then the exact bytes have to match
+            h.update(source)
     return h.hexdigest()[:16]
 
 

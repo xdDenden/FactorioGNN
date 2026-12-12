@@ -33,7 +33,7 @@ case "${1:-status}" in
     cd "$REPO_DIR"
     # setsid: own session, so closing the terminal tab doesn't end the dashboard or the training it starts.
     # CORS/XSRF off: requests arrive through the notebook's proxy, under another address than Streamlit expects.
-    setsid nohup "$VENV/bin/streamlit" run StreamlitUpdate.py \
+    setsid nohup "$VENV/bin/streamlit" run dashboard/StreamlitUpdate.py \
       --server.port "$PORT" --server.address 127.0.0.1 --server.headless true \
       --server.enableCORS false --server.enableXsrfProtection false \
       --browser.gatherUsageStats false >"$LOG_FILE" 2>&1 < /dev/null &

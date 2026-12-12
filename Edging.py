@@ -1,9 +1,16 @@
+"""
+Functional connections between buildings: which belt feeds which belt, which inserter takes from what and drops
+into what, which pipes touch, which pole powers what. Each one becomes an edge, and FactorioHGNN turns the edges
+into the functional hypergraph (the "what is actually hooked up" view, next to the purely spatial grid one).
+
+Rotations are Factorio 2.0's 16 directions: 0 = north, 4 = east, 8 = south, 12 = west.
+Every edge is a dict: from_name/from_x/from_y -> to_name/to_x/to_y (+ relation_type for power).
+"""
 import math
 from typing import Any
 
-import rcon_bridge.rcon_bridge
 
-# HELPER FUNCTIONS
+# ---------------------------------------------------------------- helpers
 def get_search_coords(x, y, rotation, distance=1):
     """Return the coordinates at a certain distance in the direction of rotation."""
     if rotation == 0:
@@ -25,20 +32,27 @@ def is_point_in_selection_box(px, py, selection_box):
             left_top['y'] <= py <= right_bottom['y'])
 
 
-# LOGIC FINDER FUNCTIONS
+# ---------------------------------------------------------------- belts, inserters, undergrounds, drills
 def find_edges(machine_list, check_from, check_to, max_distance=1, strict_rotation=False, check_selection_box=False,
                is_underground_belt=False, is_inserter=False, is_pipe_to_ground=False, is_burner_miner=False):
-    """Generic edge detection for Belts, Inserters, and simple connections."""
+    """
+    Edges from every entity in `check_from` to what it feeds. The flags pick the rule (at most one is set):
+      is_inserter          pickup tile in front -> inserter -> drop tile behind (long-handed: 2 tiles)
+      is_pipe_to_ground    pipe-to-ground pairs (underground, up to max_distance) and touching entrances
+      is_underground_belt  underground belt pairs, up to max_distance
+      is_burner_miner      a burner drill's output tile (2 tiles ahead) into a furnace or belt
+      (none)               the next tile(s) ahead in the facing direction; strict_rotation = same direction only,
+                           otherwise side-loading (+-90 degrees) counts too; check_selection_box = the target's
+                           box has to cover that tile (multi-tile targets)
+    """
     edges = []
 
-    # 1. INSERTER LOGIC (Optimized)
     if is_inserter:
-        # PRE FILTER: Create a list of only things an inserter can actually touch
-        # This removes trees, walls, poles, and landmines from the inner loop calculations
+        # Only things an inserter can actually take from / put into, so trees, walls and poles never even get
+        # into the inner loop
         interactable_targets = []
         for m in machine_list:
             name = m['machine_name']
-            # Fast string checks to categorize valid targets
             if (name.startswith('assembling') or
                     'belt' in name or
                     'chest' in name or
@@ -54,7 +68,7 @@ def find_edges(machine_list, check_from, check_to, max_distance=1, strict_rotati
 
             raw_rot = machine.get('rotation')
             if raw_rot is None or raw_rot == "None":
-                rotation = 0  # Default to 0 if missing rotation
+                rotation = 0
             else:
                 try:
                     rotation = int(raw_rot)
@@ -66,21 +80,17 @@ def find_edges(machine_list, check_from, check_to, max_distance=1, strict_rotati
             pickup_dist = 2 if is_long else 1
             drop_dist = 2 if is_long else 1
 
-            # Pickup (Front)
+            # The game's inserter direction points at the pickup side; it drops on the opposite side
             front_x, front_y = get_search_coords(x, y, rotation, distance=pickup_dist)
-            # Drop (Behind - opposite rotation)
             behind_rotation = (rotation + 8) % 16
             behind_x, behind_y = get_search_coords(x, y, behind_rotation, distance=drop_dist)
 
             front_entity, behind_entity = None, None
 
-            # Iterate only over valid targets, not the whole map
             for other in interactable_targets:
                 if other == machine: continue
 
-                # Optimization: Bounding box pre-check (AABB)
-                # If the target is too far away in X or Y, don't run the detailed selection box math
-                # Max reach + machine size ~ 3 tiles
+                # Cheap pre-check before the box test: reach (<= 2) + half a big machine is ~3 tiles
                 if abs(other['x'] - x) > 3 or abs(other['y'] - y) > 3:
                     continue
 
@@ -99,7 +109,6 @@ def find_edges(machine_list, check_from, check_to, max_distance=1, strict_rotati
                               "to_y": behind_entity['y']})
         return edges
 
-    # 2. PIPE TO GROUND LOGIC (Coordinate Lookup - Already Optimal)
     if is_pipe_to_ground:
         coord_lookup = {(m['x'], m['y']): m for m in machine_list}
         for machine in machine_list:
@@ -107,22 +116,20 @@ def find_edges(machine_list, check_from, check_to, max_distance=1, strict_rotati
             x, y, rotation = machine['x'], machine['y'], machine['rotation']
 
             if rotation is None:
-                rotation = 0  # Default to 0 if missing rotation
+                rotation = 0
             opposite_rotation = (rotation + 8) % 16
 
-            # Check for pipe-to-ground 1 tile away in the direction we're facing
-            # with opposite rotation (entrance-to-entrance connection)
-            # Only add edge if we're the "lower" coordinate to avoid duplicates
+            # Two entrances facing each other on touching tiles (each pair only once: from the smaller coordinate)
             check_x, check_y = get_search_coords(x, y, rotation, distance=1)
             adjacent = coord_lookup.get((check_x, check_y))
             if adjacent and adjacent['machine_name'] in check_to:
                 if adjacent['rotation'] == opposite_rotation:
-                    # Only create edge from the pipe with smaller coordinates
                     if (x, y) < (check_x, check_y):
                         edges.append({"from_name": machine['machine_name'], "from_x": x, "from_y": y,
                                       "to_name": adjacent['machine_name'], "to_x": check_x, "to_y": check_y})
 
-            # Original logic: Check for underground connection (2-10 tiles away)
+            # The underground partner: the first one behind us, 2..max_distance tiles away. One facing our way
+            # (same rotation) blocks the search, like in the game
             for distance in range(2, max_distance + 1):
                 sx, sy = get_search_coords(x, y, opposite_rotation, distance)
                 other = coord_lookup.get((sx, sy))
@@ -134,7 +141,6 @@ def find_edges(machine_list, check_from, check_to, max_distance=1, strict_rotati
                         break
         return edges
 
-    # 3. UNDERGROUND BELT LOGIC (Coordinate Lookup - Already Optimal)
     if is_underground_belt:
         coord_lookup = {(m['x'], m['y']): m for m in machine_list}
         for machine in machine_list:
@@ -151,22 +157,19 @@ def find_edges(machine_list, check_from, check_to, max_distance=1, strict_rotati
                         break
         return edges
 
-    # 4. BURNER MINER LOGIC
     if is_burner_miner:
-        # PRE FILTER: Only look at valid output targets (Furnaces, Belts)
         valid_targets = [m for m in machine_list if m['machine_name'] in check_to]
 
         for machine in machine_list:
             if machine['machine_name'] not in check_from: continue
             x, y, rotation = machine['x'], machine['y'], machine['rotation']
 
-            # Use Distance 2 to ensure we land IN the tile, not on the edge
+            # The drill is 2x2 with its centre on a tile corner: 2 tiles ahead lands inside the output tile
             sx, sy = get_search_coords(x, y, rotation, distance=2)
 
             for other in valid_targets:
                 if other == machine: continue
 
-                # Simple distance check optimization before complex box math
                 if abs(other['x'] - sx) > 1.5 or abs(other['y'] - sy) > 1.5:
                     continue
 
@@ -176,7 +179,7 @@ def find_edges(machine_list, check_from, check_to, max_distance=1, strict_rotati
                     break
         return edges
 
-    # 5. standard coordinate lookup
+    # Default: the tile(s) straight ahead
     coord_lookup = {(m['x'], m['y']): m for m in machine_list}
 
     for machine in machine_list:
@@ -184,7 +187,7 @@ def find_edges(machine_list, check_from, check_to, max_distance=1, strict_rotati
         x, y, rotation = machine['x'], machine['y'], machine['rotation']
 
         if rotation is None:
-            rotation = 0  # Default to 0 if missing rotation
+            rotation = 0
         valid_rotations = [rotation] if strict_rotation else [rotation, (rotation + 4) % 16, (rotation - 4) % 16]
 
         for distance in range(1, max_distance + 1):
@@ -201,8 +204,9 @@ def find_edges(machine_list, check_from, check_to, max_distance=1, strict_rotati
     return edges
 
 
+# ---------------------------------------------------------------- pipes, splitters, power
 def find_pipe_edges(machine_list):
-    """Find pipe-to-pipe connections (+ shape)."""
+    """Pipe-to-pipe connections: plain pipes connect to all 4 neighbours (each pair once)."""
     edges = []
     coord_lookup = {(m['x'], m['y']): m for m in machine_list if m['machine_name'] == 'pipe'}
     seen = set()
@@ -211,13 +215,11 @@ def find_pipe_edges(machine_list):
         if machine['machine_name'] != 'pipe': continue
         x, y = machine['x'], machine['y']
 
-        # Check North, East, South, West
         directions = [(x, y - 1), (x + 1, y), (x, y + 1), (x - 1, y)]
 
         for cx, cy in directions:
             other = coord_lookup.get((cx, cy))
             if other:
-                # Deduplication key
                 coord1, coord2 = (x, y), (cx, cy)
                 edge_key = tuple(sorted([coord1, coord2]))
 
@@ -229,9 +231,8 @@ def find_pipe_edges(machine_list):
 
 
 def find_belt_to_splitter_edges(machine_list):
-    """Find connections entering or leaving splitters."""
+    """Belts going into a splitter (from behind, same direction) and coming out of it (in front)."""
     edges = []
-    # Optimization: Filter lists once
     splitters = [m for m in machine_list if 'splitter' in m['machine_name']]
     belts = [m for m in machine_list if 'transport-belt' in m['machine_name']]  # includes fast/express
 
@@ -241,19 +242,15 @@ def find_belt_to_splitter_edges(machine_list):
             rotation = 0
         opposite_rotation = (rotation + 8) % 16
 
-        # Coords
-        left_rot = (rotation + 8) % 16
-        lx, ly = get_search_coords(x, y, left_rot, 1)  # Behind (Input)
-        rx, ry = get_search_coords(x, y, rotation, 1)  # Front (Output)
+        lx, ly = get_search_coords(x, y, opposite_rotation, 1)  # behind: input
+        rx, ry = get_search_coords(x, y, rotation, 1)           # in front: output
 
         for belt in belts:
-            # Input Side
             if is_point_in_selection_box(lx, ly, belt['selection_box']):
                 if belt['rotation'] == rotation:
                     edges.append({"from_name": belt['machine_name'], "from_x": belt['x'], "from_y": belt['y'],
                                   "to_name": splitter['machine_name'], "to_x": x, "to_y": y})
 
-            # Output Side
             if is_point_in_selection_box(rx, ry, belt['selection_box']):
                 if belt['rotation'] != opposite_rotation:
                     edges.append({"from_name": splitter['machine_name'], "from_x": x, "from_y": y,
@@ -262,7 +259,10 @@ def find_belt_to_splitter_edges(machine_list):
 
 
 def find_power_edges(machine_list):
-    """Finds electric pole connections."""
+    """
+    Power: pole-to-pole wires ("power_wire", within the shorter of the two wire reaches) and pole-to-consumer
+    ("power_supply", the consumer's box overlaps the pole's supply area). Burner and passive buildings are skipped.
+    """
     edges = []
     pole_stats = {
         'small-electric-pole': {'reach': 7.5, 'area_size': 5},
@@ -279,7 +279,6 @@ def find_power_edges(machine_list):
     poles = [m for m in machine_list if m['machine_name'] in pole_stats]
     consumers = [m for m in machine_list if m['machine_name'] not in no_power and m['machine_name'] not in pole_stats]
 
-    # 1. Pole to Pole (Wire)
     for i, p1 in enumerate(poles):
         for j in range(i + 1, len(poles)):
             p2 = poles[j]
@@ -291,7 +290,6 @@ def find_power_edges(machine_list):
                               "to_name": p2['machine_name'], "to_x": p2['x'], "to_y": p2['y'],
                               "relation_type": "power_wire"})
 
-    # 2. Pole to Machine (Supply Area)
     def boxes_overlap(box1, box2):
         l1, r1 = box1['left_top'], box1['right_bottom']
         l2, r2 = box2['left_top'], box2['right_bottom']
@@ -311,10 +309,11 @@ def find_power_edges(machine_list):
     return edges
 
 
-# FLUID HELPERS (Specific Machines)
-# Keeping these separate to preserve the specific offset logic provided in the prompt
+# ---------------------------------------------------------------- fluid machines
+# Each machine has its pipe connections at fixed offsets from its centre, per rotation. A pipe-to-ground only
+# connects if it faces the machine (req_rot).
 def _find_machine_fluid_edges(machine_list, target_name, config_map):
-    """Generic helper for specific fluid machines to reduce duplication."""
+    """Pipes on one of `target_name`'s connection points (config_map: rotation -> [{offset, req_rot}])."""
     edges = []
     coord_lookup = {(m['x'], m['y']): m for m in machine_list if m['machine_name'] in ('pipe', 'pipe-to-ground')}
 
@@ -322,7 +321,6 @@ def _find_machine_fluid_edges(machine_list, target_name, config_map):
         if machine['machine_name'] != target_name: continue
         x, y, rotation = machine['x'], machine['y'], machine['rotation']
 
-        # Get connections for this rotation
         connections = config_map.get(rotation, [])
 
         for conn in connections:
@@ -344,15 +342,9 @@ def _find_machine_fluid_edges(machine_list, target_name, config_map):
 
 
 def find_pump_pipe_edges(machine_list):
-    """Find pump connections to pipes (1 tile in direction, 2 tiles opposite).
-
-    Pump coordinates:
-    - Rotation 0 (North) or 8 (South): pump Y is .0, pipes are at .5
-    - Rotation 4 (East) or 12 (West): pump X is .0, pipes are at .5
-
-    Since pipes are always at .5 coordinates:
-    - 1 tile from pump = pump_coord + 1.5 (in direction)
-    - 2 tiles from pump = pump_coord - 1.5 (opposite direction)
+    """
+    Pipes on a pump's input (behind) and output (in front). The pump is 1x2, so its centre is on a tile edge
+    (.0) along its direction while pipes sit at .5: both connection tiles are 1.5 away from the centre.
     """
     edges = []
     coord_lookup = {(m['x'], m['y']): m for m in machine_list if m['machine_name'] in ('pipe', 'pipe-to-ground')}
@@ -361,36 +353,22 @@ def find_pump_pipe_edges(machine_list):
         if machine['machine_name'] != 'pump': continue
         x, y, rotation = machine['x'], machine['y'], machine['rotation']
 
-        # Adjust coordinates based on rotation to account for pump positioning
-        if rotation == 0:  # North
-            # Pump is at Y.0, pipes are at .5
-            # Front: 1 tile north = Y - 1.5
-            # Back: 2 tiles south = Y + 1.5
+        if rotation == 0:  # north
             front_x, front_y = x, y - 1.5
             back_x, back_y = x, y + 1.5
-        elif rotation == 4:  # East
-            # Pump is at X.0, pipes are at .5
-            # Front: 1 tile east = X + 1.5
-            # Back: 2 tiles west = X - 1.5
+        elif rotation == 4:  # east
             front_x, front_y = x + 1.5, y
             back_x, back_y = x - 1.5, y
-        elif rotation == 8:  # South
-            # Pump is at Y.0, pipes are at .5
-            # Front: 1 tile south = Y + 1.5
-            # Back: 2 tiles north = Y - 1.5
+        elif rotation == 8:  # south
             front_x, front_y = x, y + 1.5
             back_x, back_y = x, y - 1.5
-        elif rotation == 12:  # West
-            # Pump is at X.0, pipes are at .5
-            # Front: 1 tile west = X - 1.5
-            # Back: 2 tiles east = X + 1.5
+        elif rotation == 12:  # west
             front_x, front_y = x - 1.5, y
             back_x, back_y = x + 1.5, y
         else:
-            continue  # Invalid rotation
+            continue  # not one of the 4 directions
 
-        # Check front (1 tile in direction of pump)
-        # Pipe-to-ground must have OPPOSITE rotation (facing toward the pump)
+        # In front: a pipe-to-ground there has to face the pump (opposite rotation)
         opposite_rotation = (rotation + 8) % 16
         front_pipe = coord_lookup.get((front_x, front_y))
 
@@ -405,8 +383,7 @@ def find_pump_pipe_edges(machine_list):
                 edges.append({"from_name": front_pipe['machine_name'], "from_x": front_x, "from_y": front_y,
                               "to_name": machine['machine_name'], "to_x": x, "to_y": y})
 
-        # Check back (2 tiles in opposite direction)
-        # Pipe-to-ground must have SAME rotation (pump outputs into it)
+        # Behind: a pipe-to-ground there has the pump's own rotation
         back_pipe = coord_lookup.get((back_x, back_y))
 
         if back_pipe:
@@ -500,23 +477,22 @@ def find_ground_pipe_pipe_edges(machine_list):
     return _find_machine_fluid_edges(machine_list, 'pipe-to-ground', config)
 
 
-# MAIN FUNCTION
-# Replace translateEntitesToEdges header in Edging.py (Lines 442-447)
+# ---------------------------------------------------------------- everything at once
 def translateEntitesToEdges(reciever, raw_entities=None) -> list[Any] | None:
-    # 1. Reuse raw_entities if they already contain selection_box; otherwise query RCON
+    """
+    All functional edges of the current factory. Uses raw_entities when they already carry selection boxes
+    (the env's /scan_entities does), otherwise asks the server via /scan_entities_boundingboxes.
+    """
     if raw_entities and len(raw_entities) > 0 and 'selection_box' in raw_entities[0]:
         machines = raw_entities
     else:
         machines = reciever.scan_entities_boundingboxes()
     if not machines:
-        #print("No entities found.")
         return []
 
-    # 2. Consolidate Edge Finding
     all_edges = []
 
-    # Transport & Belts
-    #print("\nProcessing Belts...")
+    # Belts, drills onto belts, belts into undergrounds, underground pairs, burner drills, splitters
     all_edges.extend(
         find_edges(machines, check_from=('transport-belt', 'fast-transport-belt', 'express-transport-belt'),
                    check_to=('transport-belt', 'fast-transport-belt', 'express-transport-belt')))
@@ -533,20 +509,19 @@ def translateEntitesToEdges(reciever, raw_entities=None) -> list[Any] | None:
     all_edges.extend(find_edges(machines, check_from=('fast-underground-belt',),
                                 check_to=('fast-underground-belt',), max_distance=7, is_underground_belt=True))
     all_edges.extend(find_edges(machines, check_from=('burner-mining-drill',),
-                                check_to=('stone-furnace', 'transport-belt','fast-transport-belt', 'express-transport-belt'),max_distance=1,is_burner_miner=True))
+                                check_to=('stone-furnace', 'transport-belt', 'fast-transport-belt',
+                                          'express-transport-belt'), max_distance=1, is_burner_miner=True))
 
     all_edges.extend(find_belt_to_splitter_edges(machines))
 
-    # Inserters
-    #print("\nProcessing Inserters...")
+    # Inserters (check_to is decided inside, by what an inserter can touch)
     all_edges.extend(find_edges(machines,
                                 check_from=('inserter', 'fast-inserter', 'long-handed-inserter', 'stack-inserter',
                                             'burner-inserter', 'bulk-inserter'),
-                                check_to=None,  # Ignored inside is_inserter logic
+                                check_to=None,
                                 is_inserter=True))
 
-    # Fluids (Pipes & Machines)
-    #print("\nProcessing Fluids...")
+    # Fluids
     all_edges.extend(find_edges(machines, check_from=('pipe-to-ground',),
                                 check_to=('pipe-to-ground',), max_distance=10, is_pipe_to_ground=True))
 
@@ -561,15 +536,6 @@ def translateEntitesToEdges(reciever, raw_entities=None) -> list[Any] | None:
     all_edges.extend(find_pumpjack_pipe_edges(machines))
 
     # Power
-    #print("\nProcessing Power...")
     all_edges.extend(find_power_edges(machines))
-
-    # 3. Final Output
-    #print(f"\n=== FINAL CONSOLIDATION ===")
-    #print(f"Total edges generated: {len(all_edges)}")
-
-    # Optional: #print edges or process further
-    # for e in all_edges:
-    #     #print(e)
 
     return all_edges

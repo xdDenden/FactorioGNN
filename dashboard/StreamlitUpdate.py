@@ -1,37 +1,56 @@
-import streamlit as st
-import pandas as pd
-import json
-import time
-import os
-import sys
+"""
+The dashboard: start/stop training, edit the run's settings, watch the learner and every actor live, and look
+at the metrics of past runs (metrics_view.py, below the live view).
+
+    streamlit run dashboard/StreamlitUpdate.py      (from the repo folder, or via launcher.py)
+
+It only reads and writes files in the repo folder (user_config.json, dashboard_state.json, actor_*_state.json,
+metrics/runs/...), so training keeps running when the dashboard is closed, and a second dashboard on the same
+folder shows the same thing.
+"""
 import datetime
 import glob
-import subprocess
+import json
+import os
+import secrets
 import signal
+import subprocess
+import sys
+import time
 import urllib.request
+
+import pandas as pd
+import streamlit as st
+
+# This file lives in dashboard/, but everything it starts and reads is relative to the repo folder
+# (a PyInstaller build already runs in the folder it was started from, so it stays there)
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path[:0] = [REPO_DIR, os.path.dirname(os.path.abspath(__file__))]  # RunConfig etc., and metrics_view
+if not getattr(sys, "frozen", False):
+    os.chdir(REPO_DIR)
+
 try:
     import docker  # only needed for SERVER_BACKEND = "docker"
 except ImportError:
     docker = None
-from pathlib import Path
-from RunConfig import Config
-from metrics_view import render_metrics
+from RunConfig import Config  # noqa: E402 (needs the repo on sys.path first)
+from metrics_view import render_metrics  # noqa: E402
 
 st.set_page_config(page_title="Factorio AI Dashboard", layout="wide")
 
 TRAIN_PID_FILE = ".train.pid"
-PLAY_PID_FILE = ".play.pid"
 STOP_TRAIN_FILE = ".stop_train"
-STOP_PLAY_FILE = ".stop_play"
 
-# --- SESSION STATE INITIALIZATION ---
+# The ngrok tunnel belongs to this browser session (Streamlit reruns this whole script on every click)
 if "ngrok_proc" not in st.session_state:
     st.session_state.ngrok_proc = None
 if "ngrok_url" not in st.session_state:
     st.session_state.ngrok_url = None
+if "ngrok_password" not in st.session_state:
+    st.session_state.ngrok_password = None
 
 
-# --- HELPER FUNCTIONS ---
+# ---------------------------------------------------------------- helpers
 def is_docker_running() -> bool:
     if docker is None:
         return False
@@ -42,6 +61,7 @@ def is_docker_running() -> bool:
     except Exception:
         return False
 
+
 def format_time(seconds):
     return str(datetime.timedelta(seconds=int(seconds)))
 
@@ -51,11 +71,11 @@ def load_json(path):
         with open(path, 'r') as f:
             return json.load(f)
     except (OSError, json.JSONDecodeError):
-        return None
+        return None  # missing, or caught mid-write: the next refresh gets it
 
 
 def is_pid_running(pid_file: str):
-    """Checks if a PID stored in pid_file is currently alive across OSs."""
+    """(alive, pid) of the process in pid_file, on every OS. A dead one's pid file is removed."""
     if not os.path.exists(pid_file):
         return False, None
     try:
@@ -70,12 +90,11 @@ def is_pid_running(pid_file: str):
             if str(pid) in out:
                 return True, pid
         else:
-            os.kill(pid, 0)  # Doesn't kill; just checks if process exists
+            os.kill(pid, 0)  # signal 0 kills nothing, it only checks that the process exists
             return True, pid
     except Exception:
         pass
 
-    # Process is dead; clean up stale PID file
     try:
         os.remove(pid_file)
     except OSError:
@@ -84,7 +103,7 @@ def is_pid_running(pid_file: str):
 
 
 def start_background_process(cmd, pid_file: str, stop_file: str):
-    """Starts process in its own process group so we can signal the whole tree if needed."""
+    """Starts cmd in its own process group (so Stop can end the whole tree) and writes its pid to pid_file."""
     if os.path.exists(stop_file):
         try:
             os.remove(stop_file)
@@ -95,7 +114,7 @@ def start_background_process(cmd, pid_file: str, stop_file: str):
     if sys.platform.startswith("win"):
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
-        kwargs["start_new_session"] = True  # Creates a new process group (pgid == pid)
+        kwargs["start_new_session"] = True  # new process group, pgid == pid
 
     proc = subprocess.Popen(cmd, **kwargs)
     with open(pid_file, "w") as f:
@@ -105,25 +124,22 @@ def start_background_process(cmd, pid_file: str, stop_file: str):
 
 def stop_background_process(pid_file: str, stop_file: str, cleanup_containers_prefix: str = None):
     """
-    1. Writes cooperative stop file (.stop_train / .stop_play) so Python loops exit cleanly.
-    2. Waits up to 10s for graceful shutdown.
-    3. Force-kills the entire OS process tree if stuck (e.g. mid-Docker boot).
-    4. Sweeps any leftover Docker containers matching prefix.
+    1. Writes the stop file (.stop_train), so every loop finishes its step and exits cleanly.
+    2. Waits up to 10 s for that.
+    3. Still running (e.g. stuck while a container boots)? Kills the whole process group.
+    4. Removes leftover Docker containers whose name starts with the prefix.
     """
-    # 1. Trigger cooperative stop file
     with open(stop_file, "w") as f:
         f.write("stop")
 
     running, pid = is_pid_running(pid_file)
     if running and pid:
-        # Wait up to 10 seconds for graceful loop exit
         for _ in range(20):
             time.sleep(0.5)
             still_alive, _ = is_pid_running(pid_file)
             if not still_alive:
                 break
 
-        # 2. If still alive (e.g. stuck inside spin_up_container sleep), kill the whole process tree
         still_alive, _ = is_pid_running(pid_file)
         if still_alive:
             try:
@@ -137,7 +153,6 @@ def stop_background_process(pid_file: str, stop_file: str, cleanup_containers_pr
             except Exception:
                 pass
 
-    # Clean up files
     for fpath in (pid_file, stop_file):
         if os.path.exists(fpath):
             try:
@@ -145,7 +160,7 @@ def stop_background_process(pid_file: str, stop_file: str, cleanup_containers_pr
             except OSError:
                 pass
 
-    # 3. Guarantee Docker container cleanup even if an actor was hard-killed mid-boot
+    # An actor killed mid-boot never got to remove its container, so sweep them here
     if cleanup_containers_prefix and docker is not None:
         try:
             client = docker.from_env()
@@ -160,27 +175,17 @@ def stop_background_process(pid_file: str, stop_file: str, cleanup_containers_pr
             pass
 
 
-def get_launch_cmd(mode: str, extra_args=None):
-    """
-    Constructs the proper command whether running from source (python)
-    or as a compiled PyInstaller executable (sys.frozen).
-    """
-    extra_args = extra_args or []
-    if getattr(sys, "frozen", False):
-        # Running inside PyInstaller bundle -> call our own executable with --mode flag
-        return [sys.executable, "--mode", mode] + extra_args
-    else:
-        # Running from normal Python environment
-        if os.path.exists("launcher.py"):
-            return [sys.executable, "launcher.py", "--mode", mode] + extra_args
-        elif mode == "train":
-            return [sys.executable, "train_dqn.py"] + extra_args
-        elif mode == "play":
-            return [sys.executable, "PlayFactorioWithWeights.py"] + extra_args
+def get_launch_cmd():
+    """The command that starts training: through launcher.py (or the packaged launcher binary) if there is one."""
+    if getattr(sys, "frozen", False):  # running inside a PyInstaller bundle: it's our own executable
+        return [sys.executable, "--mode", "train"]
+    if os.path.exists("launcher.py"):
+        return [sys.executable, "launcher.py", "--mode", "train"]
+    return [sys.executable, "train_dqn.py"]
 
 
 def fetch_ngrok_public_url():
-    """Queries the local ngrok agent API (port 4040) for the active public URL."""
+    """The public URL of the running ngrok tunnel (from ngrok's local API on port 4040), or None."""
     try:
         with urllib.request.urlopen("http://127.0.0.1:4040/api/tunnels", timeout=2) as response:
             data = json.loads(response.read().decode())
@@ -202,7 +207,7 @@ if not docker_ok:
     st.error(
         "**Docker is not running or cannot be reached!** "
         "Please start Docker Desktop (Windows/macOS) or the `docker` service (Linux) "
-        "before launching training or inference.",
+        "before launching training.",
     )
 # ==========================================
 # SIDEBAR
@@ -217,7 +222,7 @@ with st.sidebar:
     col_t1, col_t2 = st.columns(2)
     with col_t1:
         if st.button("▶️ Start Train", disabled=(train_running or not docker_ok), width="stretch", type="primary"):
-            cmd = get_launch_cmd("train")
+            cmd = get_launch_cmd()
             pid = start_background_process(cmd, TRAIN_PID_FILE, STOP_TRAIN_FILE)
             st.toast(f"Started train_dqn (PID {pid})!", icon="🚀")
             st.rerun()
@@ -235,58 +240,10 @@ with st.sidebar:
 
     st.divider()
 
-    # --- 2. PLAY WITH WEIGHTS CONTROL ---
-    st.subheader("2. Inference (`PlayFactorio`)")
-    play_running, play_pid = is_pid_running(PLAY_PID_FILE)
-
-    # Allow browsing via file dialog OR selecting an existing .pth file in the directory
-    uploaded_weights = st.file_uploader("Upload / Select Weights (.pth)", type=["pth"], disabled=play_running)
-    local_pth_files = sorted(glob.glob("*.pth"))
-    selected_local_pth = st.selectbox(
-        "Or choose existing local `.pth`:",
-        options=["(Use Uploaded File)"] + local_pth_files,
-        index=1 if cfg.WEIGHTS_PATH in local_pth_files else 0,
-        disabled=play_running
-    )
-
-    col_p1, col_p2 = st.columns(2)
-    with col_p1:
-        if st.button("Play Factorio", disabled=play_running, width="stretch", type="primary"):
-            target_weights_path = None
-
-            if uploaded_weights is not None:
-                # Save the file chosen via File Dialog into a local runtime path
-                os.makedirs("uploaded_weights", exist_ok=True)
-                target_weights_path = os.path.abspath(os.path.join("uploaded_weights", uploaded_weights.name))
-                with open(target_weights_path, "wb") as f:
-                    f.write(uploaded_weights.getbuffer())
-            elif selected_local_pth != "(Use Uploaded File)":
-                target_weights_path = os.path.abspath(selected_local_pth)
-
-            if not target_weights_path or not os.path.exists(target_weights_path):
-                st.error("Please select or upload a valid `.pth` weights file first!")
-            else:
-                cmd = get_launch_cmd("play", ["--weights", target_weights_path])
-                pid = start_background_process(cmd, PLAY_PID_FILE, STOP_PLAY_FILE)
-                st.toast(f"Launched Factorio (PID {pid})!", icon="🎮")
-                st.rerun()
-
-    with col_p2:
-        if st.button("⏹️ Stop Play", disabled=not play_running, width="stretch"):
-            with st.spinner("Stopping Actor 99 container..."):
-                stop_background_process(PLAY_PID_FILE, STOP_PLAY_FILE, cleanup_containers_prefix="factorio_actor_99")
-            st.toast("Stopped Play session.", icon="🛑")
-            st.rerun()
-
-    if play_running:
-        st.success(f"🟢 Inference Active (PID: {play_pid})")
-    else:
-        st.caption("⚪ Inference Idle")
-
-    st.divider()
-
-    # --- 3. NGROK REMOTE TUNNEL ---
-    st.subheader("3. Remote Observation (`ngrok`)")
+    # --- 2. NGROK REMOTE TUNNEL ---
+    # Anyone with the URL could otherwise start and stop training and change every setting, so the tunnel asks
+    # for a login. A fresh password per tunnel, shown only here (ngrok wants 8-128 characters)
+    st.subheader("2. Remote Observation (`ngrok`)")
     ngrok_proc = st.session_state.ngrok_proc
     ngrok_running = ngrok_proc is not None and ngrok_proc.poll() is None
     existing_tunnel = fetch_ngrok_public_url()
@@ -294,13 +251,15 @@ with st.sidebar:
     col_n1, col_n2 = st.columns(2)
     with col_n1:
         if st.button("Launch Ngrok", disabled=(ngrok_running or existing_tunnel is not None), width="stretch"):
+            password = secrets.token_urlsafe(12)
             try:
                 st.session_state.ngrok_proc = subprocess.Popen(
-                    ["ngrok", "http", "8501"],
+                    ["ngrok", "http", "8501", "--basic-auth", f"jimbo:{password}"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL
                 )
-                time.sleep(2.0)  # Give ngrok a moment to establish the tunnel
+                st.session_state.ngrok_password = password
+                time.sleep(2.0)  # the tunnel needs a moment before the API reports it
                 st.session_state.ngrok_url = fetch_ngrok_public_url()
                 st.rerun()
             except FileNotFoundError:
@@ -311,12 +270,19 @@ with st.sidebar:
                 st.session_state.ngrok_proc.terminate()
                 st.session_state.ngrok_proc = None
             st.session_state.ngrok_url = None
+            st.session_state.ngrok_password = None
             st.rerun()
 
     active_url = existing_tunnel or st.session_state.ngrok_url
     if active_url:
         st.success("🟢 Tunnel Online:")
         st.code(active_url, language=None)
+        if st.session_state.ngrok_password:
+            st.caption("Login (user / password):")
+            st.code(f"jimbo\n{st.session_state.ngrok_password}", language=None)
+        else:
+            st.caption("This tunnel wasn't started from this browser session, so its password isn't known here. "
+                       "Stop it and launch a new one to get a login.")
     elif ngrok_running:
         st.info("⏳ Starting Ngrok tunnel... (Refresh in a moment)")
     else:
@@ -346,7 +312,10 @@ with main_tabs[1]:
         with c_rcon:
             st.subheader("RCON & Distributed")
             rcon_host = st.text_input("RCON_HOST", value=cfg.RCON_HOST)
-            rcon_port = st.number_input("RCON_PORT (Base)", value=int(cfg.RCON_PORT), step=1)
+            rcon_port = st.number_input("RCON_PORT (Base)", value=int(cfg.RCON_PORT), step=1,
+                                        help="Actor i's server answers RCON on RCON_PORT + i.")
+            game_port = st.number_input("GAME_PORT (Base)", value=int(cfg.GAME_PORT), step=1,
+                                        help="Actor i's server uses GAME_PORT + i for the game itself (UDP).")
             rcon_pw = st.text_input("RCON_PASSWORD", value=cfg.RCON_PASSWORD, type="password")
             num_actors = st.number_input("NUM_ACTORS", min_value=1, max_value=1024, value=int(cfg.NUM_ACTORS), step=1,
                                          help="Actors on this machine. Ignored with CLUSTER_MODE (workers bring them).")
@@ -374,7 +343,8 @@ with main_tabs[1]:
             lr = st.number_input("LR (Learning Rate)", min_value=1e-7, max_value=1.0, value=float(cfg.LR), format="%.6f")
             batch_size = st.number_input("BATCH_SIZE", min_value=1, value=int(cfg.BATCH_SIZE), step=8)
             buffer_size = st.number_input("BUFFER_SIZE", min_value=100, value=int(cfg.BUFFER_SIZE), step=1000)
-            random_seed = st.number_input("Random_Seed", value=int(cfg.Random_Seed), step=1)
+            random_seed = st.number_input("Random_Seed", value=int(cfg.Random_Seed), step=1,
+                                          help="Not used yet: nothing is seeded, so runs differ either way.")
 
         with c_rl2:
             st.subheader("Exploration & Checkpoints")
@@ -390,6 +360,9 @@ with main_tabs[1]:
             target_update = st.number_input("TARGET_UPDATE", min_value=1, value=int(cfg.TARGET_UPDATE), step=10)
             num_autosaves = st.number_input("NUM_AUTOSAVES", min_value=1, value=int(cfg.NUM_AUTOSAVES), step=1)
             num_weightautosave = st.number_input("NUM_WEIGHTAUTOSAVE", min_value=1, value=int(cfg.NUM_WEIGHTAUTOSAVE), step=1)
+            autosave_interval = st.number_input("AUTOSAVE_INTERVAL_SEC", min_value=60.0,
+                                                value=float(cfg.AUTOSAVE_INTERVAL_SEC), step=300.0,
+                                                help="Seconds between autosaves (one more is always written on Stop).")
 
         st.divider()
         c_model, c_paths, c_debug = st.columns(3)
@@ -413,9 +386,7 @@ with main_tabs[1]:
                                            help="Maps kept out of training for evaluation.")
 
         with c_paths:
-            st.subheader("Docker & Paths")
-            container_name = st.text_input("CONTAINER_NAME", value=cfg.CONTAINER_NAME)
-            save_folder = st.text_input("SAVE_FOLDER", value=cfg.SAVE_FOLDER)
+            st.subheader("Paths")
             saves_pool = st.text_input("SAVES_POOL", value=cfg.SAVES_POOL)
             autosave_path = st.text_input("AUTOSAVE_PATH", value=cfg.AUTOSAVE_PATH)
             weights_path = st.text_input("WEIGHTS_PATH", value=getattr(cfg, "WEIGHTS_PATH", "jimbo_dqn_weights.pth"))
@@ -425,12 +396,12 @@ with main_tabs[1]:
             st.subheader("UI & Debugging")
             update_interval = st.number_input("UPDATE_INTERVAL_SEC", min_value=1.0, value=float(cfg.UPDATE_INTERVAL_SEC), step=0.5)
             verbose = st.checkbox("VERBOSE (Prints individual steps)", value=bool(cfg.VERBOSE))
-            save_graphs = st.checkbox("SAVE_GRAPHS (Export GraphML every step (one agent max))", value=bool(cfg.SAVE_GRAPHS))
 
         submitted = st.form_submit_button("Save Parameters for Current & Next Startup", width="stretch", type="primary")
         if submitted:
             cfg.RCON_HOST = rcon_host
             cfg.RCON_PORT = int(rcon_port)
+            cfg.GAME_PORT = int(game_port)
             cfg.RCON_PASSWORD = rcon_pw
             cfg.NUM_ACTORS = int(num_actors)
             cfg.CLUSTER_MODE = bool(cluster_mode)
@@ -461,20 +432,18 @@ with main_tabs[1]:
             cfg.TARGET_UPDATE = int(target_update)
             cfg.NUM_AUTOSAVES = int(num_autosaves)
             cfg.NUM_WEIGHTAUTOSAVE = int(num_weightautosave)
+            cfg.AUTOSAVE_INTERVAL_SEC = float(autosave_interval)
             cfg.HIDDEN_DIM = int(hidden_dim)
             cfg.LSTM_HIDDEN_DIM = int(lstm_hidden_dim)
-            cfg.CONTAINER_NAME = container_name
-            cfg.SAVE_FOLDER = save_folder
             cfg.SAVES_POOL = saves_pool
             cfg.AUTOSAVE_PATH = autosave_path
             cfg.WEIGHTS_PATH = weights_path
             cfg.STATE_FILE = state_file
             cfg.UPDATE_INTERVAL_SEC = float(update_interval)
             cfg.VERBOSE = bool(verbose)
-            cfg.SAVE_GRAPHS = bool(save_graphs)
 
             cfg.save()
-            st.success("✅ Parameters saved to `user_config.json`! Any newly started training or play session will use these settings.")
+            st.success("✅ Parameters saved to `user_config.json`! The next training run starts with these settings.")
 
 
 # ------------------------------------------

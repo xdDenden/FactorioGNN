@@ -1,0 +1,47 @@
+// Run 2 on Kubeflow: one learner notebook on a GPU node, any number of worker notebooks on CPU nodes.
+// Shown in README.md and kubeflow/README.md.
+// Re-render after editing (needs Graphviz: brew install graphviz):
+//   dot -Tsvg docs/cluster.dot -o docs/cluster.svg
+digraph Cluster {
+    graph [rankdir=LR, bgcolor="white", fontname="Helvetica", fontsize=13, pad=0.3, nodesep=0.3, ranksep=1.3,
+           newrank=true];
+    node  [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11, color="#5b6470",
+           fillcolor="white", penwidth=1.2, margin="0.15,0.08"];
+    edge  [fontname="Helvetica", fontsize=10, color="#5b6470", fontcolor="#3b424b", penwidth=1.2, arrowsize=0.8];
+
+    // ---------------------------------------------------------------- learner notebook (GPU node)
+    subgraph cluster_learner {
+        label=<<b>Learner notebook</b>  (GPU node)<br align="left"/><font point-size="10">1 GPU, 8–12 CPUs, ~24 Gi</font><br align="left"/>>;
+        labeljust=l; style="rounded,filled"; color="#9b7ad6"; fillcolor="#f3eefb"; penwidth=1.5; margin=14;
+
+        dash  [label=<<b>Dashboard</b><br/><font point-size="10">kubeflow/dashboard.sh</font>>, fillcolor="#fff6d9", color="#c9a227"];
+        train [label=<<b>train_dqn.py</b>  (CLUSTER_MODE on)<br/><font point-size="10">learner + Hub on port 5555</font>>,
+               fillcolor="#e6f2e6", color="#5f9e5f"];
+        files [label=<<b>Files</b><br/><font point-size="10">autosaves, metrics/runs/…</font>>, shape=folder, style="filled",
+               fillcolor="#fafafa"];
+        dash  -> train [label="start / stop", fontsize=9];
+        train -> files [style=dashed];
+        { rank=same; dash; train; files; }
+    }
+
+    svc [label=<<b>Service jimbo-hub:5555</b><br/><font point-size="10">TCP, cluster key required</font>>,
+         shape=box, style="rounded,filled,dashed", fillcolor="white"];
+
+    // ---------------------------------------------------------------- worker notebooks (CPU nodes)
+    subgraph cluster_workers {
+        label=<<b>Worker notebooks</b>  (CPU nodes, 1..n, start/stop any time)<br align="left"/><font point-size="10">e.g. 40 CPUs, 64 Gi each → ~29 actors</font><br align="left"/>>;
+        labeljust=l; style="rounded,filled"; color="#7aa6d6"; fillcolor="#eef4fb"; penwidth=1.5; margin=14;
+
+        w1 [label=<<b>worker 1</b><br/><font point-size="10">worker.sh start jimbo-hub:5555<br/>actors + Factorio servers</font>>];
+        w2 [label=<<b>worker 2</b><br/><font point-size="10">actors + Factorio servers</font>>];
+        wn [label=<<b>worker n</b><br/><font point-size="10">joins or leaves mid-run</font>>, style="rounded,filled,dashed"];
+    }
+
+    // ---------------------------------------------------------------- traffic
+    train -> svc [dir=back, label="replay data,\nepisode rows,\nlive status", color="#7a5fb8", fontcolor="#5a3f98",
+                  penwidth=1.6];
+    train -> svc [label="new weights,\n\"stop\"", color="#5f9e5f", fontcolor="#3f7e3f", penwidth=1.6];
+    svc -> w1 [dir=both];
+    svc -> w2 [dir=both];
+    svc -> wn [dir=both, style=dashed];
+}

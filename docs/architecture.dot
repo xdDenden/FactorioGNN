@@ -1,0 +1,73 @@
+// FactorioHGNN system overview, the picture at the top of README.md.
+// Left: the step loop every actor runs. Right: the one learner. Bottom: the dashboard.
+// Re-render after editing (needs Graphviz: brew install graphviz):
+//   dot -Tsvg docs/architecture.dot -o docs/architecture.svg
+digraph FactorioHGNN {
+    graph [rankdir=TB, bgcolor="white", fontname="Helvetica", fontsize=13, pad=0.3, nodesep=0.5, ranksep=0.45,
+           newrank=true];
+    node  [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11, color="#5b6470",
+           fillcolor="white", penwidth=1.2, margin="0.15,0.08"];
+    edge  [fontname="Helvetica", fontsize=10, color="#5b6470", fontcolor="#3b424b", penwidth=1.2, arrowsize=0.8];
+
+    // ---------------------------------------------------------------- one actor (CPU), N of them
+    subgraph cluster_actor {
+        label=<<b>Actor</b>  (CPU process, ×N)  <font point-size="10">train_dqn.actor_loop, Actor.py</font>>; labeljust=l; style="rounded,filled"; color="#7aa6d6";
+        fillcolor="#eef4fb"; penwidth=1.5; margin=14;
+
+        subgraph cluster_game {
+            label=<<b>Factorio 2.0.72 server</b>  <font point-size="10">(Docker container or child process)</font>>;
+            labeljust=l; style="rounded,filled"; color="#d9a35b"; fillcolor="#fdf3e4";
+            mod [label=<<b>rcon_bridge mod</b><br/><font point-size="10">control.lua: scan, build, mine, craft, /placeable, /advance</font>>,
+                 fillcolor="#fffaf2"];
+        }
+
+        rcon  [label=<<b>RCON client</b><br/><font point-size="10">rcon_bridge.py</font>>];
+        env   [label=<<b>FactorioEnv</b><br/><font point-size="10">environment.py: observation, reward, metrics</font>>];
+        graph_build [label=<<b>Graph builder</b><br/><font point-size="10">buildings, ore patches, player<br/>H_grid ‖ H_func (Edging.py)</font>>];
+        masks [label=<<b>Action masks</b><br/><font point-size="10">ActionMasking.py</font>>];
+        seqb  [label=<<b>SequenceBuilder</b><br/><font point-size="10">replay.py: burn-in + SEQ_LEN + N_STEP</font>>];
+        policy [label=<<b>FactorioHGNN</b>  (local copy)<br/><font point-size="10">hypergraph conv ×2 → attention pool → LSTM<br/>Q-heads: action → item → rotation, 17×17 cell</font>>,
+                fillcolor="#e6f2e6", color="#5f9e5f"];
+        act   [label=<<b>Action → RCON commands</b><br/><font point-size="10">GNNtoFactorio.py</font>>];
+    }
+
+    // ---------------------------------------------------------------- learner (GPU), exactly one
+    subgraph cluster_learner {
+        label=<<b>Learner</b>  (GPU: CUDA or MPS, ×1)  <font point-size="10">train_dqn.learner_loop</font>>; labeljust=l; style="rounded,filled"; color="#9b7ad6";
+        fillcolor="#f3eefb"; penwidth=1.5; margin=14;
+
+        replay [label=<<b>SequenceReplay</b><br/><font point-size="10">replay.py: R2D2-style, sparse storage</font>>];
+        update [label=<<b>Sequence update</b><br/><font point-size="10">dqn_update.py: n-step double DQN,<br/>masked targets, replay-ratio cap</font>>];
+        nets   [label=<<b>Policy + target net</b>>, fillcolor="#e6f2e6", color="#5f9e5f"];
+        saves  [label=<<b>Files</b><br/><font point-size="10">checkpoints.py: autosave*.pth, jimbo_dqn_weights.pth<br/>run_metrics.py: metrics/runs/&lt;run&gt;/,<br/>dashboard_state.json, actor_*_state.json</font>>,
+                shape=folder, style="filled", fillcolor="#fafafa"];
+    }
+
+    dash [label=<<b>Dashboard</b><br/><font point-size="10">dashboard/: start/stop, settings, live view, past runs</font>>,
+          fillcolor="#fff6d9", color="#c9a227"];
+
+    // ---------------------------------------------------------------- the step loop (left column)
+    mod   -> rcon  [label="  game state", dir=both, arrowtail=normal];
+    rcon  -> env   [label="  entities, inventory"];
+    env   -> graph_build;
+    env   -> masks;
+    env   -> seqb  [label="  obs, action,\n  reward", style=dashed];
+    graph_build -> policy [label="  node features, H"];
+    masks -> policy [label="  legal actions"];
+    policy -> act  [label="  action, item,\n  rotation, cell"];
+    act:e -> rcon:e [label="  commands", constraint=false];
+
+    // ---------------------------------------------------------------- actor ⇄ learner (across)
+    seqb  -> replay [label="replay\nsequences", minlen=3, color="#7a5fb8", fontcolor="#5a3f98",
+                     penwidth=1.8];
+    replay -> update;
+    update -> nets;
+    nets  -> policy [label="new\nweights", minlen=3, color="#5f9e5f", fontcolor="#3f7e3f",
+                     penwidth=1.8];
+    nets  -> saves  [style=dashed];
+    saves -> dash   [label="  metrics, live status", style=dashed];
+
+    // ---------------------------------------------------------------- line the two columns up
+    { rank=same; seqb; replay; }
+    { rank=same; policy; nets; }
+}

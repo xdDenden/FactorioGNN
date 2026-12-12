@@ -1,0 +1,40 @@
+# Everything a run creates. None of it belongs in git (some of it is huge, some of it holds the RCON password).
+
+# Checkpoints and weights (autosave.pth alone can be several GB with its replay buffer)
+*.pth
+*.pth.tmp
+uploaded_weights/
+
+# Per-actor Factorio server folders and run output
+factorio_data/
+metrics/
+metrics_backup_before_run_folders/
+logs/
+
+# Settings and live state written by the dashboard / training (user_config.json + dashboard_state.json
+# can contain the RCON password)
+user_config.json
+dashboard_state.json
+actor_*_state.json
+
+# Control files: pids and stop flags
+.train.pid
+.play.pid
+.dashboard_pid
+.worker_pid
+.stop_train
+.stop_play
+.stop_worker
+
+# Python, editors, OS
+__pycache__/
+*.pyc
+.venv/
+venv/
+.idea/
+.vscode/
+.DS_Store
+
+# Scratch
+commit_message.txt
+yED_Factory.graphml

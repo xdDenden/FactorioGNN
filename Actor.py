@@ -1,4 +1,10 @@
-import RunConfig
+"""
+One actor's Factorio server: start it, wait until the mod answers, load a map, stop it.
+
+Every actor has its own folder factorio_data/actor_<id>/ (saves, config, mods: a fresh copy of rcon_bridge/),
+its own ports (RCON_PORT + id, GAME_PORT + id) and, per episode, a fresh server with the episode's map.
+Restarting the server for every episode is slower than /reset, but nothing can leak from one map into the next.
+"""
 import json
 import os
 import shutil
@@ -6,21 +12,20 @@ import signal
 import subprocess
 import sys
 import time
-from OrePatchDetector import OrePatchDetector
 from environment import FactorioEnv
 from RunConfig import Config
-from rcon_bridge.rcon_bridge import Rcon_reciever
 TEMPLATE_PATH = os.path.abspath("./server-settings.json")
 
-class ActorWorker:
-    def __init__(self, actor_id, base_rcon_port=27015, base_game_port=34197):
-        self.actor_id = actor_id
-        self.rcon_port = base_rcon_port + actor_id
-        self.container_name = f"factorio_actor_{self.actor_id}"
-        self.save_dir = os.path.abspath(f"./factorio_data/actor_{self.actor_id}/saves")
-        self.game_port = base_game_port + actor_id
 
-        # 1. Expand the directory structure
+class ActorWorker:
+    def __init__(self, actor_id, cfg=None):
+        """actor_id: per machine (a cluster worker numbers its actors from 0). cfg: the run's Config."""
+        self.cfg = cfg if cfg is not None else Config()
+        self.actor_id = actor_id
+        self.rcon_port = int(self.cfg.RCON_PORT) + actor_id
+        self.game_port = int(self.cfg.GAME_PORT) + actor_id
+        self.container_name = f"factorio_actor_{self.actor_id}"
+
         self.base_dir = os.path.abspath(f"./factorio_data/actor_{self.actor_id}")
         self.save_dir = os.path.join(self.base_dir, "saves")
         self.config_dir = os.path.join(self.base_dir, "config")
@@ -38,25 +43,20 @@ class ActorWorker:
                       Docker). Same files, same flags and the same mods as the container, see _start_process.
         Both use the actor's folder factorio_data/actor_<id>/ as Factorio's data folder.
         """
-        cfg = Config()
-
-        # 2. Ensure directories exist
+        cfg = self.cfg
         os.makedirs(self.save_dir, exist_ok=True)
         os.makedirs(self.config_dir, exist_ok=True)
 
-        # INJECT THE MOD INTO THE actor'S FOLDER
+        # A fresh copy of the mod every time, so an edited control.lua is live with the next episode
         actor_mods_dir = os.path.join(self.base_dir, "mods")
         os.makedirs(actor_mods_dir, exist_ok=True)
-
         source_mod_dir = os.path.abspath("./rcon_bridge")
         target_mod_dir = os.path.join(actor_mods_dir, "rcon_bridge")
-
-        # Copy the mod into this specific actor's isolated mods folder
         if os.path.exists(target_mod_dir):
-            shutil.rmtree(target_mod_dir)  # Refresh it just in case
-        shutil.copytree(source_mod_dir, target_mod_dir)
+            shutil.rmtree(target_mod_dir)
+        shutil.copytree(source_mod_dir, target_mod_dir, ignore=shutil.ignore_patterns("__pycache__", "*.py"))
 
-        # 3. Inject the RCON password BEFORE the container boots
+        # The RCON password has to be in place before the server boots (the image reads config/rconpw)
         rconpw_path = os.path.join(self.config_dir, "rconpw")
         with open(rconpw_path, "w") as f:
             f.write(cfg.RCON_PASSWORD)
@@ -154,22 +154,22 @@ class ActorWorker:
         import docker  # only needed for this backend (not installed on Kubernetes)
         client = docker.from_env()
 
-        # 3c. Clean up any existing container quietly
+        # A container with our name left over from a crashed run would block the name and the ports
         try:
             old_container = client.containers.get(self.container_name)
             old_container.stop(timeout=3)
             old_container.remove(force=True)
             time.sleep(1)
         except docker.errors.NotFound:
-        # Normal on initial startup ! disregard completely!
-            pass
+            pass  # no leftover container from a previous run, which is the normal case ^^
         except docker.errors.APIError as e:
-            if e.response.status_code != 409:
+            if e.response.status_code != 409:  # 409 = it's already being removed
                 print(f"[actor {self.actor_id}] Cleanup warning: {e}")
 
-        # 4. START NEW CONTAINER
         print(f"[actor {self.actor_id}] Spinning up container on port {self.rcon_port}...")
 
+        # Heads-up: a bare host port publishes on ALL network interfaces, so anyone on the same network can reach
+        # this RCON port (and the password is in the repo). See "Security" in the README.
         self.container = client.containers.run(
             "factoriotools/factorio:2.0.72",
             name=self.container_name,
@@ -201,10 +201,14 @@ class ActorWorker:
         return self.container.logs().decode('utf-8')
 
     def _wait_until_ready(self, cfg):
+        """
+        Polls until the mod itself answers (/char_info returns JSON), which is later than "RCON accepts
+        connections": the save has to be loaded and the mod initialised first. Raises with the server's last log
+        lines if it doesn't get there in ~2.5 minutes or the server exits.
+        """
         print(f"[actor {self.actor_id}] Waiting for Factorio server to boot...")
-        time.sleep(8)
+        time.sleep(8)  # never ready earlier than that, no point hammering it
 
-        # 5. SMART POLLING LOOP
         import rcon_bridge.rcon_bridge as bridge
 
         max_retries = 60
@@ -212,10 +216,9 @@ class ActorWorker:
         last_error = ""
 
         for attempt in range(max_retries):
-            # Check if the server actually died before even trying RCON
             if self._server_exited():
                 last_error = "Server crashed/exited prematurely."
-                break  # Break out of the polling loop completely
+                break
 
             time.sleep(2)
             test_receiver = None
@@ -224,46 +227,41 @@ class ActorWorker:
                 test_receiver = bridge.Rcon_reciever(cfg.RCON_HOST, cfg.RCON_PASSWORD, self.rcon_port)
                 test_receiver.connect()
 
-                # Bypass the JSON parser temporarily to see what Factorio is ACTUALLY saying
+                # The raw reply, not char_info(): we want to see what Factorio actually says while booting
                 test_receiver.reset()
                 time.sleep(2)
                 raw_response = test_receiver._send_command_with_retry("/char_info")
 
-                # CASE 1: Mod not ready yet (NOT a crash)
+                # Empty reply / unknown command / not JSON yet: all normal while the save and the mod load
                 if not raw_response or raw_response.strip() == "":
                     last_error = "RCON alive but game still initializing"
                     continue
 
-                # CASE 2: Mod not loaded yet (also NOT a crash)
                 if "Unknown command" in raw_response:
                     last_error = "Mod not ready yet"
                     continue
 
-                # CASE 3: Try JSON validation only if it actually looks valid
                 try:
                     json.loads(raw_response)
                 except json.JSONDecodeError:
                     last_error = f"Non-JSON response (still booting): {raw_response[:100]}"
                     continue
 
-                # SUCCESS
                 server_ready = True
                 print(f"[actor {self.actor_id}] Server is ONLINE and responding.")
                 test_receiver.reset()
                 break
 
             except Exception as e:
-                # Catching general exceptions here (like connection refused) as normal booting behavior
+                # Connection refused and friends: also just "still booting"
                 last_error = f"RCON connection failed (still booting): {str(e)}"
             finally:
-                # Safely disconnect only if test_receiver was instantiated
                 if test_receiver:
                     try:
                         test_receiver.disconnect()
                     except Exception:
                         pass
 
-        # FINALLY evaluate if the server failed AFTER the loop concludes
         if not server_ready:
             print(f"\n--- SERVER CRASH LOGS FOR actor {self.actor_id} ---")
             try:
@@ -275,24 +273,18 @@ class ActorWorker:
             raise Exception(f"Factorio server of actor {self.actor_id} failed to boot. Last error: {last_error}")
 
     def init_environment(self):
-        """Initializes the FactorioEnv specifically for this actor's port."""
-        cfg = Config()
-        # Pass the dynamic port to the environment
-        self.env = FactorioEnv(cfg, rcon_port=self.rcon_port)
-        self.env.actor_id = self.actor_id
-
+        """A FactorioEnv on this actor's RCON port, with the run's settings (TICKS_PER_STEP, ...)."""
+        self.env = FactorioEnv(self.cfg, rcon_port=self.rcon_port, actor_id=self.actor_id)
 
     def stop(self):
         """Gracefully stops the server: removes the container (docker) or ends the process (process)."""
-        # Safely get the actor_id
-        a_id = getattr(self, 'actor_id', 'Unknown')
+        a_id = getattr(self, 'actor_id', 'Unknown')  # also works on a half-initialised actor
 
         if getattr(self, 'server_proc', None) is not None:
             try:
                 self._stop_process()
             except Exception as e:
                 print(f"[Actor {a_id}] Error while stopping the Factorio process: {e}")
-        # Safely check if the container attribute actually exists and holds a container
         elif hasattr(self, 'container') and self.container is not None:
             print(f"[Actor {a_id}] Halting and deleting container...")
             try:
@@ -306,9 +298,12 @@ class ActorWorker:
             print(f"[Actor {a_id}] No container found to delete")
 
 
-    def prepare_map_and_ores(self, map_source_path):
-        """Handles independent map loading and actor environment setup."""
-        # Close old RCON socket and stop previous episode's container cleanly BEFORE touching save files
+    def load_map(self, map_source_path):
+        """
+        Starts a fresh server on this map: stops the previous episode's server, puts ONLY this map into the
+        actor's saves folder (the server loads the newest save it finds) and opens a new FactorioEnv on it.
+        """
+        # Close RCON and stop the old server BEFORE touching the save files it may still be writing
         if self.env is not None:
             try:
                 self.env.close()
@@ -317,19 +312,13 @@ class ActorWorker:
         if self.container is not None or self.server_proc is not None:
             self.stop()
 
-        # 1. Clean and setup unique save directory
         if os.path.exists(self.save_dir):
             shutil.rmtree(self.save_dir)
         os.makedirs(self.save_dir, exist_ok=True)
+        shutil.copy2(map_source_path, os.path.join(self.save_dir, os.path.basename(map_source_path)))
 
-        # Copy map to this actor's specific folder
-        map_filename = os.path.basename(map_source_path)
-        shutil.copy2(map_source_path, os.path.join(self.save_dir, map_filename))
-
-        # 2. Spin up container and init env
         self.spin_up_container()
         self.init_environment()
-        return []
 
 
 # Resolved when the module loads, not in the child: after fork only async-signal-safe work is allowed, and an

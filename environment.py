@@ -1,19 +1,26 @@
-import json
-import time
-import torch
-import numpy as np
-import rcon_bridge.rcon_bridge as bridge
-import Edging
+"""
+FactorioEnv: one actor's game as an RL environment. reset() -> observation, step(action) -> (observation, reward,
+done, info), plus the masks' inputs (mask_kwargs) and the unshaped task metrics of an episode (task_metrics).
+
+An observation is (node features [N, 172], incidence matrix [N, grid hyperedges + functional hyperedges]).
+The reward is defined right below, in one place, with the reasoning behind every part of it.
+"""
 import math
 import re
+import time
 from collections import Counter
-from parsers import parse_entity, Entity, parse_resource
-from features import transform_entities, map_items, compute_bounds, unnormalize_coord
+
+import numpy as np
+import torch
+
+import Edging
+import rcon_bridge.rcon_bridge as bridge
 from FactorioHGNN import preprocess_features_for_gnn, create_functional_hypergraph, create_grid_hypergraph
 from GNNtoFactorio import translateGNNtoFactorio
-from ActionMasking import get_action_masks
 from OrePatchDetector import OrePatchDetector
-from mappings import ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP
+from features import transform_entities, map_items, compute_bounds, unnormalize_coord
+from parsers import parse_entity, Entity
+from mappings import ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVETO, MINE, CRAFT, WAIT
 
 
 # ============================================================================================================
@@ -48,8 +55,8 @@ REWARD = {
     # FAILED ACTION  (every step the game answers "ERROR")
     # Intent: an attempt that does nothing should cost a little, so the agent prefers actions that do something.
     # Why so small: the masks already remove everything that is structurally impossible (game-exact build
-    # cells, insert compatibility, reach). What is left are failures the agent cannot see coming (an item got
-    # used up, the target moved out of reach while walking). At -0.1 avoiding failure dominated the return and
+    # cells, insert compatibility). What is left are failures the agent cannot see coming (e.g. an item got
+    # used up). At -0.1 avoiding failure dominated the return and
     # the agent learned to only walk around; at -0.02 it is a tie-breaker, not a goal.
     # --------------------------------------------------------------------------------------------------------
     "failed_action": -0.02,
@@ -181,25 +188,23 @@ NO_RECIPE = {"", "No Recipe", "None"}
 
 
 class PatchNode:
-    """Helper class to represent an ore patch center as a graph node."""
+    """An ore patch's centre as a graph node: machine type "none" (0), mining target = the ore."""
     def __init__(self, ore_name, x, y):
-        # type is set to something not in MACHINE_NAME_MAP so it maps to 0 (None)
-        self.type = "resource-patch"
+        self.type = "resource-patch"  # not in MACHINE_NAME_MAP -> 0
         self.x = x
         self.y = y
-        # features.py looks for 'ore_name' to set the mining_target feature
-        self.ore_name = ore_name
+        self.ore_name = ore_name  # features.to_feature_row turns this into the mining_target feature
 
 
 class FactorioEnv:
     def __init__(self, config, rcon_port=None, actor_id=0):
+        """config: the run's Config. rcon_port: this actor's server (default: config.RCON_PORT)."""
         self.cfg = config
         self.actor_id = actor_id
-        self.gamma = float(getattr(config, "GAMMA", 0.99))
-        # 0 = game runs freely (old behaviour); >0 = exactly this many game ticks per agent step
+        # 0 = game runs freely; >0 = exactly this many game ticks per agent step (the game is paused in between)
         self.ticks_per_step = int(getattr(config, "TICKS_PER_STEP", 0))
 
-        # Use dynamic port if provided by the Actor, otherwise fallback to config
+        # The actor's own port (RCON_PORT + actor id), or the configured one when used on its own
         active_port = rcon_port if rcon_port is not None else self.cfg.RCON_PORT
 
         self.receiver = bridge.Rcon_reciever(
@@ -211,9 +216,6 @@ class FactorioEnv:
         self.current_patches = []
         self.patch_nodes = []
         self.tree_tiles = set()  # exact tiles with a tree on them (mine mask); updated when one is chopped
-
-        # Movement State Tracking
-        self.move_state = {'active': False, 'target': (0.0, 0.0), 'timer': 0}
         self._reset_episode_state()
 
     # ------------------------------------------------------------------ episode bookkeeping
@@ -228,6 +230,7 @@ class FactorioEnv:
         self.patch_nodes = []
         self.tree_tiles = set()
         self.reward_breakdown = self._init_reward_breakdown()
+        # A move runs over several steps; while it's active, new moves are masked (see ActionMasking)
         self.move_state = {'active': False, 'target': (0.0, 0.0), 'timer': 0}
 
         self._placeable_key = None    # cache key / result of the game's own placement check
@@ -261,7 +264,7 @@ class FactorioEnv:
         self.tick_deltas = []
 
     def _init_reward_breakdown(self):
-        """Helper to create a fresh reward tracker."""
+        """Per reward part: sum and count this episode (the dashboard's reward breakdown)."""
         return {
             "failed_action": {"sum": 0.0, "count": 0},
             "crafting_reward": {"sum": 0.0, "count": 0},
@@ -279,20 +282,24 @@ class FactorioEnv:
 
     # ------------------------------------------------------------------ reset
     def reset(self):
+        """
+        Fresh character on the loaded map, patches detected once, first observation. Everything that already
+        exists at the start (machines working, items in the inventory) becomes the baseline, so only NEW progress
+        is paid. Returns the observation, or None if the server didn't answer.
+        """
         self._reset_episode_state()
 
         try:
             self.receiver.connect()
             print("RCON Connected.")
             self.receiver.reset()
-            time.sleep(5.0)  # Allow some time for the world to reset
+            time.sleep(5.0)  # give the world a moment after /reset
             self.receiver.set_tick_mode(self.ticks_per_step)
 
-            # 1. Scan Ores ONCE per episode
+            # Resources don't move, so they're scanned once per episode
             raw_ores = self.receiver.scan_ore()
 
             time.sleep(2.0)
-            # 2. Process into Patches (Midpoints)
             if raw_ores:
                 # Trees: exact tiles for the mine mask (a forest's convex hull is mostly empty ground)
                 self.tree_tiles = {
@@ -316,7 +323,7 @@ class FactorioEnv:
             self._last_obs = obs
             self._record_tick()
 
-            # Baselines so the agent is only rewarded for NEW progress
+            # Baselines: only NEW progress is paid
             self._new_production()
             self.first_working = self._working_types()
             self.first_products = {e.get('recipe_name') for e in self._last_raw_entities
@@ -335,7 +342,7 @@ class FactorioEnv:
         self.receiver.disconnect()
 
     def mask_kwargs(self, available_items):
-        """Everything get_action_masks needs for the current state (same call for training, eval and play)."""
+        """Everything ActionMasking.get_action_masks needs for the current state (training and eval alike)."""
         player = self._last_raw_player
         # char_info lists one entry per STACK: sum them ({name: count} kept only the last stack)
         inventory = Counter()
@@ -384,7 +391,7 @@ class FactorioEnv:
         ))
 
     def get_observation(self, scan_entities=True, char_info=True):
-        # 1. Fetch Data
+        """(node features, incidence matrix) of the current state. scan_/char_info=False reuse the last scan."""
         if scan_entities or not hasattr(self, '_last_raw_entities'):
             raw_entities = self.receiver.scan_entities()
             self._last_raw_entities = raw_entities
@@ -398,7 +405,7 @@ class FactorioEnv:
         else:
             raw_player = self._last_raw_player
 
-        # 2. Parse & Features (node features carry status/energy/recipe, so they are rebuilt every step)
+        # Node features carry status/energy/recipe, so they're rebuilt every step
         machine_entities = [parse_entity(e['machine_name'], e) for e in raw_entities]
         all_entities = machine_entities + self.patch_nodes
 
@@ -406,19 +413,17 @@ class FactorioEnv:
         player_info = map_items(raw_player, self.current_bounds)
 
         features = transform_entities(all_entities, bounds=self.current_bounds)
-        # 3. Tensors
-        # Player info is inserted here into node_features
         node_features = preprocess_features_for_gnn(features, player_info=player_info)
         total_nodes = node_features.shape[0]
 
-        # 4. Hypergraphs
+        # Grid hypergraph: 10x10-tile squares, player included
         p_pos = raw_player.get('pos', {'x': 0, 'y': 0})
         player_ent = Entity('player', int(p_pos.get('x', 0)), int(p_pos.get('y', 0)))
 
         grid_entities = all_entities + [player_ent]
         H_grid = create_grid_hypergraph(grid_entities, grid_size=10)
 
-        # 5. Functional Hypergraph: only rebuilt (incl. the extra RCON bbox scan) when buildings changed
+        # Functional hypergraph: only rebuilt when the buildings changed (the edge search is the expensive part)
         signature = self._structure_signature(raw_entities)
         if (signature != self._last_signature or not hasattr(self, '_last_H_func')
                 or self._last_H_func.shape[0] != total_nodes):
@@ -427,7 +432,7 @@ class FactorioEnv:
             self._current_edge_count = self._count_functional_edges(self._functional_edges)
 
             # No zero row concatenation (dont ask lol)
-            # We pass 'total_nodes' (which includes the player) directly to the creator
+            # total_nodes includes the player and patch nodes, so the rows already line up with H_grid
             H_func = create_functional_hypergraph(raw_entities, functional_edges, total_nodes=total_nodes)
             self._last_H_func = H_func
             self._last_signature = signature
@@ -436,7 +441,7 @@ class FactorioEnv:
             H_func = self._last_H_func
 
         if H_grid.shape[0] != H_func.shape[0]:
-            # This print helps debug if it happens again
+            # Shouldn't happen anymore (see above), but if it does it's loud instead of a crash
             print(f"Shape Mismatch! Grid: {H_grid.shape}, Func: {H_func.shape}")
             if H_grid.shape[0] > H_func.shape[0]:
                 padding = torch.zeros((H_grid.shape[0] - H_func.shape[0], H_func.shape[1]))
@@ -521,7 +526,7 @@ class FactorioEnv:
         log_msg = ""
 
         # 1. Action Logic
-        if action_idx == 0:  # Action: MOVE_TO
+        if action_idx == MOVETO:
             if self.move_state['active']:
                 # IGNORE NEW MOVE COMMANDS while moving (masked anyway)
                 should_send_rcon = False
@@ -531,7 +536,7 @@ class FactorioEnv:
                 self.move_state['target'] = (final_x, final_y)
                 self.move_state['timer'] = 0
 
-        if action_idx == 7:  # Action: WAIT (no command, only game time passes)
+        if action_idx == WAIT:  # no command, only game time passes
             should_send_rcon = False
             log_msg = "Wait"
 
@@ -540,7 +545,7 @@ class FactorioEnv:
                 final_x, final_y, action_idx, item_idx, rotation_idx, self.receiver, verbose=self.cfg.VERBOSE
             )
         action_failed = "FAILED" in log_msg
-        if action_idx == 1 and (not action_failed or "Nothing to mine" in log_msg):
+        if action_idx == MINE and (not action_failed or "Nothing to mine" in log_msg):
             # A chopped tree is gone, and so is one that turned out not to be there
             self.tree_tiles.discard((int(final_x), int(final_y)))
         act_name = ID_TO_ACTION.get(action_idx, str(action_idx))
@@ -580,15 +585,15 @@ class FactorioEnv:
             "action_failed": action_failed,
             "ticks_elapsed": tick_delta,
         }
-        # No early termination: episodes are truncated at MAX_TIMESTEPS (done=False keeps bootstrapping
-        # correct, and potential-based shaping would need Phi(terminal)=0 otherwise).
+        # No early termination: episodes are truncated at MAX_TIMESTEPS, and done=False keeps the learner
+        # bootstrapping from the last state (the factory didn't "end", we just stopped watching).
         return next_obs, reward, False, info
 
     # ------------------------------------------------------------------ reward pieces
     def _working_machines(self):
         return sum(
             1 for e in self._last_raw_entities
-            if e.get('machine_name', '') in PRODUCTION_ENTITIES and int(e.get('status', 0) or 0) == STATUS_WORKING
+            if e.get('machine_name', '') in PRODUCTION_ENTITIES and self._int(e.get('status')) == STATUS_WORKING
         )
 
     @staticmethod
@@ -633,7 +638,7 @@ class FactorioEnv:
             reward += self._add("failed_action", REWARD["failed_action"])
 
         # 2. Useful hand crafting (decaying, capped)
-        if action_idx == 2 and not action_failed:
+        if action_idx == CRAFT and not action_failed:
             crafted_name = ID_TO_ITEM.get(item_idx, "none")
             if crafted_name in USEFUL_EARLY_CRAFTS and self.successful_crafts < REWARD["craft_cap"]:
                 r = REWARD["craft_k"] / (1.0 + REWARD["craft_alpha"] * self.successful_crafts)

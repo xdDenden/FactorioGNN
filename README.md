@@ -18,6 +18,7 @@ connection can link several machines at once (a hyperedge).
 - [Research context](#research-context)
 - [How the system works](#how-the-system-works)
 - [Repository layout](#repository-layout)
+- [Security](#security)
 - [Setting up locally (Mac, Windows, Linux)](#setting-up-locally-mac-windows-linux)
 - [Setting up on Kubeflow](#setting-up-on-kubeflow)
 - [Configuration reference](#configuration-reference)
@@ -53,7 +54,8 @@ commands such as `/scan_entities`, `/char_info`, `/build`, `/mine`, `/insert_int
 The server is started either as a `factoriotools/factorio:2.0.72` **Docker container** (Mac/Windows, default) or
 as a plain **child process** of the actor (`SERVER_BACKEND = "process"`, for Kubernetes pods and Linux boxes
 without Docker). Both use the same files, flags and mods. Each actor gets its own folder
-`factorio_data/actor_<id>/` and its own ports (RCON `27015 + id`, game `34197 + id`).
+`factorio_data/actor_<id>/` and its own ports (RCON `RCON_PORT + id`, game `GAME_PORT + id`, by default
+`27015 + id` and `34197 + id`).
 
 Each episode loads a random map from `SAVES_POOL/` (50 prepared "AiPlayground" maps), resets the character with
 a small starter kit, and plays `MAX_TIMESTEPS` agent steps. With `TICKS_PER_STEP = 50`, every step is exactly
@@ -88,7 +90,8 @@ rotations that fit on the chosen cell, and so on. The same masks are applied to 
 
 ### 4. Training
 
-`train_dqn.py` is an **Ape-X / R2D2-style** setup:
+`train_dqn.py` is an **Ape-X / R2D2-style** setup (the learner's maths is in `dqn_update.py`, the replay in
+`replay.py`):
 
 - **Actors** (CPU, one process each) play episodes with epsilon-greedy exploration. Every actor has its own
   exploration floor (Ape-X), so some keep exploring while others mostly exploit. Actor 0 regularly plays a
@@ -115,8 +118,9 @@ episode next to the shaped return, and those are what experiments are compared o
 
 ### 6. Monitoring
 
-`StreamlitUpdate.py` is the control panel: start/stop training, edit every setting, watch each actor live, see
-the learner's pace and bottlenecks, and browse the metrics of past runs (`metrics_view.py`). Every run writes
+`dashboard/StreamlitUpdate.py` is the control panel: start/stop training, edit every setting, watch each actor
+live, see the learner's pace and bottlenecks, and browse the metrics of past runs (`dashboard/metrics_view.py`).
+Every run writes
 its own folder `metrics/runs/<run_id>/` (episode CSVs per actor, `learner.csv`, `run_info.json`), so a run can be
 copied to another machine as a whole.
 
@@ -134,7 +138,11 @@ copied to another machine as a whole.
 
 | Path | What it is |
 |---|---|
-| `train_dqn.py` | Entry point for training: actors, replay, learner, autosaves, metrics |
+| `train_dqn.py` | Entry point for training: the actor loop, the learner loop, start-up |
+| `replay.py` | What a replay sequence looks like: sparse packing, `SequenceBuilder`, `SequenceReplay` |
+| `dqn_update.py` | One learner step: batching, LSTM unroll, masked n-step double DQN |
+| `checkpoints.py` | Autosaves and resuming |
+| `run_metrics.py` | Dashboard files, `metrics/runs/<run_id>/`, the pod's CPU and memory |
 | `worker.py` | Cluster worker: runs actors for a learner in another pod |
 | `cluster.py` | Cluster transport: learner-side `Hub`, worker side `RemoteLink`, cluster key |
 | `Actor.py` | Starts and stops one actor's Factorio server (Docker or process) |
@@ -146,19 +154,34 @@ copied to another machine as a whole.
 | `features.py`, `parsers.py`, `mappings.py` | Raw game data → feature rows; id tables for items, machines, recipes, research |
 | `GNNtoFactorio.py` | Turns a chosen action into RCON commands |
 | `RunConfig.py` | All settings (`Config`), loaded from `user_config.json` and `FGNN_*` environment variables |
-| `StreamlitUpdate.py`, `metrics_view.py` | Dashboard and metrics browser |
-| `launcher.py` | One entry point for dashboard / training / play (also used for PyInstaller builds) |
-| `PlayFactorioWithWeights.py` | Watch a trained model play (outdated, see below) |
+| `dashboard/` | `StreamlitUpdate.py` (the dashboard) and `metrics_view.py` (metrics browser) |
+| `launcher.py` | One entry point for the dashboard and training (also used for PyInstaller builds) |
 | `rcon_bridge/` | The Factorio mod (Lua) and its Python RCON client |
 | `SAVES_POOL/` | The training and evaluation maps |
 | `server-settings.json` | Template for every actor's Factorio server settings |
 | `kubeflow/` | Scripts and a detailed runbook for Kubeflow |
 | `tools/bench_learner.py` | Benchmark of one learner update, without Factorio |
-| `graph_utils.py`, `plotting.py` | Older debugging/plotting helpers. Not fully deprecated but not tested in months(yEd export, legacy CSV plots) |
+| `tools/graph_export.py` | Exports a running server's factory as a yEd graph (GraphML with icons) |
+| `docs/` | The diagrams in this README (Graphviz sources + SVGs) and the building icons |
 
 Created at runtime (not part of the repo): `factorio_data/` (per-actor servers), `metrics/runs/`,
 `autosave*.pth` and `jimbo_dqn_weights*.pth` (checkpoints), `user_config.json` (your saved settings),
 `dashboard_state.json` and `actor_*_state.json` (live dashboard data).
+
+---
+
+## Security
+
+> [!CAUTION]
+> **With the Docker backend, every actor's Factorio server is reachable from your whole network.** Docker
+> publishes the RCON port (`27015 + id`) and the game port (`34197 + id`) on all network interfaces, and the
+> RCON password is the default one in `RunConfig.py`, which is public in this repo. Anyone on the same network
+> (a café, a university Wi-Fi, ...) can connect to RCON and control those servers while training runs.
+> Only run it on a network you trust or behind a firewall that blocks those ports, and set your own
+> `RCON_PASSWORD` in the dashboard's *Startup Parameters*.
+
+The `process` backend (Kubeflow, Linux without Docker) listens on `127.0.0.1` only, and the cluster port is
+protected by the cluster key, see [Things worth knowing on Kubeflow](#things-worth-knowing-on-kubeflow).
 
 ---
 
@@ -220,13 +243,14 @@ and may time out):
 docker pull factoriotools/factorio:2.0.72
 ```
 
-Each actor starts a container called `factorio_actor_<id>` and maps RCON to host port `27015 + id` and the game
-port to `34197 + id` (UDP). Make sure those ports are free.
+Each actor starts a container called `factorio_actor_<id>` and maps RCON to host port `RCON_PORT + id` and the
+game port to `GAME_PORT + id` (UDP), by default `27015 + id` and `34197 + id`. Make sure those ports are free,
+and read [Security](#security) first.
 
 ### 4. Start the dashboard 
 
 ```bash
-streamlit run StreamlitUpdate.py
+streamlit run dashboard/StreamlitUpdate.py
 ```
 We do recommend using the launcher.py as its easier and more convenient but not using the dashboard or the launcher is still possible.
  `python launcher.py` opens at <http://localhost:8501>.
@@ -264,7 +288,7 @@ Good signs: `Server is ONLINE and responding`, then `Episode N done` lines.
 | `metrics/runs/<run_id>/` | `episodes_actor_<i>.csv`, `eval_actor_0.csv`, `learner.csv`, `run_info.json` |
 | `autosave.pth` | newest full checkpoint (with replay buffer) |
 | `autosave_u<updates>_<time>.pth` | rolling small checkpoints (`NUM_AUTOSAVES`) |
-| `jimbo_dqn_weights.pth` (+ rolling copies) | policy weights, e.g. for the play mode |
+| `jimbo_dqn_weights.pth` (+ rolling copies) | policy weights only |
 
 ### Linux without Docker
 
@@ -283,15 +307,12 @@ FGNN_SERVER_BACKEND=process ~/venvs/factoriognn/bin/python train_dqn.py
 In this mode RCON and the game port listen on `127.0.0.1` only, and on Linux a server is ended automatically if
 its actor process dies.
 
-### Watching a trained model (outdated)
-
-`PlayFactorioWithWeights.py` (or *Play* in the dashboard) loads `jimbo_dqn_weights.pth` and plays maps in an
-endless loop. It hasn't kept up with the latest training changes, so treat it as a rough preview.
-
 ### Remote viewing
 
 The dashboard's sidebar can open an **ngrok** tunnel so you can watch a run from elsewhere. Be careful: whoever
-has that link can also start/stop training and change settings @hussarrar.
+has that link and the login can also start/stop training and change settings @hussarrar. The tunnel always asks
+for a login: user `jimbo` and a fresh random password for every tunnel, shown in the sidebar of the dashboard
+that started it. Needs ngrok v3 (`ngrok version`).
 
 ---
 
@@ -497,6 +518,7 @@ The ones you'll touch most:
 | Setting | Meaning |
 |---|---|
 | `NUM_ACTORS`, `NUM_EPISODES` | actors on this machine and episodes each (one-machine mode) |
+| `RCON_PORT`, `GAME_PORT`, `RCON_PASSWORD` | base ports of the actors' servers (actor i uses base + i), RCON password |
 | `MAX_TIMESTEPS`, `TICKS_PER_STEP` | steps per episode, game ticks per step |
 | `SERVER_BACKEND`, `FACTORIO_BINARY` | `docker` or `process`, and where the headless binary is |
 | `LR`, `GAMMA`, `BATCH_SIZE`, `BUFFER_SIZE`, `TARGET_UPDATE` | the usual DQN knobs |
@@ -504,6 +526,7 @@ The ones you'll touch most:
 | `EPSILON_*`, `PER_ACTOR_EPSILON` | exploration schedule and per-actor floors |
 | `MAX_REPLAY_RATIO` | max trained steps per new actor step (0 = no cap) |
 | `EVAL_EVERY_EPISODES`, `EVAL_HOLDOUT_MAPS` | greedy evaluation cadence and held-out maps |
+| `AUTOSAVE_INTERVAL_SEC`, `NUM_AUTOSAVES` | how often the learner saves, and how many rolling checkpoints are kept |
 | `CLUSTER_MODE`, `RUN_TOTAL_EPISODES`, `LEARNER_ADDRESS`, `WORKER_ACTORS` | cluster mode |
 
 ---

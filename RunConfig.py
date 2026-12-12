@@ -1,27 +1,40 @@
+"""
+Every setting of a run, in one dataclass. Where a value comes from, last one wins:
+
+    1. the defaults below
+    2. user_config.json      (written by the dashboard's "Startup Parameters" tab)
+    3. FGNN_<FIELD>=value    environment variables (pods, jobs, one-off tests: FGNN_NUM_ACTORS=2 python train_dqn.py)
+
+Config() reads 2 and 3 every time it's created, so a new Config always reflects the files as they are now.
+In cluster mode the workers take the learner's values for everything except cluster.LOCAL_FIELDS.
+"""
 import os
 import json
 from dataclasses import dataclass, asdict, fields
 
 CONFIG_FILE = "user_config.json"
 
+
 @dataclass
 class Config:
-    # RCON Settings
-    # Port is now a base setting since each agent does base port +1
+    # RCON: how Python talks to each actor's Factorio server. Actor i uses RCON_PORT + i and GAME_PORT + i.
+    # The password is in the public repo, so the servers must never be reachable from outside your machine
+    # (see "Security" in the README: Docker publishes these ports on all interfaces right now)
     RCON_HOST: str = "localhost"
     RCON_PORT: int = 27015
+    GAME_PORT: int = 34197
     RCON_PASSWORD: str = "eenie7Uphohpaim"
 
-    # RL / Training Settings
-    MAX_TIMESTEPS: int = 2000
-    Random_Seed: int = 67
-    GAMMA: float = 0.99  # Discount factor for future rewards
-    LR: float = 1e-4  # Learning rate for the optimizer
-    BATCH_SIZE: int = 128  # Trained steps per update (= BATCH_SIZE // SEQ_LEN sequences per batch)
-    BUFFER_SIZE: int = 50000  # Replay capacity in trained steps (= BUFFER_SIZE // SEQ_LEN sequences)
-    EPSILON_START: float = 1.0  # Initial value of epsilon for epsilon-greedy policy
-    EPSILON_END: float = 0.05  # Minimum epsilon (only used when PER_ACTOR_EPSILON is False)
-    EPSILON_DECAY: int = 50000  # Steps (per actor) to decay from EPSILON_START down to the actor's floor
+    # RL / training
+    MAX_TIMESTEPS: int = 2000  # agent steps per episode
+    Random_Seed: int = 67  # NOT used yet: nothing is seeded, so two runs with the same settings still differ
+    GAMMA: float = 0.99  # discount factor for future rewards
+    LR: float = 1e-4  # Adam learning rate
+    BATCH_SIZE: int = 128  # trained steps per update (= BATCH_SIZE // SEQ_LEN sequences per batch)
+    BUFFER_SIZE: int = 50000  # replay capacity in trained steps (= BUFFER_SIZE // SEQ_LEN sequences)
+    EPSILON_START: float = 1.0  # epsilon at the start of the decay
+    EPSILON_END: float = 0.05  # final epsilon (only used when PER_ACTOR_EPSILON is False)
+    EPSILON_DECAY: int = 50000  # steps (per actor) to decay from EPSILON_START down to the actor's floor
 
     # Per-actor exploration (Ape-X): actor i's floor is EPSILON_BASE ** (1 + EPSILON_ALPHA * i / (N - 1)),
     # e.g. 6 actors -> 0.40, 0.11, 0.03, 0.009, 0.002, 0.0007. Some actors always explore, others exploit.
@@ -34,20 +47,21 @@ class Config:
     BURN_IN: int = 10  # steps replayed before them only to warm up the LSTM state (no gradient)
     N_STEP: int = 5  # n-step returns: reward of the next N_STEP steps before bootstrapping
 
-    # Greedy evaluation (clean learning curve without exploration noise)
+    # Greedy evaluation (a clean learning curve without exploration noise)
     EVAL_EVERY_EPISODES: int = 10  # actor 0 plays one epsilon=0 episode every N training episodes (0 = off)
     EVAL_HOLDOUT_MAPS: int = 3  # maps from SAVES_POOL reserved for evaluation only (when evaluation is on)
-    TARGET_UPDATE: int = 200  # Frequency of target network updates (in gradient steps)
-    MAX_REPLAY_RATIO: float = 8.0  # Max trained steps per new actor step; the learner waits beyond it (0 = no cap)
-    EMPTY_CACHE_EVERY: int = 100  # Release PyTorch's cached-but-unused GPU memory every N updates (0 = never)
-    NUM_EPISODES: int = 100  # Total number of episodes to train the model
-    NUM_AUTOSAVES: int = 2 # Rolling cache of autosaves
-    NUM_WEIGHTAUTOSAVE: int = 2 #Rolling cache of the weights autosaves
+    TARGET_UPDATE: int = 200  # gradient steps between target-net updates (also when the actors get new weights)
+    MAX_REPLAY_RATIO: float = 8.0  # max trained steps per new actor step; the learner waits beyond it (0 = no cap)
+    EMPTY_CACHE_EVERY: int = 100  # release PyTorch's cached-but-unused GPU memory every N updates (0 = never)
+    NUM_EPISODES: int = 100  # episodes PER ACTOR (one-machine mode; the cluster uses RUN_TOTAL_EPISODES)
+    NUM_AUTOSAVES: int = 2  # rolling checkpoints kept (autosave_u*.pth)
+    NUM_WEIGHTAUTOSAVE: int = 2  # rolling weight files kept (jimbo_dqn_weights_u*.pth)
+    AUTOSAVE_INTERVAL_SEC: float = 1800.0  # seconds between autosaves (plus one when training stops)
 
-    # Distributed / Multiprocessing Settings
+    # Actors on this machine and how they talk to the learner
     NUM_ACTORS: int = 6
-    CHUNK_SIZE: int = 32
-    SYNC_INTERVAL: int = 128
+    CHUNK_SIZE: int = 32  # trained steps an actor collects before it sends them off
+    SYNC_INTERVAL: int = 128  # actor steps between pulling the learner's newest weights
 
     # Cluster: one learner (GPU pod) + worker notebooks (CPU pods) that join and leave, see cluster.py, worker.py
     # and kubeflow/README.md. Off = everything on one machine, as on the Mac and Windows
@@ -62,13 +76,14 @@ class Config:
 
     # Environment timing / experiment bookkeeping
     TICKS_PER_STEP: int = 50  # 0 = game runs freely (measure first); >0 = exactly N game ticks per agent step
-    EXPERIMENT_NAME: str = "dual_hypergraph"  # written into metrics/episodes_actor_*.csv to tell runs apart
+    EXPERIMENT_NAME: str = "dual_hypergraph"  # written into every metrics row to tell runs apart
 
     @property
     def MIN_BUFFER_SIZE(self) -> int:
+        """Trained steps in the replay before the first update (not a field: follows BATCH_SIZE)."""
         return self.BATCH_SIZE * 5
 
-    # Model Settings
+    # Model
     HIDDEN_DIM: int = 256
     LSTM_HIDDEN_DIM: int = 256
 
@@ -79,24 +94,21 @@ class Config:
     FACTORIO_BINARY: str = "~/factorio/bin/x64/factorio"
     FACTORIO_BIND_ADDRESS: str = "127.0.0.1"  # "process": RCON/game port only reachable from inside the pod
 
-    # Docker & File Paths
-    CONTAINER_NAME: str = "factorio"  # Name of the Factorio Docker container
-    SAVE_FOLDER: str = os.path.join(".", "factorio_data", "saves")  # Path to the saves folder on host
-    SAVES_POOL: str = "./SAVES_POOL"  # Path to the saves we use to test the AI
+    # Files
+    SAVES_POOL: str = "./SAVES_POOL"  # the maps; one is picked per episode
     AUTOSAVE_PATH: str = "autosave.pth"
     WEIGHTS_PATH: str = "jimbo_dqn_weights.pth"
-    STATE_FILE: str = "dashboard_state.json"
+    STATE_FILE: str = "dashboard_state.json"  # the learner's live status for the dashboard
 
-    # Dashboard / UI Settings
-    UPDATE_INTERVAL_SEC: float = 5.0  # Update the dashboard JSON every 5 seconds
-    LEARNER_LOG_SEC: float = 30.0  # One row in metrics/runs/<run>/learner.csv (UTD ratio, time per update)
+    # Dashboard
+    UPDATE_INTERVAL_SEC: float = 5.0  # how often the learner rewrites STATE_FILE (and the dashboard refreshes)
+    LEARNER_LOG_SEC: float = 30.0  # one row in metrics/runs/<run>/learner.csv (UTD ratio, time per update)
 
     # Debugging
-    VERBOSE: bool = False  # Set to False to silence per-step prints
-    SAVE_GRAPHS: bool = False  # If True, saves GraphML every step (very slow)
+    VERBOSE: bool = False  # True prints every action and the game's answer (a lot of output)
 
     def __post_init__(self):
-        """Automatically load saved user parameters on initialization."""
+        """Every new Config picks up user_config.json and the FGNN_* variables as they are right now."""
         self.load()
         self.apply_env_overrides()
 
@@ -127,14 +139,13 @@ class Config:
             setattr(self, f.name, value)
 
     def load(self, filepath: str = CONFIG_FILE):
+        """Values from user_config.json, converted to each field's type. Unknown keys (old settings) are ignored."""
         if os.path.exists(filepath):
             try:
                 with open(filepath, "r") as f:
                     data = json.load(f)
 
-                # Build a map of {field_name: field_type} from the dataclass definition
                 field_types = {f.name: f.type for f in fields(self)}
-
                 for key, value in data.items():
                     if key in field_types:
                         target_type = field_types[key]
@@ -148,7 +159,7 @@ class Config:
                 print(f"[RunConfig] Warning: Could not load {filepath}: {e}")
 
     def save(self, filepath: str = CONFIG_FILE):
-        """Save current configuration to JSON for next startup."""
+        """Writes the current values to user_config.json for the next start."""
         try:
             with open(filepath, "w") as f:
                 json.dump(asdict(self), f, indent=4)

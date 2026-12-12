@@ -1,5 +1,39 @@
-﻿from typing import Dict, List, Set, Union, Any
+"""
+Id tables shared by everything: Python, the network and the Lua mod all have to agree on these numbers.
 
+    STATUS_MAP         Factorio's defines.entity_status value -> our one-hot index
+    MACHINE_NAME_MAP   building name -> one-hot index (node feature "machine type")
+    MINING_TARGET_MAP  ore name -> one-hot index
+    RECIPE_MAP         recipe name -> one-hot index
+    ITEM_MAP           item name -> id. Also the id the RCON commands use (/give, /craft, /build, ...), so it
+                       must match item_list in rcon_bridge/control.lua (ids 0..50 do, see the note at "pump")
+    ACTION_MAP         the 8 actions of the action head
+    RESEARCH_*         what each technology unlocks (for the craft masks)
+
+Index 0 of STATUS/MINING_TARGET/RECIPE doubles as "not reported / none / unknown". FactorioHGNN puts nodes
+without that field there, so no real category has to be the stand-in (that used to be the LAST index, which is
+a real value: not_plugged_in, crude-oil, chemical-science-pack).
+
+Plus the size of the agent's view, so "17" lives in exactly one place.
+"""
+from typing import Dict, List, Set, Union, Any
+
+# ------------------------------------------------------------------ the agent's view
+# Every positional action targets one cell of a GRID x GRID window centred on the player (VIEW_RADIUS tiles to
+# each side). features.compute_bounds builds that window, the masks and the map head use the same grid.
+VIEW_RADIUS = 8
+GRID = 2 * VIEW_RADIUS + 1   # 17
+GRID_CELLS = GRID * GRID     # 289 cells = outputs of the map head
+
+
+def cell_to_norm(map_idx):
+    """Map-head cell -> (x_norm, y_norm) in [-1, 1] (row-major, row = y). FactorioEnv.step turns it back into a tile."""
+    y_grid, x_grid = map_idx // GRID, map_idx % GRID
+    return -1.0 + (x_grid / (GRID - 1)) * 2.0, -1.0 + (y_grid / (GRID - 1)) * 2.0
+
+
+# ------------------------------------------------------------------ one-hot tables
+# Index 0 = no status reported (belts, poles, pipes, ... and the player)
 STATUS_MAP: Dict[int, int] = {
     1: 1,   # working
     2: 2,   # normal
@@ -17,7 +51,7 @@ STATUS_MAP: Dict[int, int] = {
     19: 14,  #no_recipe
     14: 15,  #low_power
     5: 16    #not_plugged_in_electric_network
-# Unknown -> default to 2 (normal)
+    # a status that isn't listed here maps to 2 (normal), see features.map_status
 }
 
 MACHINE_NAME_MAP: Dict[str, int] = {
@@ -55,6 +89,7 @@ MACHINE_NAME_MAP: Dict[str, int] = {
     "pump": 31
 }
 
+# Index 0 = not mining anything / an ore we don't know
 MINING_TARGET_MAP: Dict[str, int] = {
     "stone": 1,
     "iron-ore": 2,
@@ -63,6 +98,7 @@ MINING_TARGET_MAP: Dict[str, int] = {
     "crude-oil": 5
 }
 
+# Index 0 = no recipe set / no recipe at all. 31..36 are unused (gaps are fine, the one-hot is just sized by the max)
 RECIPE_MAP: Dict[str, int] = {
     "none": 0,
     "storage-tank": 1,
@@ -111,6 +147,7 @@ RECIPE_MAP: Dict[str, int] = {
     "logistic-science-pack": 50,
     "chemical-science-pack": 51
 }
+# Also the ids of the RCON commands, see the module docstring
 ITEM_MAP: Dict[str, int] = {
     "none": 0,
     "storage-tank": 1,
@@ -163,9 +200,12 @@ ITEM_MAP: Dict[str, int] = {
     "iron-ore": 48,
     "copper-ore": 49,
     "stone-brick": 50,
+    # control.lua has "basic-oil-processing" at 51, not "pump". Harmless for now (the agent never gets a pump, and
+    # rcon_bridge.placeable treats unknown buildings as "fits nowhere"), but keep it in mind before adding oil
     "pump": 51
 }
 
+# Machines /insert_into and /take can target (the masks only offer these cells)
 INSERT_MAP: Dict[str, int] = {
     "burner-inserter": 0,
     "boiler": 1,
@@ -179,7 +219,6 @@ INSERT_MAP: Dict[str, int] = {
     "lab": 9
 }
 ACTION_MAP = {
-    #"none": 0,
     "moveto": 0,
     "mine": 1,
     "craft": 2,
@@ -192,7 +231,17 @@ ACTION_MAP = {
     "wait": 7
 }
 
-# Map technology internal names to a unique integer ID
+# Action ids by name, so code reads `if act == BUILD` instead of `if act == 3`
+MOVETO, MINE, CRAFT, BUILD, INSERT_INTO, TAKE, CHANGE_RECIPE, WAIT = (
+    ACTION_MAP[a] for a in ("moveto", "mine", "craft", "build", "insert_into", "take", "change_recipe", "wait"))
+
+# Which Q-heads an action uses: the item head only for actions that take an item, the rotation head only for
+# build, the map head for everything with a target cell (craft and wait have none)
+ITEM_ACTIONS = (CRAFT, BUILD, INSERT_INTO, CHANGE_RECIPE)
+NO_MAP_ACTIONS = (CRAFT, WAIT)
+
+# ------------------------------------------------------------------ research
+# Technology name -> id (only used to look up RESEARCH_UNLOCKS)
 RESEARCH_MAP: Dict[str, int] = {
     "base": 0,  # Base game items available from start (including "steam-power", "electronics", "automation-science-pack")
     "automation": 1,
@@ -226,7 +275,7 @@ RESEARCH_MAP: Dict[str, int] = {
     "steel-axe": 29
 }
 
-# Map the integer ID to the list of items/buildings it unlocks
+# Technology id -> the items/buildings it unlocks. Our scope (red circuits) only ever needs the first few ^^
 RESEARCH_UNLOCKS: Dict[int, List[str]] = {
     # Base items (Assumes "steam-power", "electronics", "automation-science-pack" are unlocked)
     0: [
@@ -347,11 +396,7 @@ def get_available_items(unlocked_research: Union[Dict[str, bool], List[Dict[str,
     return list(available_items)
 
 
-
-
-
-# REVERSE MAPPINGS (For Jimbo/Logging)
-# These allow O(1) lookup from ID -> Name without searching
+# ------------------------------------------------------------------ reverse lookups (id -> name, for logs and rewards)
 ID_TO_ACTION = {v: k for k, v in ACTION_MAP.items()}
 ID_TO_ITEM = {v: k for k, v in ITEM_MAP.items()}
 ID_TO_RECIPE = {v: k for k, v in RECIPE_MAP.items()}

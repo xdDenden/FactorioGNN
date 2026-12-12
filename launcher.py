@@ -1,50 +1,45 @@
-import sys
-import os
+"""
+One entry point for both ways of running the project:
+
+    python launcher.py                  # the dashboard (Streamlit on port 8501)
+    python launcher.py --mode train     # training without the dashboard (what the dashboard's Start runs)
+
+Also the entry point of a PyInstaller build, which is why the dashboard is found via resolve_path.
+"""
 import argparse
 import multiprocessing
+import os
+import sys
 
 
 def resolve_path(relative_path: str) -> str:
-    """Finds bundled files inside PyInstaller's _MEIPASS or local directory."""
-    base_path = getattr(sys, "_MEIPASS", os.path.abspath("."))
+    """A bundled file: inside PyInstaller's _MEIPASS when frozen, else relative to this file."""
+    base_path = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base_path, relative_path)
 
 
 def main():
-    # Crucial for PyTorch multiprocessing ('spawn') inside a frozen PyInstaller binary
+    # Needed for torch's 'spawn' actor processes inside a frozen PyInstaller binary
     multiprocessing.freeze_support()
 
     parser = argparse.ArgumentParser(description="Factorio RL Unified Launcher")
     parser.add_argument(
         "--mode",
-        choices=["ui", "train", "play"],
+        choices=["ui", "train"],
         default="ui",
-        help="Execution mode: 'ui' launches Streamlit, 'train' runs train_dqn, 'play' runs inference."
-    )
-    parser.add_argument(
-        "--weights",
-        type=str,
-        default=None,
-        help="Path to .pth weights file when running in 'play' mode."
+        help="'ui' starts the Streamlit dashboard, 'train' runs train_dqn.",
     )
     args, _ = parser.parse_known_args()
 
     if args.mode == "train":
         import train_dqn
         train_dqn.main()
-
-    elif args.mode == "play":
-        import PlayFactorioWithWeights
-        PlayFactorioWithWeights.play(weights_path=args.weights)
-
     else:
-        # Default mode: Start the Streamlit Dashboard Server
         from streamlit.web import cli as stcli
-        script_path = resolve_path("StreamlitUpdate.py")
         sys.argv = [
             "streamlit",
             "run",
-            script_path,
+            resolve_path(os.path.join("dashboard", "StreamlitUpdate.py")),
             "--global.developmentMode=false",
             "--server.port=8501",
             "--server.headless=false",

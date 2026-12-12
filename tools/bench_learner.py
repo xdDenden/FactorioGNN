@@ -1,6 +1,5 @@
 """
-Completely Claude generated!!
-Not my own work!!!
+(Written entirely by Claude, not by me!)
 Learner speed benchmark: times one gradient update part by part, without Factorio or actors.
 
     python tools/bench_learner.py                       # synthetic replay, small + large factory
@@ -14,7 +13,8 @@ import argparse, os, platform, random, sys, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import numpy as np
 import torch
-import train_dqn as T
+import dqn_update as T
+import replay as R
 from FactorioHGNN import FactorioHGNN, FEATURE_DIM
 from RunConfig import Config
 from mappings import ID_TO_ITEM
@@ -49,14 +49,14 @@ def synthetic_seqs(count, nodes, edges, cfg, rng):
             isp = {(3, int(i)): rng.random(289) < 0.2 for i in rng.choice(N_ITEMS, 12, replace=False)}
             isp.update({(4, int(i)): rng.random(289) < 0.05 for i in rng.choice(N_ITEMS, 8, replace=False)})
             irot = {int(i): rng.random((4, 289)) < 0.2 for i in list(k[1] for k in isp if k[0] == 3)[:4]}
-            st_nodes.append(T.pack_sparse(x.half()))
-            st_H.append(T.pack_H(H))
-            st_masks.append(T.pack_masks((am, im, sm, isp, irot)))
+            st_nodes.append(R.pack_sparse(x.half()))
+            st_H.append(R.pack_H(H))
+            st_masks.append(R.pack_masks((am, im, sm, isp, irot)))
         acts = []
         for _ in range(L):
             a = int(rng.integers(0, 8))
             acts.append((a, int(rng.integers(0, N_ITEMS)), int(rng.integers(0, 4)), int(rng.integers(0, 289))))
-        out.append({"v": T.SEQ_FORMAT_VERSION, "nodes": st_nodes, "H": st_H, "masks": st_masks,
+        out.append({"v": R.SEQ_FORMAT_VERSION, "nodes": st_nodes, "H": st_H, "masks": st_masks,
                     "actions": torch.tensor(acts), "rewards": torch.rand(L) * 0.1,
                     "h0": torch.zeros(1, cfg.LSTM_HIDDEN_DIM), "c0": torch.zeros(1, cfg.LSTM_HIDDEN_DIM),
                     "burn_in": cfg.BURN_IN, "train_len": cfg.SEQ_LEN})
@@ -107,7 +107,7 @@ def main():
 
     if args.replay:
         buf = list(torch.load(args.replay, weights_only=False)["memory"])
-        buf = [s for s in buf if isinstance(s, dict) and s.get("v") == T.SEQ_FORMAT_VERSION]
+        buf = [s for s in buf if isinstance(s, dict) and s.get("v") == R.SEQ_FORMAT_VERSION]
         cases = [(f"replay {os.path.basename(args.replay)} ({len(buf)} sequences)", buf)]
     else:
         cases = [("small factory (40 nodes x 80 hyperedges)", synthetic_seqs(24, 40, 80, cfg, rng)),

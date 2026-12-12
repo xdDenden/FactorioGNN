@@ -1,30 +1,32 @@
+"""
+Jimbo's network, and how a factory becomes its input.
+
+    entities --preprocess_features_for_gnn--> node features [N, FEATURE_DIM]
+    entities --create_*_hypergraph-->          incidence matrices [N, hyperedges] (grid + functional, stacked)
+    FactorioHGNN: 2 hypergraph convolutions -> attention pooling -> LSTM cell -> four Q-heads, one after another:
+        action (8) -> item (52, conditioned on the action) -> rotation (4) + cell (289, both conditioned on both)
+"""
 import math
-import matplotlib.pyplot as plt
+from typing import List, Dict, Any, Optional
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import List, Dict, Any, Optional, Tuple
 
-# Import mappings to get category sizes
-from mappings import (
-    MACHINE_NAME_MAP,
-    STATUS_MAP,
-    MINING_TARGET_MAP,
-    RECIPE_MAP,
-    ITEM_MAP, ACTION_MAP
-)
+from mappings import MACHINE_NAME_MAP, STATUS_MAP, MINING_TARGET_MAP, RECIPE_MAP, ITEM_MAP, ACTION_MAP, GRID_CELLS
 
-# Category Size Definitions
+# Size of each one-hot block (index 0 of each means "none / not reported", see mappings.py)
 N_MACHINE_TYPES = max(MACHINE_NAME_MAP.values()) + 1
 N_STATUS_TYPES = max(STATUS_MAP.values()) + 1
 N_MINING_TARGETS = max(MINING_TARGET_MAP.values()) + 1
 N_RECIPES = max(RECIPE_MAP.values()) + 1
 N_ITEM_TYPES = max(ITEM_MAP.values()) + 1
 N_ACTIONS = max(ACTION_MAP.values()) + 1
-N_ROTATIONS = 4 + 1
+N_ROTATIONS = 4 + 1  # 0 = no rotation reported, 1..4 = the four directions
 
-# Feature Dimension
-# x, y, energy, is_crafting, log products_finished, log fuel, log input, log output
+# Per node: 8 continuous values, then the one-hot blocks in this order (172 in total). The player node uses the
+# item block for its inventory; buildings leave it empty.
+# continuous: x, y, energy, is_crafting, log products_finished, log fuel, log input, log output
 N_CONTINUOUS_FEATURES = 8
 FEATURE_DIM = (
         N_CONTINUOUS_FEATURES +
@@ -39,13 +41,12 @@ FEATURE_DIM = (
 
 def create_grid_hypergraph(entities: List[Any], grid_size: int = 4) -> torch.Tensor:
     """
-    Creates a hypergraph incidence matrix based on a spatial grid.
-    Returns H: (num_nodes, num_hyperedges)
+    Spatial hypergraph: one hyperedge per grid_size x grid_size square, containing every node in it.
+    Returns H: (num_nodes, num_hyperedges). Entities may be dicts or objects with .x/.y.
     """
     grid: Dict[tuple, list] = {}
 
     for i, e in enumerate(entities):
-        # Ensure we access attributes correctly whether entity is dict or object
         x = e.x if hasattr(e, 'x') else e.get('x', 0)
         y = e.y if hasattr(e, 'y') else e.get('y', 0)
 
@@ -76,7 +77,9 @@ def create_functional_hypergraph(raw_entities: List[Dict[str, Any]],
                                  edges: List[Dict[str, Any]],
                                  total_nodes: int) -> torch.Tensor:
     """
-    Creates an incidence matrix H based on functional connections using raw world coordinates.
+    Functional hypergraph: one hyperedge per connection Edging.py found (belt/inserter/pipe/power...), containing
+    its two ends. Ends are matched to nodes by world position (raw_entities are nodes 0..len-1).
+    Returns H: (total_nodes, max(1, number of edges)).
     """
     num_edges = len(edges)
     H = torch.zeros((total_nodes, max(1, num_edges)))
@@ -84,15 +87,12 @@ def create_functional_hypergraph(raw_entities: List[Dict[str, Any]],
     if num_edges == 0:
         return H
 
-    # 1. Build Coordinate Mapping from raw entities: (round(x, 1), round(y, 1)) -> Node Index
-    # Note: raw_entities are indices 0 .. len(raw_entities)-1 in node_features
     coord_to_idx = {}
     for i, ent in enumerate(raw_entities):
         x = ent.get('x') if isinstance(ent, dict) else getattr(ent, 'x', 0)
         y = ent.get('y') if isinstance(ent, dict) else getattr(ent, 'y', 0)
         coord_to_idx[(round(float(x), 1), round(float(y), 1))] = i
 
-    # 2. Populate Incidence Matrix
     for i, edge in enumerate(edges):
         src_key = (round(float(edge['from_x']), 1), round(float(edge['from_y']), 1))
         dst_key = (round(float(edge['to_x']), 1), round(float(edge['to_y']), 1))
@@ -110,8 +110,9 @@ def create_functional_hypergraph(raw_entities: List[Dict[str, Any]],
 def preprocess_features_for_gnn(feature_list: List[Dict[str, Any]],
                                 player_info: Optional[Dict[str, Any]] = None) -> torch.Tensor:
     """
-    Transforms feature dicts into a 2D tensor.
-    Implements Point 3: Better defaults and scaling.
+    Feature dicts (features.transform_entities) -> node feature tensor [N (+1 player node), FEATURE_DIM].
+    Counts are log10(1 + n), so "3 vs 0 coal" matters as much as "300 vs 30". A value the game didn't report
+    goes into slot 0 of its block ("none"), never into a real category.
     """
     num_entities = len(feature_list)
     total_nodes = num_entities + (1 if player_info else 0)
@@ -123,57 +124,41 @@ def preprocess_features_for_gnn(feature_list: List[Dict[str, Any]],
         output_tensor[i, 1] = features.get('y') or 0.0
         output_tensor[i, 2] = float(features.get('energy') or 0.0)
         output_tensor[i, 3] = float(features.get('is_crafting') or 0.0)
-        # Point 3: Changed to Log10 for better scaling
         output_tensor[i, 4] = math.log10(1.0 + float(features.get('products_finished') or 0.0))
         # Machine contents: without these the agent cannot tell an empty furnace from a full one
         output_tensor[i, 5] = math.log10(1.0 + float(features.get('fuel_count') or 0.0))
         output_tensor[i, 6] = math.log10(1.0 + float(features.get('input_count') or 0.0))
         output_tensor[i, 7] = math.log10(1.0 + float(features.get('output_count') or 0.0))
 
-        # One-Hot Encoding - Point 3: Use last index as default "N/A"
+        # One-hot blocks. "Not reported" (None) is slot 0. It used to be the LAST slot of each block, which is a
+        # real category there (status 16 = not_plugged_in, mining 5 = crude-oil, recipe 51 = chemical-science-pack),
+        # so e.g. every machine without a recipe looked like it was making chemical science >_<
         current_idx = N_CONTINUOUS_FEATURES
 
-        # Machine
-        machine_val = features.get('machine', N_MACHINE_TYPES - 1)
-        output_tensor[i, current_idx + machine_val] = 1.0
+        output_tensor[i, current_idx + (features.get('machine') or 0)] = 1.0
         current_idx += N_MACHINE_TYPES
 
-        # Status
-        status_val = features.get('status')
-        if status_val is None:
-            status_val = N_STATUS_TYPES - 1
-        output_tensor[i, current_idx + status_val] = 1.0
+        output_tensor[i, current_idx + (features.get('status') or 0)] = 1.0
         current_idx += N_STATUS_TYPES
-        # Mining Target
-        mining_val = features.get('mining_target')
-        if mining_val is None:
-            mining_val = N_MINING_TARGETS - 1
-        output_tensor[i, current_idx + mining_val] = 1.0
+
+        output_tensor[i, current_idx + (features.get('mining_target') or 0)] = 1.0
         current_idx += N_MINING_TARGETS
-        # Recipe
-        recipe_val = features.get('recipe')
-        if recipe_val is None:
-            recipe_val = N_RECIPES - 1
 
-
-        output_tensor[i, current_idx + recipe_val] = 1.0
-
+        output_tensor[i, current_idx + (features.get('recipe') or 0)] = 1.0
         current_idx += N_RECIPES
 
-        # Items (skipped for machines)
-        current_idx += N_ITEM_TYPES
+        current_idx += N_ITEM_TYPES  # the item block is the player's inventory, empty for buildings
 
-        # Rotation
         rotation_val = features.get('rotation')
         rot_idx = (rotation_val + 1) if rotation_val is not None else 0
         output_tensor[i, current_idx + rot_idx] = 1.0
-    # Player Node - Explicitly Inserted
+
+    # The player is the last node: position + inventory (log counts in the item block), nothing else
     if player_info:
         p_idx = num_entities
         output_tensor[p_idx, 0] = player_info.get('x', 0.0)
         output_tensor[p_idx, 1] = player_info.get('y', 0.0)
 
-        # Calculate start index for Items
         item_start_idx = (N_CONTINUOUS_FEATURES +
                           N_MACHINE_TYPES +
                           N_STATUS_TYPES +
@@ -183,7 +168,6 @@ def preprocess_features_for_gnn(feature_list: List[Dict[str, Any]],
         inventory = player_info.get('inventory', {})
         for item_id, count in inventory.items():
             if 0 < item_id < N_ITEM_TYPES:
-                # Log scale inventory too for consistency
                 output_tensor[p_idx, item_start_idx + item_id] = math.log10(1.0 + float(count))
 
     return output_tensor
@@ -191,8 +175,8 @@ def preprocess_features_for_gnn(feature_list: List[Dict[str, Any]],
 
 class HypergraphConv(nn.Module):
     """
-    Hypergraph convolution layer using O(N*E) elementwise degree normalization
-    instead of dense diagonal matrix multiplications.
+    Hypergraph convolution: every node gets the average of its hyperedges, each hyperedge being the average of its
+    nodes (degree-normalised, done elementwise instead of with dense diagonal matrices).
 
     out = (average over the node's hyperedges) @ weight + x @ self_weight
 
@@ -214,8 +198,7 @@ class HypergraphConv(nn.Module):
         return self._aggregate(x, H) + x @ self.self_weight
 
     def _aggregate(self, x, H):
-        if H.dim() == 2:
-            # Single instance case
+        if H.dim() == 2:  # one graph
             N, E = H.shape
             if E == 0 or N == 0:
                 return torch.zeros((N, self.out_features), device=x.device)
@@ -229,7 +212,7 @@ class HypergraphConv(nn.Module):
             A = H_norm @ H.transpose(0, 1)  # (N, N)
             return A @ (x @ self.weight)
 
-        elif H.dim() == 3:
+        elif H.dim() == 3:  # a padded batch of graphs
             B, N, E = H.shape
             if E == 0 or N == 0:
                 return torch.zeros((B, N, self.out_features), device=x.device)
@@ -247,8 +230,8 @@ class HypergraphConv(nn.Module):
             raise ValueError("Incidence matrix H must be 2D or 3D.")
 
 
-# (Rest of FactorioHGNN class remains largely the same, logic is inside Convolution)
 class GlobalAttention(nn.Module):
+    """Attention pooling: one vector per graph, a learned weighted sum over its nodes (padding masked out)."""
     def __init__(self, in_features):
         super(GlobalAttention, self).__init__()
         self.attn_gate = nn.Linear(in_features, in_features)
@@ -277,6 +260,10 @@ class GlobalAttention(nn.Module):
 
 
 class FactorioHGNN(nn.Module):
+    """
+    Graph encoder + LSTM + autoregressive Q-heads. Each head after the first gets embeddings of the earlier
+    choices (cond_dim each), so "which cell" can depend on "build an inserter" vs "build a drill".
+    """
     def __init__(self,
                  in_features: int = FEATURE_DIM,
                  hidden_dim: int = 256,
@@ -317,10 +304,11 @@ class FactorioHGNN(nn.Module):
         )
         self.heatmap_head = nn.Sequential(
             nn.Linear(lstm_hidden_dim + 2 * cond_dim, lstm_hidden_dim), nn.ReLU(),
-            nn.Linear(lstm_hidden_dim, 17 * 17)
+            nn.Linear(lstm_hidden_dim, GRID_CELLS)
         )
 
     def encode(self, x, H, hidden_state=None, mask=None):
+        """One step: graph -> pooled vector -> LSTM. Returns (h, (h, c)); a missing hidden state starts at zero."""
         batch_size = x.shape[0] if x.dim() == 3 else 1
         device = x.device
 
@@ -368,6 +356,7 @@ class FactorioHGNN(nn.Module):
         return q_rot, q_map
 
     def forward(self, x, H, hidden_state=None, mask=None, act_idx=None, item_idx=None):
+        """All heads at once, greedy where act_idx / item_idx aren't given (no masking: see train_dqn.select_action)."""
         h_n, next_hidden = self.encode(x, H, hidden_state, mask)
         q_act = self.get_action_q(h_n)
 

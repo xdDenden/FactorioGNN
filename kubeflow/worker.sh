@@ -54,7 +54,9 @@ case "${1:-status}" in
       touch "$REPO_DIR/.stop_worker"
       echo "Stopping: actors end their episode and stop their servers (up to ~2 minutes)..."
       for _ in $(seq 1 120); do running || break; sleep 1; done
-      if running; then echo "Still running, killing it."; kill "$(cat "$PID_FILE")"; fi
+      # The whole process group: setsid made worker.py its leader, and its actors and their Factorio servers
+      # are in it too. Killing only worker.py left the actors playing on (they talk to the learner, not to it)
+      if running; then echo "Still running, killing it and its actors."; kill -- -"$(cat "$PID_FILE")" 2>/dev/null || true; fi
       echo "Worker stopped."
     fi
     rm -f "$PID_FILE" "$REPO_DIR/.stop_worker"

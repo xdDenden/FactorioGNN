@@ -1,52 +1,75 @@
+"""
+Python side of the RCON bridge: every talk with a Factorio server goes through Rcon_reciever.
+
+Each method sends one of control.lua's slash commands (/scan_entities, /build, /advance, ...) and returns its
+reply, usually JSON or "OK: ..." / "ERROR: ...". The mod itself (control.lua, info.json, json.lua) is copied
+into each actor's server by Actor.py. This file stays behind, Factorio only cares about the Lua.
+"""
 import json
-import math
+import logging
 import time
-from typing import List, Dict, Any, Optional
-import logging as logger
+from typing import Any, Dict, List, Optional, TypedDict
 
 import factorio_rcon
 import numpy as np
-from typing import TypedDict, Any, List
 
 import RunConfig
+from mappings import GRID, ITEM_MAP
 
-HOST = "localhost"
-PORT = 27015
-PASSWORD = "eenie7Uphohpaim"
-TIMEOUT = 1.0
+logger = logging.getLogger(__name__)
 
+# Starting kit after every /reset: a bit more than vanilla, to make up for jimbo's "inefficiencies" :3
+STARTING_ITEMS = {
+    "burner-mining-drill": 50,
+    "stone-furnace": 50,
+    "wood": 250,
+    "iron-plate": 100,
+    "transport-belt": 250,
+    "splitter": 50,
+    "burner-inserter": 100,
+    "coal": 500,
+    "small-electric-pole": 100,
+    "assembling-machine-1": 50,
+}
+
+
+# Shapes of the JSON replies (for type hints only)
 class Position(TypedDict):
     x: float
     y: float
+
 
 class InventoryItem(TypedDict):
     name: str
     count: int
 
+
 class CharInfo(TypedDict):
     pos: Position
     inventory: List[InventoryItem]
+
 
 class Coordinates(TypedDict):
     x: float
     y: float
 
-# 2. Define the structure of the bounding box itself
+
 class BoundingBox(TypedDict):
     left_top: Coordinates
     right_bottom: Coordinates
 
-# 3. Define the main Entity structure
+
 class EntityData(TypedDict):
+    """One entry of /scan_entities_boundingboxes (control.lua sends the selection box as "bounding_box")."""
     machine_name: str
     x: float
     y: float
-    # Note: Your Lua script uses "selection_box", but your JSON example
-    # uses "bounding_box". Ensure these match.
     bounding_box: BoundingBox
 
+
 class Rcon_reciever:
-    def __init__(self, host: str = HOST, password: str = PASSWORD , port: int = PORT,timeout: float = 1.0 ,):
+    """One RCON connection to one Factorio server (host/password/port come from the run's Config)."""
+    def __init__(self, host: str, password: str, port: int, timeout: float = 1.0):
         self.host = host
         self.password = password
         self.port = port
@@ -54,20 +77,15 @@ class Rcon_reciever:
         self._rcon: Optional[factorio_rcon.RCONClient] = None
 
     def connect(self) -> None:
-        """Establishes or re-establishes the RCON connection"""
-
-        # 1. Clean up existing connection
+        """(Re)connects. Raises if the server isn't reachable, so callers can decide to retry or give up."""
         if self._rcon:
             try:
                 self._rcon.close()
             except Exception as e:
-                # Log the actual error instead of a placeholder string
                 logger.warning(f"Failed to close existing RCON connection: {e}")
             finally:
-                # Ensure the reference is cleared regardless of success
                 self._rcon = None
 
-        # 2. Attempt new connection
         try:
             client = factorio_rcon.RCONClient(
                 self.host,
@@ -81,8 +99,8 @@ class Rcon_reciever:
 
         except Exception as e:
             logger.error(f"Failed to establish RCON connection: {e}")
-            self._rcon = None  # Ensure state remains clean on failure
-            raise  # Re-raise if the caller needs to handle the failure
+            self._rcon = None
+            raise
 
     def disconnect(self) -> None:
         if self._rcon:
@@ -93,8 +111,8 @@ class Rcon_reciever:
 
     def _send_command_with_retry(self, command: str) -> str:
         """
-        Sends a command to the RCON server.
-        If the connection is lost, it attempts to reconnect and resend the command once.
+        Sends one command and returns the reply. On a lost connection: reconnect and send it once more.
+        On any other error: wait a moment and send it once more. A second failure raises.
         """
         if not self._rcon:
             self.connect()
@@ -102,8 +120,7 @@ class Rcon_reciever:
         try:
             return self._rcon.send_command(command)
         except Exception as e:
-            # Check for RCONNotConnected or other connection errors
-            # We check the exception name to be robust against import difference
+            # By name, so it works whichever module the RCON client's exception classes come from
             error_name = type(e).__name__
             if "RCONNotConnected" in error_name or "ConnectionError" in error_name:
                 print(f"RCON Connection lost ({e}). Attempting to reconnect...")
@@ -117,15 +134,12 @@ class Rcon_reciever:
                     print(f"Reconnection failed: {retry_e}")
                     raise retry_e
             else:
-                try:
-                    time.sleep(2.5)
-                    return self._rcon.send_command(command)
-                except Exception as e:
-                    raise e
+                time.sleep(2.5)
+                return self._rcon.send_command(command)
 
+    # ---- observations ----
     def scan_entities(self) -> List[Dict[str, Any]]:
-        # 'mcrcon' uses .command(), 'rcon' uses .run()
-        # Use the retry wrapper
+        """Every entity of the AI force with its status, contents and recipe (the env's main observation)."""
         response = self._send_command_with_retry("/scan_entities")
         if not response or not response.strip():
             return []
@@ -138,7 +152,7 @@ class Rcon_reciever:
         return entities
 
     def scan_entities_boundingboxes(self) -> List[EntityData]:
-        # Note: Ensure the Lua command string matches the function name in Lua
+        """Entities with their selection boxes (Edging.py and tools/graph_export.py)."""
         response = self._send_command_with_retry("/scan_entities_boundingboxes")
 
         if not response or not response.strip():
@@ -164,14 +178,12 @@ class Rcon_reciever:
     def give(self, itemIndex: int, amount: int) -> None:
         self._send_command_with_retry(f"/give {itemIndex} {amount}")
 
-    # All action methods return the server's reply. control.lua prints "OK: ..." or "ERROR: ..."
-    # via rcon.print, so the caller can tell whether the action actually did something.
-    # (Before, these returned None and Lua only used game.print, which never reaches RCON.)
-    OUT_OF_REACH = "ERROR: target out of reach"
-
+    # ---- actions ----
+    # Each returns the server's reply: control.lua answers "OK: ..." or "ERROR: ..." through rcon.print, so the
+    # env can tell whether the action actually did something.
+    # (No reach check here: the targets are always within ~12 tiles, see the note at the top of ActionMasking.py.
+    # There used to be one, and it cost an extra /char_info round trip per action without ever saying no.)
     def _action(self, x: float, y: float, command: str) -> str:
-        if not self.distanceCheck(x, y):
-            return self.OUT_OF_REACH
         return self._send_command_with_retry(command) or ""
 
     def craft(self, itemIndex: int, amount: int) -> str:
@@ -191,13 +203,11 @@ class Rcon_reciever:
 
     def build(self, x: float, y: float, buildingIndex: int, rotation: int) -> str:
         message = self._action(x, y, f"/build {x} {y} {buildingIndex} {rotation} ")
-        # BUG FIX: was `if "ERROR" or "FAILED" in message:` which is always True
-        # ("ERROR" is a non-empty string), so every successful build was reported as failed.
         if "ERROR" in message and RunConfig.Config.VERBOSE:
             print(f"Build Error from server: {message}")
         return message
 
-    def placeable(self, x0: int, y0: int, item_ids, grid: int = 17) -> Dict[int, Any]:
+    def placeable(self, x0: int, y0: int, item_ids, grid: int = GRID) -> Dict[int, Any]:
         """
         {item_id: bool array [rotations, grid*grid]}: where the game would accept each building, with exactly
         the same check /build uses. 1 rotation for square buildings, 4 where the rotation changes the footprint.
@@ -234,77 +244,26 @@ class Rcon_reciever:
             time.sleep(0.001)
         return False
 
-    def distanceCheck(self, x2: float, y2: float) -> bool:
-        # We generally expect self._rcon to be set, but if it's broken,
-        # char_info() will handle the reconnect inside its call.
-        if not self._rcon:
-             # If completely uninitialized, force connect (though _send_command_with_retry does this too)
-             self.connect()
-
-        char_info = self.char_info()
-        x1 = char_info['pos']['x']
-        y1 = char_info['pos']['y']
-        dist = math.dist((x1, y1), (x2, y2))
-
-        if dist <= 20.0:
-            return True
-        else:
-            return False
-
     def rotate(self, x: float, y: float, direction: int) -> None:
         self._send_command_with_retry(f"/rotate {x} {y} {direction} ")
 
     def reset(self) -> None:
-        #self._send_command_with_retry("/resetsurface")
-        #time.sleep(2.0)
+        """Fresh character on the loaded map, with STARTING_ITEMS in the inventory."""
         self._send_command_with_retry("/reset")
         time.sleep(1.0)
-        #starting times
-        #slightly more items then vanilla to account for jimbo's "inefficiencies" :3
-        self.give(20,50)
-        self.give(24,50)
-        self.give(45,250)
-        self.give(31,100)
-        self.give(2,250)
-        self.give(6, 50)
-        self.give(8, 100)
-        self.give(46, 500)
-        self.give(13, 100)
-        self.give(26, 50)
-
-
+        for name, amount in STARTING_ITEMS.items():
+            self.give(ITEM_MAP[name], amount)
 
     def scan_ore(self) -> List[Dict[str, Any]]:
+        """Every resource tile on the map (OrePatchDetector turns them into patches)."""
         response = self._send_command_with_retry("/scan_ore")
         if not response or not response.strip():
             return []
-        else:
-            ores = json.loads(response)
-            #ores = []
-        return ores
+        return json.loads(response)
 
     def scan_research(self) -> List[Dict[str, Any]]:
+        """Researched technologies (mappings.get_available_items turns them into unlocked items)."""
         response = self._send_command_with_retry("/scan_research")
         if not response or not response.strip():
             return []
-        else:
-            research = json.loads(response)
-        return research
-
-
-
-if __name__ == "__main__":
-    receiver =  Rcon_reciever("localhost", "eenie7Uphohpaim", 27015)
-    try:
-        receiver.connect()
-        #receiver.reset()
-        entities = receiver.scan_entities()
-        bbentities = receiver.scan_entities_boundingboxes()
-        #ores = receiver.scan_ore()
-        inventory = receiver.char_info()
-        print(entities)
-        print(bbentities)
-        #print(ores)
-        print(inventory)
-    finally:
-        receiver.disconnect()
+        return json.loads(response)

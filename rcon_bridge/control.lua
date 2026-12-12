@@ -1,4 +1,6 @@
--- control.lua
+-- control.lua: the RCON bridge mod. Every slash command here is what Python's rcon_bridge.py calls.
+-- Replies go back through rcon.print ("OK: ..." / "ERROR: ..." or JSON), game.print only shows up in game.
+-- The AI plays as force "AI" with its own character; nothing here needs a real player to be online.
 local json = require("json")
 
 -- Item count of one inventory (0 if the entity doesn't have it)
@@ -47,10 +49,11 @@ local function scan_entities()
     local entities_list = {}
     local surface = game.surfaces[1]
 
-    -- Alle Entities finden (kannst mehrere types hinzufügen)
+    -- Every building type the env knows (add a type here to make it show up in the graph).
+    -- A fixed circle around the spawn: plenty on our 50x50 maps, but bigger maps would need a bigger radius
 	local entities = surface.find_entities_filtered{
-		position = {0, 0},  -- Spawn position (oder player position wenn jemand online)
-		radius = 128,  -- Scan Radius
+		position = {0, 0},
+		radius = 128,
 		type = {
 			"assembling-machine",
 			"furnace",
@@ -75,31 +78,25 @@ local function scan_entities()
     for _, entity in pairs(entities) do
         local entity_data = {}
 
-        -- BASIS DATEN (für alle)
+        -- For everything: name and position. The rest depends on what the entity can report
         entity_data.machine_name = entity.name
         entity_data.x = entity.position.x
         entity_data.y = entity.position.y
-		--entity_data.bounding_box = entity.bounding_box
 
-        --Assembling Machine1
         if entity.name == "assembling-machine-1" then
 			entity_data.status = entity.status or 0 --active state
-			--entity_data.rotation = entity.direction or "None" --rotation
 			entity_data.energy = (entity.energy == 0) and "False" or "True" --energy
 			entity_data.recipe_name = entity.get_recipe() and entity.get_recipe().name or "No Recipe" --recipe
 			entity_data.is_crafting = entity.is_crafting() or "False" --is crafting?
 			entity_data.products_finished = entity.products_finished or "None" --products finished
-			--entity_data.mining_target = entity.mining_target and entity.mining_target.name or "none"
         end
 
 		if entity.name == "oil-refinery" then
 			entity_data.status = entity.status or 0 --active state
 			entity_data.rotation = entity.direction or "None" --rotation
-			--entity_data.energy = (entity.energy == 0) and "False" or "True" --energy
 			entity_data.recipe_name = entity.get_recipe() and entity.get_recipe().name or "No Recipe" --recipe
 			entity_data.is_crafting = entity.is_crafting() or "False" --is crafting?
 			entity_data.products_finished = entity.products_finished or "None" --products finished
-			--entity_data.mining_target = entity.mining_target and entity.mining_target.name or "none"
 		end
 
 		if entity.name == "chemical-plant" then
@@ -109,141 +106,71 @@ local function scan_entities()
 			entity_data.recipe_name = entity.get_recipe() and entity.get_recipe().name or "No Recipe" --recipe
 			entity_data.is_crafting = entity.is_crafting() or "False" --is crafting?
 			entity_data.products_finished = entity.products_finished or "None" --products finished
-			--entity_data.mining_target = entity.mining_target and entity.mining_target.name or "none"
 		end
 
-		--Stone Furnace
         if entity.type == "furnace" then
 			entity_data.status = entity.status or 0 --active state
-			--entity_data.rotation = entity.direction or "None" --rotation
 			entity_data.energy = (entity.energy == 0) and "False" or "True" --energy
 			entity_data.recipe_name = entity.get_recipe() and entity.get_recipe().name or "No Recipe" --recipe
 			entity_data.is_crafting = entity.is_crafting() or "False" --is crafting?
 			entity_data.products_finished = entity.products_finished or "None" --products finished
-			--entity_data.mining_target = entity.mining_target and entity.mining_target.name or "none"
         end
 
-		--Burner Miner
         if entity.type == "mining-drill" then
 			entity_data.status = entity.status or 0 --active state
 			entity_data.rotation = entity.direction or "None" --rotation
 			entity_data.energy = (entity.energy == 0) and "False" or "True" --energy
-			--entity_data.recipe_name = entity.get_recipe() and entity.get_recipe().name or "No Recipe" --recipe
-			--entity_data.is_crafting = entity.is_crafting() or "False" --is crafting?
-			--entity_data.products_finished = entity.products_finished or "None" --products finished
 			entity_data.mining_target = entity.mining_target and entity.mining_target.name or "none"
         end
 
-		--Yellow Transport Belt
 		if entity.type == "transport-belt" then
-			--entity_data.status = entity.status or "None" --active state
 			entity_data.rotation = entity.direction or "None" --rotation
-			--entity_data.energy = (entity.energy == 0) and "False" or "True" --energy
-			--entity_data.recipe_name = entity.get_recipe() and entity.get_recipe().name or "No Recipe" --recipe
-			--entity_data.is_crafting = entity.is_crafting() or "False" --is crafting?
-			--entity_data.products_finished = entity.products_finished or "None" --products finished
-			--entity_data.mining_target = entity.mining_target and entity.mining_target.name or "none"
 		end
 
-		--Yellow Transport Belt
 		if entity.type == "underground-belt" then
-			--entity_data.status = entity.status or "None" --active state
 			entity_data.rotation = entity.direction or "None" --rotation
-			--entity_data.energy = (entity.energy == 0) and "False" or "True" --energy
-			--entity_data.recipe_name = entity.get_recipe() and entity.get_recipe().name or "No Recipe" --recipe
-			--entity_data.is_crafting = entity.is_crafting() or "False" --is crafting?
-			--entity_data.products_finished = entity.products_finished or "None" --products finished
-			--entity_data.mining_target = entity.mining_target and entity.mining_target.name or "none"
 		end
 
 		if entity.type == "inserter" then
 			entity_data.status = entity.status or 0 --active state
 			entity_data.rotation = entity.direction or "None" --rotation
 			entity_data.energy = (entity.energy == 0) and "False" or "True" --energy
-			--entity_data.recipe_name = entity.get_recipe() and entity.get_recipe().name or "No Recipe" --recipe
-			--entity_data.is_crafting = entity.is_crafting() or "False" --is crafting?
-			--entity_data.products_finished = entity.products_finished or "None" --products finished
-			--entity_data.mining_target = entity.mining_target and entity.mining_target.name or "none"
 		end
 
 		if entity.name == "boiler" then
 			entity_data.status = entity.status or 0 --active state
 			entity_data.rotation = entity.direction or "None" --rotation
-			--entity_data.energy = (entity.energy == 0) and "False" or "True" --energy
-			--entity_data.recipe_name = entity.get_recipe() and entity.get_recipe().name or "No Recipe" --recipe
-			--entity_data.is_crafting = entity.is_crafting() or "False" --is crafting?
-			--entity_data.products_finished = entity.products_finished or "None" --products finished
-			--entity_data.mining_target = entity.mining_target and entity.mining_target.name or "none"
 		end
 
 		if entity.name == "steam-engine" then
 			entity_data.status = entity.status or 0 --active state
 			entity_data.rotation = entity.direction or "None" --rotation
-			--entity_data.energy = (entity.energy == 0) and "False" or "True" --energy
-			--entity_data.recipe_name = entity.get_recipe() and entity.get_recipe().name or "No Recipe" --recipe
-			--entity_data.is_crafting = entity.is_crafting() or "False" --is crafting?
-			--entity_data.products_finished = entity.products_finished or "None" --products finished
-			--entity_data.mining_target = entity.mining_target and entity.mining_target.name or "none"
 		end
 
 		if entity.name == "lab" then
 			entity_data.status = entity.status or 0 --active state
-			--entity_data.rotation = entity.direction or "None" --rotation
 			entity_data.energy = (entity.energy == 0) and "False" or "True" --energy
-			--entity_data.recipe_name = entity.get_recipe() and entity.get_recipe().name or "No Recipe" --recipe
-			--entity_data.is_crafting = entity.is_crafting() or "False" --is crafting?
-			--entity_data.products_finished = entity.products_finished or "None" --products finished
-			--entity_data.mining_target = entity.mining_target and entity.mining_target.name or "none"
 		end
 
 		if entity.name == "offshore-pump" then
 			entity_data.status = entity.status or 0 --active state
 			entity_data.rotation = entity.direction or "None" --rotation
-			--entity_data.energy = (entity.energy == 0) and "False" or "True" --energy
-			--entity_data.recipe_name = entity.get_recipe() and entity.get_recipe().name or "No Recipe" --recipe
-			--entity_data.is_crafting = entity.is_crafting() or "False" --is crafting?
-			--entity_data.products_finished = entity.products_finished or "None" --products finished
-			--entity_data.mining_target = entity.mining_target and entity.mining_target.name or "none"
 		end
 
 		if entity.name == "pipe" then
-			--entity_data.status = entity.status or "None" --active state
-			--entity_data.rotation = entity.direction or "None" --rotation
-			--entity_data.energy = (entity.energy == 0) and "False" or "True" --energy
-			--entity_data.recipe_name = entity.get_recipe() and entity.get_recipe().name or "No Recipe" --recipe
-			--entity_data.is_crafting = entity.is_crafting() or "False" --is crafting?
-			--entity_data.products_finished = entity.products_finished or "None" --products finished
-			--entity_data.mining_target = entity.mining_target and entity.mining_target.name or "none"
 		end
 
 		if entity.name == "pipe-to-ground" then
-			--entity_data.status = entity.status or "None" --active state
 			entity_data.rotation = entity.direction or "None" --rotation
-			--entity_data.energy = (entity.energy == 0) and "False" or "True" --energy
-			--entity_data.recipe_name = entity.get_recipe() and entity.get_recipe().name or "No Recipe" --recipe
-			--entity_data.is_crafting = entity.is_crafting() or "False" --is crafting?
-			--entity_data.products_finished = entity.products_finished or "None" --products finished
-			--entity_data.mining_target = entity.mining_target and entity.mining_target.name or "none"
 		end
 
 		if entity.type == "electric-pole" then
-			--entity_data.status = entity.status or 0 --active state
-			--entity_data.rotation = entity.direction or "None" --rotation
-			--entity_data.energy = (entity.energy == 0) and "False" or "True" --energy
-			--entity_data.recipe_name = entity.get_recipe() and entity.get_recipe().name or "No Recipe" --recipe
-			--entity_data.is_crafting = entity.is_crafting() or "False" --is crafting?
-			--entity_data.products_finished = entity.products_finished or "None" --products finished
-			--entity_data.mining_target = entity.mining_target and entity.mining_target.name or "none"
 		end
 
         if entity.type == "pump" then
 			entity_data.status = entity.status or 0 --active state
 			entity_data.rotation = entity.direction or "None" --rotation
 			entity_data.energy = (entity.energy == 0) and "False" or "True" --energy
-			--entity_data.recipe_name = entity.get_recipe() and entity.get_recipe().name or "No Recipe" --recipe
-			--entity_data.is_crafting = entity.is_crafting() or "False" --is crafting?
-			--entity_data.products_finished = entity.products_finished or "None" --products finished
-			--entity_data.mining_target = entity.mining_target and entity.mining_target.name or "none"
 		end
 
         add_inventory_info(entity, entity_data)
@@ -292,10 +219,10 @@ local function scan_entities_boundingboxes()
 	local entities_list = {}
     local surface = game.surfaces[1]
 
-    -- Alle Entities finden (kannst mehrere types hinzufügen)
+    -- Same types as scan_entities, with selection boxes for Edging.py (radius: the whole map)
 	local entities = surface.find_entities_filtered{
 		position = {0, 0},
-		radius = 10000,  -- Scan Radius
+		radius = 10000,
 		type = {
 			"assembling-machine",
 			"furnace",
@@ -368,7 +295,7 @@ local function scan_research()
     local research_list = {}
     local force = game.forces["AI"]
 
-    --Going through Science
+    -- Only what's done: the unlocked items follow from these (mappings.get_available_items)
     for name, technology in pairs(force.technologies) do
         if technology.researched then
             local tech_data = {
@@ -382,7 +309,6 @@ local function scan_research()
     return json.encode(research_list)
 end
 
--- Neuer RCON Command für Assembler
 commands.add_command("scan_entities", "Returns JSON list of assemblers", function(event)
     local json_str = scan_entities()
     if event.player_index == nil then
@@ -393,7 +319,6 @@ commands.add_command("scan_entities", "Returns JSON list of assemblers", functio
 end)
 
 
--- Neuer RCON Command für Assembler
 commands.add_command("scan_entities_boundingboxes", "Returns JSON list of assemblers", function(event)
     local json_str = scan_entities_boundingboxes()
     if event.player_index == nil then
@@ -420,10 +345,9 @@ commands.add_command("scan_ore", "Returns JSON list of ores", function(event)
     end
 end)
 
--- Old RCON Bridge File End --
-
--- control.lua
---local json = require("json")
+-- ============================================================
+-- Actions, research and the episode reset
+-- ============================================================
 
 ai_research_index = 1
 
@@ -546,10 +470,10 @@ local recipe_exclude = {
     [50] = true,  -- copper-ore
     [47] = true,  -- coal
     [48] = true,  -- stone
-    -- Füge hier weitere IDs hinzu die keine Rezepte sind
+    -- (add any other item id here that isn't a recipe)
 }
 
--- DANN die Exclude-Liste
+-- Raw resources can't be hand crafted
 local craft_exclude = {
     [0] = true,  -- none
     [46] = true,  -- wood
@@ -574,10 +498,8 @@ local function pick_machine(entities)
     return nil
 end
 
---Build something and remove it out of the characters inventory command
---/build x y <index(1-31)> <direction(0-3)>
---Build something and remove it out of the characters inventory command
---/build x y <index(1-31)> <direction(0-3)>
+-- Build something and remove it out of the character's inventory
+-- /build x y <index(1-31)> <direction(0-3)>
 commands.add_command("build", "", function(event)
   local surface = game.surfaces[1]
 
@@ -626,7 +548,7 @@ commands.add_command("build", "", function(event)
     character.remove_item{name = building, count = 1}
     surface.create_entity{name = building, position = pos, force = "AI", direction = direction}
 
-    -- CASE 4: Success (Crucial Fix: Send confirmation to RCON)
+    -- CASE 4: Success (the OK has to go through rcon.print, or Python never hears about it)
     rcon.print("SUCCESS: Built " .. building .. " (Remaining: " .. (item_count - 1) .. ")")
   else
     -- CASE 5: Obstructed. Say what is in the way, so the failure reasons on the dashboard show WHY
@@ -848,11 +770,8 @@ commands.add_command("moveto", "", function(event)
     end
 end)
 
---Move Logic
---on_tick
---First walk to the X coord till near atleast 1 tile the dest
---Then walk to the Y coord till near atleast 1 tile the dest
---If near then TP to the dest x y
+-- Move logic, every tick: walk along x until within half a tile of the target, then along y, then stop.
+-- (Walking, no teleport: the agent has to spend game time to get somewhere, like a player)
 script.on_event(defines.events.on_tick, function(event)
     for id, data in pairs(moving_characters) do
         local character = data.character
@@ -862,15 +781,13 @@ script.on_event(defines.events.on_tick, function(event)
             local char_x = math.floor(character.position.x)
             local char_y = math.floor(character.position.y)
 
-            --game.print("Character: " .. char_x .. "," .. char_y .. " | Ziel: " .. target.x .. "," .. target.y)
 
             local diff_x = math.abs(char_x - target.x)
             local diff_y = math.abs(char_y - target.y)
 
-            --arrived at location?
+            -- arrived?
             if diff_x <= 0.5 and diff_y <= 0.5 then
                 moving_characters[id] = nil
-                --character.teleport({x = target.x + 0.5, y = target.y + 0.5})
                 character.walking_state = {walking = false}
                 game.print("arrived at position")
 
@@ -903,7 +820,6 @@ end)
 --/give <itemindex(1-52)> <amount>
 commands.add_command("give", "", function(event)
     local surface = game.surfaces[1]
-    --local player = game.get_player(event.player_index)
 
     local characters = surface.find_entities_filtered{
         name = "character",
@@ -917,13 +833,12 @@ commands.add_command("give", "", function(event)
         table.insert(params, word)
     end
 
-    -- Verarbeite Paare von ID und Count
+    -- Pairs of item id and count
     for i = 1, #params, 2 do
         local id = tonumber(params[i])
         local count = tonumber(params[i + 1])
 
         if id and count and item_list[id] then
-            --give item method
             local inserted = character.insert{name = item_list[id], count = count}
             game.print("Gave Char: " .. inserted .. "x " .. item_list[id])
         else
@@ -998,10 +913,7 @@ commands.add_command("craft", "", function(event)
     end
 end)
 
---Gives character information
---Position and Inventory
--- Gives character information
--- Position and Inventory
+-- The character's position and inventory (and the game tick), as JSON
 commands.add_command("char_info", "", function(event)
   local surface = game.surfaces[1]
 
@@ -1052,7 +964,6 @@ end)
 --Insert items from the character into a machine
 --/insert x y <itemindex(1-52)> <amount>
 commands.add_command("insert_into", "AI Character inserts items into machine: /insert <item_id> <count> <x> <y>", function(event)
-    --local player = game.players[event.player_index]
     local surface = game.surfaces[1]
 
     -- Parse Parameter
@@ -1072,7 +983,7 @@ commands.add_command("insert_into", "AI Character inserts items into machine: /i
         return
     end
 
-    -- Finde AI Character
+    -- Find the AI character
     local ai_characters = surface.find_entities_filtered{
         name = "character",
         force = "AI"
@@ -1090,14 +1001,14 @@ commands.add_command("insert_into", "AI Character inserts items into machine: /i
         return
     end
 
-    -- Prüfe ob Character das Item hat
+    -- Does the character have the item?
     local item_count = character.get_item_count(item_name)
     if item_count < count then
         rcon.print("ERROR: char has " .. item_count .. "x " .. item_name .. "!")
         return
     end
 
-    -- Finde Maschine an der Position
+    -- Find the machine on that tile
     local entities = surface.find_entities_filtered{
         area = {{x, y}, {x + 1, y + 1}},  -- whole target tile (was a 0.5 radius around the tile corner)
     }
@@ -1117,7 +1028,7 @@ commands.add_command("insert_into", "AI Character inserts items into machine: /i
     local inserted = machine.insert{name = item_name, count = count}
 
     if inserted > 0 then
-        -- Entferne Items aus Character Inventar
+        -- Take them out of the character's inventory
         character.remove_item{name = item_name, count = inserted}
         rcon.print("OK: inserted " .. inserted .. "x " .. item_name .. " into " .. machine.name)
     else
@@ -1206,7 +1117,6 @@ end)
 --take all items out of a machine
 --/take x y
 commands.add_command("take", "Take items from machine: /take <x> <y>", function(event)
-    --local player = game.players[event.player_index]
     local surface = game.surfaces[1]
 
     -- Parse Parameter
@@ -1226,7 +1136,7 @@ commands.add_command("take", "Take items from machine: /take <x> <y>", function(
 
     local character = characters[1]
 
-    -- Finde Maschine an der Position
+    -- Find the machine on that tile
     local entities = surface.find_entities_filtered{
         area = {{x, y}, {x + 1, y + 1}},  -- whole target tile (was a 0.5 radius around the tile corner)
     }
@@ -1312,21 +1222,7 @@ commands.add_command("reset", "", function(event)
     ai_research_index = 1
     ai_research_max_queue = 5
 
-    --local nauvis_settings = game.surfaces["nauvis"].map_gen_settings
 
-    -- Ändere den Seed in den Settings
-    --local new_seed = math.random(1, 4294967295)
-    --nauvis_settings.seed = new_seed
-    --nauvis_settings.peaceful_mode = true
-    --nauvis_settings.no_enemies_mode = true
-    --nauvis_settings.cliff_settings = {richness = 0}
-    --nauvis_settings.height = 1000
-    --nauvis_settings.width = 1000
-    --nauvis_settings.starting_area = 3
-    --
-    --
-    ---- Erstelle die neue Surface mit den modifizierten Nauvis-Settings
-    --local surface = game.create_surface("Test Surface", nauvis_settings)
 
     surface.request_to_generate_chunks({0, 0}, 4)
     surface.force_generate_chunk_requests()
@@ -1351,12 +1247,7 @@ commands.add_command("reset", "", function(event)
         "pump"
     }
 
-    -- Delete all AI entities (optional, currently commented)
-    --for _, type in pairs(types) do
-    --    for _, entity in pairs(surface.find_entities_filtered{type = type, force = "AI"}) do
-    --        entity.destroy()
-    --    end
-    --end
+    -- (AI buildings are not deleted here: every episode loads a fresh copy of the map anyway)
 
     -- Delete AI characters
     for _, entity in pairs(surface.find_entities_filtered{name = "character", force = "AI"}) do
@@ -1518,7 +1409,7 @@ commands.add_command("ai_r", "Add technology to AI research queue", function(eve
   end
 end)
 
--- Command: fill_queue (sicher)
+-- /fill_queue: put the next technology of AI_RESEARCH_QUEUE into the research queue (by hand, for testing)
 commands.add_command("fill_queue", "Fill AI research queue with next 5 technologies.", function(event)
     local force = game.forces["AI"]
     if not force then
@@ -1543,19 +1434,19 @@ commands.add_command("fill_queue", "Fill AI research queue with next 5 technolog
     game.print("Added " .. added_count .. " technologies to AI queue.")
 end)
 
--- Event: on_research_finished (bereits korrekt, bleibt)
+-- When a research finishes, queue the next one from AI_RESEARCH_QUEUE
 script.on_event(defines.events.on_research_finished, function(event)
     local tech = event.research
     local force = tech.force
     if force.name ~= "AI" then return end
 
-    -- Wenn die Tech in der Startliste ist, nichts tun
+    -- Start techs are researched by /reset itself, they don't move the queue
     if AI_START_TECHS[tech.name] then
         force.print("Skipped AI research trigger for start tech: " .. tech.name)
         return
     end
 
-    -- Füge genau 1 Tech aus der Liste hinzu
+    -- Queue exactly one more
     local added_count = 0
     while added_count < 1 and ai_research_index <= #AI_RESEARCH_QUEUE do
         local next_tech_name = AI_RESEARCH_QUEUE[ai_research_index]
