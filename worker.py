@@ -15,6 +15,7 @@ Stop: Ctrl+C, or `touch .stop_worker` (kubeflow/worker.sh stop). Actors finish c
 import argparse
 import os
 import socket
+import threading
 import time
 from multiprocessing import AuthenticationError
 
@@ -71,12 +72,23 @@ def wait_for_learner(cfg, key):
     """Connects to the learner, retrying while it isn't running. None if the worker is asked to stop."""
     last_note = 0.0
     while not stop_requested():
+        # A connection that opens but never gets the learner's first bytes hangs instead of failing: say why
+        hint = threading.Timer(30, lambda: print(
+            f"[Worker] Connected to {cfg.LEARNER_ADDRESS}, but the learner does not answer. On Kubeflow, use the "
+            "Service address (jimbo-hub:5555), not the pod IP: Istio holds back traffic on ports it doesn't know "
+            "are plain TCP. Waiting...", flush=True))
+        hint.daemon = True
+        hint.start()
         try:
-            return cluster.connect(cfg.LEARNER_ADDRESS, key, cfg.LEARNER_PORT)
+            hub = cluster.connect(cfg.LEARNER_ADDRESS, key, cfg.LEARNER_PORT)
+            hint.cancel()
+            return hub
         except AuthenticationError:
+            hint.cancel()
             raise SystemExit(f"[Worker] The learner rejected the key in {cfg.CLUSTER_KEY_FILE}: copy the learner's "
                              "key into this notebook again (kubeflow/README.md).")
-        except OSError as e:
+        except (OSError, EOFError) as e:  # EOFError: something at that address closed the connection
+            hint.cancel()
             if time.time() - last_note > 300:
                 print(f"[Worker] Waiting for a learner at {cfg.LEARNER_ADDRESS} ({type(e).__name__}). "
                       "Start a training run with CLUSTER_MODE on in the learner's dashboard.", flush=True)

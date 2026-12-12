@@ -17,6 +17,7 @@ import os
 import secrets
 import socket
 import sys
+import threading
 import time
 from multiprocessing.managers import BaseManager
 
@@ -63,8 +64,9 @@ def serve(port):
     host, ips = addresses()
     print(f"Listening on port {port} (pod {host}). In the other notebook run one of:")
     for ip in ips:
-        print(f"    python3 kubeflow/nettest.py check {ip}:{port} {key}")
-    print(f"    python3 kubeflow/nettest.py check <service name>:{port} {key}   (if you created a Service)")
+        print(f"    python3 ~/FactorioGNN/kubeflow/nettest.py check {ip}:{port} {key}")
+    print(f"    python3 ~/FactorioGNN/kubeflow/nettest.py check jimbo-hub:{port} {key}   "
+          "(through the Service from kubeflow/learner-service.yaml: use this one on Kubeflow)")
     print("Stop with Ctrl+C.", flush=True)
     server.serve_forever()
 
@@ -74,6 +76,17 @@ def check(address, key):
     host, port = (host, int(port)) if host else (address, PORT)
     print(f"Connecting to {host}:{port} ...")
     t0 = time.time()
+
+    def stuck():
+        print(f"FAILED: connected, but no answer in 20 s. Kubeflow's network proxy (Istio) holds back the "
+              f"learner's first bytes when it doesn't know port {port} is plain TCP (the learner speaks first). "
+              "Use the Service address (jimbo-hub:5555, kubeflow/learner-service.yaml declares the port as TCP) "
+              "instead of the pod IP.", flush=True)
+        os._exit(1)
+
+    watchdog = threading.Timer(20, stuck)
+    watchdog.daemon = True
+    watchdog.start()
     try:
         client = _Client(address=(host, port), authkey=key.encode())
         client.connect()
@@ -82,6 +95,7 @@ def check(address, key):
         print("  ConnectionRefused / timeout: wrong address, serve not running, or the network blocks pod-to-pod "
               "traffic (Istio AuthorizationPolicy). AuthenticationError: wrong test key.")
         sys.exit(1)
+    watchdog.cancel()
     echo = client.echo()
     print(f"Connected in {1000 * (time.time() - t0):.0f} ms.")
 
