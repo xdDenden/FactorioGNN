@@ -3,7 +3,7 @@
 # It waits on standby for training runs of the learner and joins each one; see kubeflow/README.md, run 2.
 #
 #   bash kubeflow/worker.sh setkey               # once: paste the learner's cluster key (from 'worker.sh key' there)
-#   bash kubeflow/worker.sh start <address>      # e.g. factoriognn-learner:5555 or 10.1.2.3:5555 (remembered)
+#   bash kubeflow/worker.sh start <address>      # e.g. jimbo-hub:5555 or 10.1.2.3:5555 (remembered)
 #   bash kubeflow/worker.sh start                # same address as last time
 #   bash kubeflow/worker.sh stop                 # actors finish cleanly, servers stop
 #   bash kubeflow/worker.sh status | log
@@ -31,7 +31,7 @@ case "${1:-status}" in
   start)
     if running; then echo "Worker already running (PID $(cat "$PID_FILE")). 'stop' first to change it."; exit 0; fi
     if [[ -n "${2:-}" ]]; then echo "$2" >"$ADDRESS_FILE"; fi
-    [[ -f "$ADDRESS_FILE" ]] || { echo "usage: $0 start <learner address>, e.g. factoriognn-learner:5555"; exit 1; }
+    [[ -f "$ADDRESS_FILE" ]] || { echo "usage: $0 start <learner address>, e.g. jimbo-hub:5555"; exit 1; }
     [[ -f "$KEY_FILE" ]] || { echo "No cluster key yet: run '$0 setkey' first."; exit 1; }
     [[ -x "$VENV/bin/python" ]] || { echo "Run 'bash kubeflow/setup.sh' first."; exit 1; }
     export FGNN_LEARNER_ADDRESS="$(cat "$ADDRESS_FILE")"

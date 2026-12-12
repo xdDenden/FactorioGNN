@@ -36,6 +36,11 @@ if [[ -x /opt/conda/bin/python3 ]] && ! /opt/conda/bin/python3 -c "import jupyte
   /opt/conda/bin/python3 -m pip install --quiet --user jupyter-server-proxy
   echo "   Installed jupyter-server-proxy: stop and start this notebook once (Kubeflow > Notebooks) to activate it."
 fi
+# Installed is not enough: Jupyter must also load it (a new notebook may not), else /proxy/8501/ redirects to a 404
+if [[ -x /opt/conda/bin/jupyter ]] && ! /opt/conda/bin/jupyter server extension list 2>&1 | grep -qi "jupyter_server_proxy.*enabled"; then
+  /opt/conda/bin/jupyter server extension enable --user jupyter_server_proxy >/dev/null 2>&1 || true
+  echo "   Enabled jupyter-server-proxy: stop and start this notebook once (Kubeflow > Notebooks) to activate it."
+fi
 
 echo "== 3/4 Factorio headless $FACTORIO_VERSION: $FACTORIO_DIR"
 if ! "$FACTORIO_DIR/bin/x64/factorio" --version 2>/dev/null | grep -q "Version: $FACTORIO_VERSION "; then

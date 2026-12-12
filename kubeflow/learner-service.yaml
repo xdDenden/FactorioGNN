@@ -1,19 +1,21 @@
 # A fixed address for the learner notebook, so workers don't need its pod IP (which changes on every restart).
-# Workers then connect to   factoriognn-learner:5555
+# Workers then connect to   jimbo-hub:5555
 #
-#   1. Replace LEARNER_NOTEBOOK below with the learner notebook's name (as shown under Notebooks).
-#   2. kubectl auth can-i create services          (must say "yes"; if not, use the pod IP, see README)
-#   3. kubectl apply -f ~/FactorioGNN/kubeflow/learner-service.yaml
+#   kubectl auth can-i create services          (must say "yes"; if not, use the pod IP, see README)
+#   kubectl apply -f ~/FactorioGNN/kubeflow/learner-service.yaml
 #
-# The selector uses the label Kubeflow puts on every notebook pod (check: kubectl get pods --show-labels).
+# The name must NOT be the notebook's name: Kubeflow already has a Service with that name for every notebook
+# (the browser link to Jupyter goes through it), and applying this file under that name would change it.
+# The selector picks the learner notebook's pod by the label Kubeflow puts on it. If your learner notebook is
+# not called factoriognn-learner, put its name there (check: kubectl get pods --show-labels).
 # The port name starts with "tcp-" so that Istio treats the traffic as plain TCP.
 apiVersion: v1
 kind: Service
 metadata:
-  name: factoriognn-learner
+  name: jimbo-hub
 spec:
   selector:
-    notebook-name: LEARNER_NOTEBOOK
+    statefulset: factoriognn-learner
   ports:
     - name: tcp-learner
       port: 5555

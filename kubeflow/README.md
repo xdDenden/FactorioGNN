@@ -19,7 +19,7 @@ same files, flags and mods as the `factoriotools/factorio:2.0.72` container. Mac
 | `kubeflow/dashboard.sh` | starts/stops the dashboard; training started from it runs without Docker |
 | `kubeflow/worker.sh` | run 2: worker notebooks (actors for a learner in another notebook), cluster key |
 | `kubeflow/nettest.py` | run 2: can the notebooks reach each other, how fast |
-| `kubeflow/learner-service.yaml` | run 2: fixed address `factoriognn-learner:5555` for the learner |
+| `kubeflow/learner-service.yaml` | run 2: fixed address `jimbo-hub:5555` for the learner |
 | `kubeflow/usage.sh` | CPU (incl. throttling), memory, shared memory, disk, servers, GPU: how many actors fit |
 | `~/venvs/factoriognn` | the Python environment (on the workspace volume, survives restarts) |
 | `~/factorio` | Factorio headless 2.0.72 |
@@ -128,7 +128,7 @@ GPU nodes at my university allow at most 16 CPUs per notebook, which is not enou
 ```
 learner notebook (GPU node)                     worker notebooks (CPU nodes), 1..n, start/stop any time
   1 GPU, 8–12 CPUs, ~24 Gi                        e.g. 40 CPUs, 64 Gi each -> ~29 actors
-  train_dqn.py with CLUSTER_MODE on               bash kubeflow/worker.sh start factoriognn-learner:5555
+  train_dqn.py with CLUSTER_MODE on               bash kubeflow/worker.sh start jimbo-hub:5555
   dashboard, autosaves, metrics/runs/...   <----  replay data, episode rows, live status
                                            ---->  new weights, "stop"
 ```
@@ -169,8 +169,10 @@ bash ~/FactorioGNN/kubeflow/worker.sh key
 The second command creates the **cluster key** (once) and shows it. Workers need it to connect; without it
 the learner refuses every connection. It stays in `~/.fgnn_cluster_key`, never in git.
 
-**Fixed address for the learner** (the pod IP changes with every restart): edit the notebook
-name in `kubeflow/learner-service.yaml`, then
+**Fixed address for the learner** (recommended, the pod IP changes with every restart). The file assumes the
+learner notebook is called `factoriognn-learner`; otherwise change the `statefulset:` line in
+`kubeflow/learner-service.yaml`. Don't rename the Service to the notebook's name: Kubeflow already uses that
+name for the notebook's own Service (the browser link), and `kubectl apply` would change that one instead.
 
 ```bash
 kubectl auth can-i create services
@@ -179,7 +181,7 @@ kubectl auth can-i create services
 kubectl apply -f ~/FactorioGNN/kubeflow/learner-service.yaml
 ```
 
-Workers then use `factoriognn-learner:5555`. If you may not create Services, use the learner's pod IP
+Workers then use `jimbo-hub:5555`. If you may not create Services, use the learner's pod IP
 (`hostname -i`, or the address the learner prints when training starts) and update it after restarts.
 
 ### 6.2 Worker notebooks
@@ -222,7 +224,7 @@ python3 ~/FactorioGNN/kubeflow/nettest.py check <address> <test key>
 ```
 
 Expect `OK`, a round trip of a few ms, and well above 25 MB/s upload. With the Service, check
-`factoriognn-learner:5555` too. If it fails with a timeout or connection refused although the address is
+`jimbo-hub:5555` too. If it fails with a timeout or connection refused although the address is
 right, the namespace blocks pod to pod traffic: ask the cluster admins to allow TCP port 5555 between the
 notebooks of the namespace (Istio AuthorizationPolicy).
 
@@ -232,7 +234,7 @@ notebooks of the namespace (Istio AuthorizationPolicy).
    shows `Learner listening on port 5555`. Without workers it waits.
 2. Each worker:
    ```bash
-   bash ~/FactorioGNN/kubeflow/worker.sh start factoriognn-learner:5555
+   bash ~/FactorioGNN/kubeflow/worker.sh start jimbo-hub:5555
    ```
    The worker stays on standby: when a run ends it waits for the next one and joins it by itself. Later
    `bash ~/FactorioGNN/kubeflow/worker.sh start` remembers the address.
