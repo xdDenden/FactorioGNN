@@ -1,38 +1,513 @@
 # FactorioHGNN
 
-**FactorioHGNN** is a specialized AI project designed to solve open ended logistic and optimization problems within the game *Factorio* using Hypergraph Neural Networks (HGNNs).
+**FactorioHGNN** teaches an agent (we call it *Jimbo* :3) to build factories in *Factorio* with a
+**Hypergraph Neural Network** trained by distributed deep Q-learning. Instead of reasoning in tokens like an LLM,
+the agent sees the factory as what it is: a graph of machines, belts, inserters and power poles, where one
+connection can link several machines at once (a hyperedge).
 
-CURRENTLY WE **DO NOT** RECOMMEND YOU INSTALL THIS. This is a prealpha in development version that has yet to be thoroughly tested. Also were limiting the game to red circuits without any mods or dlcs. 
+> [!WARNING]
+> **This is a research project, not a product. In general, please don't install it.**
+> It is pre-alpha, changes all the time, and assumes a fair amount of machine setup (Docker or a Kubernetes
+> cluster, a GPU, lots of RAM). The scope is deliberately small: vanilla Factorio 2.0.72, no mods besides our own
+> bridge, and the current goal stops at red circuits (electronic circuits). The setup sections below exist so the authors
+> and reviewers can reproduce runs, not as an invitation to run it at home. If you do anyway: have fun, and
+> expect sharp edges ^^
 
-Unlike generic Large Language Models (LLMs) that struggle with spatial reasoning and long term planning in complex logistical environments, FactorioHGNN leverages the natural graph structure of factories where belts, inserters, and assemblers form hyper edges in a graph to achieve superior reasoning capabilities.
+## Contents
 
-## Research Paper
+- [Research context](#research-context)
+- [How the system works](#how-the-system-works)
+- [Repository layout](#repository-layout)
+- [Setting up locally (Mac, Windows, Linux)](#setting-up-locally-mac-windows-linux)
+- [Setting up on Kubeflow](#setting-up-on-kubeflow)
+- [Configuration reference](#configuration-reference)
+- [License](#license)
 
-This project is the official implementation for the paper:
+---
 
-**FactorioHGNN: Superseding LLM reasoning in open ended logistic problems via Hypergraph Neural Networks**
-[📄 Link to Paper (Coming Soon)](#)
+## Research context
 
-## The Benchmark: Factorio Learning Environment (FLE)
+This repository is the implementation for my bachelors thesis or possible paper !!!
 
-This project aims to beat the scores of the **Factorio Learning Environment (FLE)**, a benchmark created by Jack Hopkins to test the limits of AI planning and spatial reasoning. While our Project does not implement the same benchmark and gym environment. The production score however will be comparable.
+It will be measured against the **Factorio Learning Environment (FLE)** by Jack Hopkins et al., a benchmark that shows
+how frontier LLMs struggle with the spatial reasoning and long horizon planning Factorio needs. We do not use the
+FLE gym environment itself, but our production score is built to be comparable with theirs once we get our agent to do useful things. We intend for this project to be a fun comparison to Jack Hopkins project. No malice intended
 
-While Hopkins' research highlights the limitations of frontier models (like Claude 3.5 Sonnet and GPT-4o) in handling the exponential complexity of Factorio, our approach moves away from token based reasoning. Instead, we utilize a purpose built HGNN to directly model the factory's topology, aiming to decisively beat the LLM score's Jack Hopkins et al. identified.
+- FLE repository: [JackHopkins/factorio-learning-environment](https://github.com/JackHopkins/factorio-learning-environment)
+- FLE paper: [Factorio Learning Environment (arXiv)](https://arxiv.org/abs/2503.09617)
 
-* **FLE Repository:** [JackHopkins/factorio-learning-environment](https://github.com/JackHopkins/factorio-learning-environment)
-* **FLE Paper:** [Factorio Learning Environment (arXiv)](https://arxiv.org/abs/2503.09617)
+---
 
-## Installation
-We currently do not recommend installation. Were working on major changes and upgrades.
-If you do want to get this running the main file to get running is train_dqn.py
-You need docker (also we recommend Streamlit to run streamlitupdate.py) and all the python packages within the code.
+## How the system works
 
-## Usage
+![FactorioHGNN architecture: each actor runs a Factorio server and the HGNN in a step loop, sends replay sequences to the learner and gets new weights back; the dashboard reads the learner's files](docs/architecture.svg)
 
 
-## Project Structure
+### 1. The game side
 
+Every actor runs its **own Factorio headless server** with a small mod, `rcon_bridge/` (Lua). The mod adds RCON
+commands such as `/scan_entities`, `/char_info`, `/build`, `/mine`, `/insert_into`, `/take`, `/c_recipe`,
+`/placeable` (the game's own "would this building fit here?" check) and `/advance` (run exactly N ticks).
+`rcon_bridge/rcon_bridge.py` is the Python client for those commands.
+
+The server is started either as a `factoriotools/factorio:2.0.72` **Docker container** (Mac/Windows, default) or
+as a plain **child process** of the actor (`SERVER_BACKEND = "process"`, for Kubernetes pods and Linux boxes
+without Docker). Both use the same files, flags and mods. Each actor gets its own folder
+`factorio_data/actor_<id>/` and its own ports (RCON `27015 + id`, game `34197 + id`).
+
+Each episode loads a random map from `SAVES_POOL/` (50 prepared "AiPlayground" maps), resets the character with
+a small starter kit, and plays `MAX_TIMESTEPS` agent steps. With `TICKS_PER_STEP = 50`, every step is exactly
+50 game ticks, so game time per step is the same on fast and slow machines. This can be adjusted up or down but with caution. Lower values mean each step gets learned on faster and batching is less effective but this will reduce speed significantly. Higher values will increase the gap between a tick ingame and the learner, learning on that data. The discount function we have accounts for this but we havent done research on what the perfect middleground is. We have decided on a default of 50 for now.
+
+### 2. What the agent sees
+
+`environment.py` (`FactorioEnv`) turns each game state into a graph:
+
+- **Nodes**: every building, every ore patch centre (found by DBSCAN + convex hulls in `OrePatchDetector.py`)
+  and the player. Each node has 172 features: position, energy, crafting state, machine contents
+  and one- ot type, status, mining target, recipe and rotation. The player node carries the inventory.
+- **Two hypergraphs**, concatenated into one incidence matrix `H`:
+  - `H_grid`: spatial neighbourhoods (everything in the same 10×10 tile cell),
+  - `H_func`: functional links from `Edging.py`: belts, inserters, pipes, power wires and power supply areas,
+    i.e. "what actually feeds what". It is only rebuilt when the set of buildings changes.
+- **The view window** is 17×17 tiles around the player. Every positional action targets one of these 289 cells. This is to allow the agent to have a reach without encountering numeric variance issues.
+
+### 3. The network
+
+`FactorioHGNN.py`: two hypergraph convolutions (with a skip connection so identical neighbourhoods can still be
+told apart), to attention pooling to one graph vector to an **LSTMCell** for memory across steps, into four Q-heads that
+pick an action **autoregressively**:
+
+1. **action** (8): `moveto, mine, craft, build, insert_into, take, change_recipe, wait`
+2. **item** (52), conditioned on the action
+3. **rotation** (4) and 4. **map cell** (17×17), conditioned on action and item
+
+`ActionMasking.py` removes everything the game would reject before the network chooses: only craftable
+recipes, only items a machine accepts, only cells where the building really fits (from `/placeable`), only
+rotations that fit on the chosen cell, and so on. The same masks are applied to the learning targets.
+
+### 4. Training
+
+`train_dqn.py` is an **Ape-X / R2D2-style** setup:
+
+- **Actors** (CPU, one process each) play episodes with epsilon-greedy exploration. Every actor has its own
+  exploration floor (Ape-X), so some keep exploring while others mostly exploit. Actor 0 regularly plays a
+  greedy evaluation episode on held out maps.
+- Episodes are cut into overlapping **sequences** (burn-in + `SEQ_LEN` trained steps + `N_STEP` look-ahead) and
+  sent to the learner as compact sparse tensors.
+- The **learner** (GPU if there is one: CUDA or Apple MPS) samples sequences, replays the LSTM through time and
+  trains with **n-step double DQN** targets. A replay ratio cap (`MAX_REPLAY_RATIO`) stops it from overfitting
+  to a small buffer when it is faster than the actors.
+- Weights flow back to the actors every `SYNC_INTERVAL` steps.
+
+### 5. Reward
+
+The reward is defined in one place, the `REWARD` table at the top of `environment.py`, with the reasoning for
+every number next to it. The guiding rule: **pay for what the factory does, not for what it looks like.** Every
+term is tied to something the game itself reports (a machine *working*, a product *finished*, an item obtained):
+working machines per step, new records of *working* connections (log scale), first time bonuses per machine type
+and recipe, finished products valued by how far up the chain they are, small *one time* inventory milestones,
+early hand-crafting, and a tiny penalty for failed actions. The comments there also document what the agent
+exploited before (unpowered assembler spam, recipe switching, ...) and how each loophole was closed.
+
+The comparable, unshaped numbers (working machines, products finished, failure rates, ...) are logged per
+episode next to the shaped return, and those are what experiments are compared on.
+
+### 6. Monitoring
+
+`StreamlitUpdate.py` is the control panel: start/stop training, edit every setting, watch each actor live, see
+the learner's pace and bottlenecks, and browse the metrics of past runs (`metrics_view.py`). Every run writes
+its own folder `metrics/runs/<run_id>/` (episode CSVs per actor, `learner.csv`, `run_info.json`), so a run can be
+copied to another machine as a whole.
+
+### 7. One machine vs. a cluster
+
+- **One machine** (default): learner and all actors run on the same machine and talk through a
+  `multiprocessing` queue and shared memory.
+- **Cluster** (`CLUSTER_MODE = True`): the learner runs alone in a GPU pod, and any number of **worker** pods
+  (`worker.py`) run actors and join or leave at any time. They talk over TCP through a key-authenticated
+  `multiprocessing` manager (`cluster.py`). See [Setting up on Kubeflow](#setting-up-on-kubeflow).
+
+---
+
+## Repository layout
+
+| Path | What it is |
+|---|---|
+| `train_dqn.py` | Entry point for training: actors, replay, learner, autosaves, metrics |
+| `worker.py` | Cluster worker: runs actors for a learner in another pod |
+| `cluster.py` | Cluster transport: learner-side `Hub`, worker side `RemoteLink`, cluster key |
+| `Actor.py` | Starts and stops one actor's Factorio server (Docker or process) |
+| `environment.py` | `FactorioEnv`: observations, reward, per-episode metrics |
+| `FactorioHGNN.py` | The network and the feature/hypergraph builders |
+| `ActionMasking.py` | Legal action masks for every head |
+| `Edging.py` | Functional edges (belts, inserters, pipes, power) between buildings |
+| `OrePatchDetector.py` | Ore patches and forests from raw tile positions |
+| `features.py`, `parsers.py`, `mappings.py` | Raw game data → feature rows; id tables for items, machines, recipes, research |
+| `GNNtoFactorio.py` | Turns a chosen action into RCON commands |
+| `RunConfig.py` | All settings (`Config`), loaded from `user_config.json` and `FGNN_*` environment variables |
+| `StreamlitUpdate.py`, `metrics_view.py` | Dashboard and metrics browser |
+| `launcher.py` | One entry point for dashboard / training / play (also used for PyInstaller builds) |
+| `PlayFactorioWithWeights.py` | Watch a trained model play (outdated, see below) |
+| `rcon_bridge/` | The Factorio mod (Lua) and its Python RCON client |
+| `SAVES_POOL/` | The training and evaluation maps |
+| `server-settings.json` | Template for every actor's Factorio server settings |
+| `kubeflow/` | Scripts and a detailed runbook for Kubeflow |
+| `tools/bench_learner.py` | Benchmark of one learner update, without Factorio |
+| `graph_utils.py`, `plotting.py` | Older debugging/plotting helpers. Not fully deprecated but not tested in months(yEd export, legacy CSV plots) |
+
+Created at runtime (not part of the repo): `factorio_data/` (per-actor servers), `metrics/runs/`,
+`autosave*.pth` and `jimbo_dqn_weights*.pth` (checkpoints), `user_config.json` (your saved settings),
+`dashboard_state.json` and `actor_*_state.json` (live dashboard data).
+
+---
+
+## Setting up locally (Mac, Windows, Linux)
+
+> Again: research code, not meant for general installation. This is how *we* run it.
+
+### What you need
+
+| | |
+|---|---|
+| **Python** | 3.11 or newer (we use 3.13 on the Mac) |
+| **Docker** | Docker Desktop (Mac/Windows) or `dockerd` (Linux). Linux without Docker: see [Without Docker](#linux-without-docker) |
+| **GPU** | Optional but strongly recommended for the learner: NVIDIA with CUDA, or Apple Silicon (MPS) |
+| **CPU / RAM** | About **1.3 CPU cores and 1.5 GiB RAM per actor** (incl. its Factorio server), plus ~4 cores and ~10 GiB for the learner. Start with 2 actors and go up |
+| **Disk** | A few GB free |
+| **Factorio** | Nothing to install: the Docker image `factoriotools/factorio:2.0.72` brings the headless server |
+
+### 1. Get the code and a Python environment
+
+```bash
+git clone https://github.com/xdDenden/FactorioGNN.git
+cd FactorioGNN
+python3 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+```
+
+### 2. Install PyTorch (depends on your machine), then everything else
+
+PyTorch is not in `requirements.txt` because the right build depends on the hardware:
+
+```bash
+# Mac (Apple Silicon, MPS):
+pip install torch==2.8.0
+
+# Windows / Linux with an NVIDIA GPU:
+pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+```
+
+```bash
+pip install -r requirements.txt
+```
+
+Check that the GPU is visible (`True` for CUDA; on a Mac check `torch.backends.mps.is_available()` instead):
+
+```bash
+python -c "import torch; print(torch.cuda.is_available())"
+```
+
+If the learner ends up on the CPU, `train_dqn.py` prints a big warning box at start-up. The usual cause on
+Windows/Linux is a CPU-only PyTorch from a plain `pip install torch`.
+
+### 3. Docker
+
+Start Docker Desktop and pull the Factorio image once (otherwise the first actor start waits for the download
+and may time out):
+
+```bash
+docker pull factoriotools/factorio:2.0.72
+```
+
+Each actor starts a container called `factorio_actor_<id>` and maps RCON to host port `27015 + id` and the game
+port to `34197 + id` (UDP). Make sure those ports are free.
+
+### 4. Start the dashboard 
+
+```bash
+streamlit run StreamlitUpdate.py
+```
+We do recommend using the launcher.py as its easier and more convenient but not using the dashboard or the launcher is still possible.
+ `python launcher.py` opens at <http://localhost:8501>.
+
+- **Startup Parameters** tab: set `NUM_ACTORS` (start small, e.g. 2), `NUM_EPISODES`, `MAX_TIMESTEPS` and so on,
+  then save. Settings are stored in `user_config.json`.
+- **Sidebar → Start Training**: launches `train_dqn.py` in the background.
+- **Live Telemetry**: one tab per actor, the learner's status, and the metrics of current and past runs.
+
+### 5. Or train without the dashboard
+
+```bash
+python train_dqn.py
+```
+
+A quick smoke test (2 actors, 100-step episodes) that exercises the whole loop in a few minutes:
+
+```bash
+FGNN_NUM_ACTORS=2 FGNN_MAX_TIMESTEPS=100 python train_dqn.py
+```
+
+Good signs: `Server is ONLINE and responding`, then `Episode N done` lines.
+
+### 6. Stopping and resuming
+
+- Stop with the dashboard's **Stop** button, `Ctrl+C`, or by creating the file `.stop_train` in the repo folder.
+  Every actor finishes cleanly and removes its container; the learner writes a final autosave.
+- Starting again **continues from the newest autosave** (networks, optimizer and, if it was saved, the replay
+  buffer). Delete `autosave*.pth` to start from scratch.
+
+### 7. What you get
+
+| | |
+|---|---|
+| `metrics/runs/<run_id>/` | `episodes_actor_<i>.csv`, `eval_actor_0.csv`, `learner.csv`, `run_info.json` |
+| `autosave.pth` | newest full checkpoint (with replay buffer) |
+| `autosave_u<updates>_<time>.pth` | rolling small checkpoints (`NUM_AUTOSAVES`) |
+| `jimbo_dqn_weights.pth` (+ rolling copies) | policy weights, e.g. for the play mode |
+
+### Linux without Docker
+
+Set `SERVER_BACKEND` to `process` and point `FACTORIO_BINARY` at a Factorio 2.0.72 headless install.
+`kubeflow/setup.sh` works on any Linux machine and sets up a venv, PyTorch with CUDA and Factorio headless in
+your home folder:
+
+```bash
+bash kubeflow/setup.sh
+```
+
+```bash
+FGNN_SERVER_BACKEND=process ~/venvs/factoriognn/bin/python train_dqn.py
+```
+
+In this mode RCON and the game port listen on `127.0.0.1` only, and on Linux a server is ended automatically if
+its actor process dies.
+
+### Watching a trained model (outdated)
+
+`PlayFactorioWithWeights.py` (or *Play* in the dashboard) loads `jimbo_dqn_weights.pth` and plays maps in an
+endless loop. It hasn't kept up with the latest training changes, so treat it as a rough preview.
+
+### Remote viewing
+
+The dashboard's sidebar can open an **ngrok** tunnel so you can watch a run from elsewhere. Be careful: whoever
+has that link can also start/stop training and change settings @hussarrar.
+
+---
+
+## Setting up on Kubeflow
+
+This is how we train at scale on a university Kubeflow cluster. Pods can't run Docker, so every actor starts its
+Factorio server as a normal child process (`SERVER_BACKEND = "process"`). Everything is driven by the scripts
+in `kubeflow/`, and the much more detailed runbook with troubleshooting lives in
+[`kubeflow/README.md`](kubeflow/README.md). The sizes below are what fit *our* cluster; yours will differ.
+
+There are two ways to run:
+
+- **Run 1, one notebook**: learner + 25–30 actors in one big notebook with a GPU. Simplest.
+- **Run 2, a cluster**: the learner in a small GPU notebook, actors in any number of CPU notebooks. Needed when
+  GPU nodes limit the CPUs per notebook (ours: 16), which isn't enough for many actors.
+
+### The scripts
+
+| Script | What it does |
+|---|---|
+| `kubeflow/setup.sh` | One time setup: venv in `~/venvs/factoriognn`, PyTorch with CUDA, packages, Factorio headless in `~/factorio`, jupyter-server-proxy, checks |
+| `kubeflow/dashboard.sh start\|stop\|status\|log` | Runs the dashboard in the background; training started from it uses the process backend |
+| `kubeflow/worker.sh setkey\|start\|stop\|status\|log\|key` | Run 2: worker notebooks and the shared cluster key |
+| `kubeflow/nettest.py serve\|check` | Run 2: can the notebooks reach each other, and how fast |
+| `kubeflow/learner-service.yaml` | Run 2: a fixed address `jimbo-hub:5555` for the learner |
+| `kubeflow/usage.sh` | CPU (incl. throttling), memory, shared memory, disk, servers, GPU: how many actors fit |
+
+### Step 1: code and setup (every notebook, once)
+
+In the notebook's terminal:
+
+```bash
+git clone -b Kubeflow https://github.com/xdDenden/FactorioGNN.git ~/FactorioGNN
+```
+
+```bash
+bash ~/FactorioGNN/kubeflow/setup.sh
+```
+
+The first run takes a few minutes (PyTorch alone is ~3 GB). Everything lands in your home folder, which is the
+notebook's workspace volume, so it survives restarts. Later updates: `cd ~/FactorioGNN && git pull`.
+
+### Step 2: smoke test
+
+```bash
+cd ~/FactorioGNN && FGNN_SERVER_BACKEND=process FGNN_NUM_ACTORS=2 FGNN_MAX_TIMESTEPS=60 ~/venvs/factoriognn/bin/python train_dqn.py
+```
+
+Look for `Server is ONLINE and responding` and `Episode N done`, then stop with `Ctrl+C`.
+
+### Run 1: everything in one notebook
+
+**Create the notebook.** Only one notebook can mount a workspace volume at a time, so delete the test notebook
+first (the volume stays) and attach its volume to the new one:
+
+| Field | Value |
+|---|---|
+| Image | JupyterLab, e.g. `kubeflownotebookswg/jupyter-pytorch-full:v1.8.0` (CUDA PyTorch comes from `setup.sh`) |
+| CPU / memory | e.g. **40** CPUs, **64** Gi (rule of thumb: 1.3 CPUs + 1.5 GiB per actor, + ~4 CPUs / ~10 GiB for the learner) |
+| GPUs | 1 |
+| Workspace volume | attach the existing one (`kubectl get pvc` lists it) |
+| Advanced options | **Enable Shared Memory**: actors read the policy weights through `/dev/shm` |
+
+**Start the dashboard:**
+
+```bash
+bash ~/FactorioGNN/kubeflow/dashboard.sh start
+```
+
+It prints the link, `https://<kubeflow host>/notebook/<namespace>/<notebook>/proxy/8501/` (keep the trailing
+slash). It goes through the notebook's own Jupyter via jupyter-server-proxy; if it shows a 404, stop and start
+the notebook once so Jupyter loads the proxy, then start the dashboard again. Training is started, stopped and
+configured in the dashboard as on a local install. `dashboard.sh stop` only stops the dashboard, never a running
+training.
+
+**Scale up in steps** so a limit shows up before it costs a run: start with `NUM_ACTORS = 8`, wait until all
+servers are online, check
+
+```bash
+bash ~/FactorioGNN/kubeflow/usage.sh
+```
+
+then stop, go to 16, then 28. Training continues from the autosave each time. Watch for:
+
+- **CPU throttled** above ~20% of periods means too many actors for the CPU limit.
+- **Memory** near the limit so Kubernetes kills the whole notebook there. Keep 10–15% free.
+- **Learner waiting share / UTD ratio** in the dashboard: more actors only help while the learner keeps up. If
+  the learner never waits and the replay ratio stays below `MAX_REPLAY_RATIO`, the GPU is the limit. So this should always be above 1 and wont exceed 8.
+- **Shm** (`/dev/shm`) must not fill up.
+
+### Run 2: learner on a GPU node, actors on CPU nodes
+
+![Run 2: the learner notebook (GPU node) runs train_dqn.py with CLUSTER_MODE and the dashboard; worker notebooks on CPU nodes connect through the Service jimbo-hub:5555, send replay data, episode rows and live status, and get new weights and the stop signal back](docs/cluster.svg)
+
+How a cluster run behaves:
+
+- Workers can join and leave during the whole run. A new worker joins within seconds; a vanished one is
+  dropped after 60 s without heartbeat.
+- The run length is **`RUN_TOTAL_EPISODES`** (training episodes of the whole run, whoever plays them; 0 = until
+  Stop). `NUM_ACTORS` and `NUM_EPISODES` don't apply to the learner in this mode.
+- Actor ids are handed out by the learner in joining order. Exploration floors are spread over the ids with the
+  golden ratio, so any number of actors covers the whole range, and late joiners start their epsilon decay at
+  the current average instead of at 1.0.
+- All training settings come from the learner; workers only keep machine settings (Factorio binary, ports,
+  actor count). A worker with different training code is refused, so `git pull` in every notebook.
+
+**1. Learner notebook** (e.g. `factoriognn-learner`, 10 CPUs, 24 Gi, 1 GPU, the existing volume):
+
+```bash
+cd ~/FactorioGNN && git pull && bash kubeflow/dashboard.sh start
+```
+
+```bash
+bash ~/FactorioGNN/kubeflow/worker.sh key
+```
+
+The second command creates the **cluster key** once and shows it. Workers need it to connect; without it the
+learner refuses every connection (everything sent over the wire is pickled, and pickle can run code, so the key
+handshake happens before anything is unpickled). It lives in `~/.fgnn_cluster_key`, never in git.
+
+**2. A fixed address for the learner** (recommended, the pod IP changes on every restart). The Service assumes
+the learner notebook is called `factoriognn-learner`; otherwise edit the `statefulset:` selector in
+`kubeflow/learner-service.yaml`. 
+
+```bash
+kubectl auth can-i create services
+```
+
+```bash
+kubectl apply -f ~/FactorioGNN/kubeflow/learner-service.yaml
+```
+
+Without permission to create Services, use the learner's pod IP (`hostname -i`) and update it after restarts.
+
+**3. Worker notebooks**, each with its **own new volume** (a volume attaches to one node only), no GPU (that puts
+it on a CPU node), e.g. 40 CPUs / 64 Gi, Shared Memory on. Once per worker:
+
+```bash
+git clone -b Kubeflow https://github.com/xdDenden/FactorioGNN.git ~/FactorioGNN && bash ~/FactorioGNN/kubeflow/setup.sh
+```
+
+```bash
+bash ~/FactorioGNN/kubeflow/worker.sh setkey
+```
+
+(`setkey` asks for the key from step 1; it is not echoed.)
+
+**4. Test the network once.** Kubeflow puts an Istio proxy next to every notebook, which can block traffic
+between notebooks. On the learner (leave it running):
+
+```bash
+python3 ~/FactorioGNN/kubeflow/nettest.py serve
+```
+
+On a worker, with the address and test key that `serve` printed:
+
+```bash
+python3 ~/FactorioGNN/kubeflow/nettest.py check <address> <test key>
+```
+
+Expect `OK`, a round trip of a few ms and well above 25 MB/s upload; check `jimbo-hub:5555` too. A timeout or
+"connection refused" with the right address means the namespace blocks pod-to-pod traffic: ask the cluster
+admins to allow TCP port 5555 between the namespace's notebooks (Istio AuthorizationPolicy).
+
+**5. Run it.**
+
+1. Learner dashboard: tick **`CLUSTER_MODE`**, set **`RUN_TOTAL_EPISODES`**, save, start training. The log shows
+   `Learner listening on port 5555`; without workers it just waits.
+2. Each worker:
+   ```bash
+   bash ~/FactorioGNN/kubeflow/worker.sh start jimbo-hub:5555
+   ```
+   The worker sizes its actor count from its CPUs and memory SO SET YOUR LIMITS FOR CPU AND RAM BEFOREHAND!!!!! (or `FGNN_WORKER_ACTORS=20`), stays on standby
+   between runs and joins the next run by itself. Later, `worker.sh start` without an address reuses the last one.
+3. The dashboard shows the run's progress, a **Cluster Workers** table and one tab per playing actor.
+4. **Stop** in the dashboard ends the run everywhere: workers hear it within 5 s, actors finish and stop their
+   servers, the learner saves. `worker.sh stop` only takes that one worker out.
+
+### Things worth knowing on Kubeflow
+
+- **Security:** in process mode RCON and the game port listen on `127.0.0.1` only, and nobody can join the
+  servers (empty whitelist). The learner port is protected by the cluster key.
+- **Threads:** inside a pod Python sees every core of the node (e.g. 128) although the pod may use only 40.
+  `train_dqn.py` reads the real cgroup limit and gives each actor 1 thread and the learner a handful.
+- **Settings without editing files:** any `FGNN_<FIELD>=value` environment variable overrides that `Config`
+  field for the dashboard, the training and every actor (e.g. `FGNN_NUM_ACTORS=28`).
+- **Long runs:** if the notebook is stopped (maintenance, idle culling, memory limit), training stops too and
+  continues from the autosave when started again.
+- **Logs:** `~/FactorioGNN/logs/dashboard.log` and `~/FactorioGNN/logs/worker.log`.
+
+---
+
+## Configuration reference
+
+All settings live in the `Config` dataclass in `RunConfig.py`, each with a comment. They are read in this order:
+
+1. the defaults in `RunConfig.py`,
+2. `user_config.json` (written by the dashboard's *Startup Parameters* tab),
+3. `FGNN_<FIELD>` environment variables (handy for pods, jobs and one off tests).
+
+The ones you'll touch most:
+
+| Setting | Meaning |
+|---|---|
+| `NUM_ACTORS`, `NUM_EPISODES` | actors on this machine and episodes each (one-machine mode) |
+| `MAX_TIMESTEPS`, `TICKS_PER_STEP` | steps per episode, game ticks per step |
+| `SERVER_BACKEND`, `FACTORIO_BINARY` | `docker` or `process`, and where the headless binary is |
+| `LR`, `GAMMA`, `BATCH_SIZE`, `BUFFER_SIZE`, `TARGET_UPDATE` | the usual DQN knobs |
+| `SEQ_LEN`, `BURN_IN`, `N_STEP` | sequence replay layout |
+| `EPSILON_*`, `PER_ACTOR_EPSILON` | exploration schedule and per-actor floors |
+| `MAX_REPLAY_RATIO` | max trained steps per new actor step (0 = no cap) |
+| `EVAL_EVERY_EPISODES`, `EVAL_HOLDOUT_MAPS` | greedy evaluation cadence and held-out maps |
+| `CLUSTER_MODE`, `RUN_TOTAL_EPISODES`, `LEARNER_ADDRESS`, `WORKER_ACTORS` | cluster mode |
+
+---
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+MIT, see [LICENSE](LICENSE).
