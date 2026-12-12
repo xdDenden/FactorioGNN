@@ -27,7 +27,7 @@ same files, flags and mods as the `factoriotools/factorio:2.0.72` container. Mac
 
 ## 1. Get the code into the notebook
 
-On your own computer: commit and push the `Kubeflow` branch. Then in the notebook's terminal:
+In the notebook's terminal:
 
 ```bash
 git clone -b Kubeflow https://github.com/xdDenden/FactorioGNN.git ~/FactorioGNN
