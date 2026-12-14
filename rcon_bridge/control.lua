@@ -764,7 +764,8 @@ end)
 -- moved to the nearest spot within WALK_SNAP_RADIUS where the character fits, BEFORE asking for a path: he can't
 -- see which tiles are walkable, and "walk next to the furnace" is what he means anyway. Run 20261214_042552_linux
 -- without this: 17-27% of all walks were no_path, a greedy eval tried 994 walks and 61% of them failed.
--- Still no_path: nothing walkable nearby (middle of a lake) or walled in, which he can actually learn to avoid.
+-- Still no_path: nothing walkable nearby (middle of a lake) or walled in. He can't learn to avoid those either (run
+-- 20261214_155855_linux: a greedy eval sent 488 walks into no_path), so the env masks them for a while (WALK_BLOCK_STEPS).
 -- ============================================================================================================
 local WALK_GOAL_RADIUS = 1.5     -- close enough (the target is often a building he wants to stand next to)
 local WALK_SNAP_RADIUS = 3       -- how far an unwalkable target may be moved (gets out of a 3x3 building/shore)

@@ -194,6 +194,7 @@ def get_action_masks(
         grid_steps: int = GRID,
         patches: Optional[List[Dict]] = None,
         move_state: Optional[Dict] = None,
+        blocked_walks: Optional[Set[Tuple[int, int]]] = None,
         tree_tiles: Optional[Set[Tuple[int, int]]] = None,
         placeable: Optional[Dict[int, np.ndarray]] = None
 ):
@@ -203,6 +204,8 @@ def get_action_masks(
     available_items: what research has unlocked (mappings.get_available_items)
     bounds:          the view window (features.compute_bounds), patches: ore patches (OrePatchDetector)
     move_state:      FactorioEnv.move_state (no new MOVETO while one is running)
+    blocked_walks:   world tiles a MOVETO may not target (walks there just came back no_path, see
+                     environment.WALK_BLOCK_STEPS)
     tree_tiles:      exact tiles with a tree on them
     placeable:       {item_id: [rotations, 289]} from the game's own placement check (None = centre-tile fallback)
 
@@ -261,10 +264,18 @@ def get_action_masks(
 
     loaded_patches = patches if patches is not None else []
 
-    # MOVETO: anywhere in view, unless a move is still running
+    # MOVETO: anywhere in view, unless a move is still running or the target just failed to path
     action_mask[MOVETO] = 0.0 if (move_state and move_state.get('active')) else 1.0
     item_mask[MOVETO, 0] = 1.0
     spatial_mask[MOVETO, :] = 1.0
+    if blocked_walks:
+        for gy in range(grid_steps):
+            for gx in range(grid_steps):
+                # The tile the env sends to /moveto for this cell (same rounding as MINE below)
+                if (int(round(min_x + gx * step_x)), int(round(min_y + gy * step_y))) in blocked_walks:
+                    spatial_mask[MOVETO, gy * grid_steps + gx] = 0.0
+        if not spatial_mask[MOVETO].any():
+            action_mask[MOVETO] = 0.0
 
     # MINE
     # Ore patches: convex hull (our maps have contiguous patches without holes, and the hull test is cheap).

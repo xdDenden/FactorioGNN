@@ -221,6 +221,16 @@ STATUS_WORKING = 1  # defines.entity_status.working (checked live: Factorio 2.0.
 # A walk across the whole 17x17 view takes ~2 steps at TICKS_PER_STEP 50
 MOVE_TIMEOUT_STEPS = 20
 
+# Walk targets that just came back no_path are masked for a while (ActionMasking, blocked_walks). He can't see
+# which tiles are walkable (water isn't in the graph), so he can't learn to avoid a lake, and a failed walk
+# changes nothing: same state, same greedy pick, same no_path. Run 20261214_155855_linux: moveto failed 30-52%
+# of the time once epsilon was low, and a greedy eval sent 488 walks that ALL failed >_<
+# The failed tile and its neighbours (Chebyshev radius WALK_BLOCK_RADIUS, in world tiles so it survives him
+# walking elsewhere) stay masked for WALK_BLOCK_STEPS steps; after that the area may have changed (trees mined,
+# buildings gone), so he may try again. Each repeat failure blocks the next 3x3, so a lake fills up quickly.
+WALK_BLOCK_STEPS = 200    # 10000 ticks at TICKS_PER_STEP 50 (~2.8 min of game time)
+WALK_BLOCK_RADIUS = 1
+
 # Machines that are paid for working: they mine, smelt, craft or research something. Infrastructure
 # (offshore pump, boiler, steam engine) is left out so it can't be spammed for a steady income.
 PAID_WORKING = PRODUCTION_ENTITIES - {"offshore-pump", "boiler", "steam-engine"}
@@ -283,6 +293,7 @@ class FactorioEnv:
         # A move runs over several steps; while it's active, new moves are masked (see ActionMasking).
         # Its end comes from the game (/char_info "walk", see WALKING in control.lua); the timer is only a backstop
         self.move_state = {'active': False, 'target': (0.0, 0.0), 'timer': 0}
+        self.failed_walks = {}        # (tile x, tile y) -> self.steps when a walk there came back no_path
 
         self._placeable_key = None    # cache key / result of the game's own placement check
         self._placeable = None
@@ -411,9 +422,18 @@ class FactorioEnv:
             bounds=self.current_bounds,
             patches=self.current_patches,
             move_state=self.move_state,
+            blocked_walks=self._blocked_walks(),
             tree_tiles=self.tree_tiles,
             placeable=self._get_placeable(inventory),
         )
+
+    def _blocked_walks(self):
+        """World tiles a MOVETO may not target right now (see WALK_BLOCK_STEPS)."""
+        # Forget the old ones first, so the dict stays small over a 2000-step episode
+        self.failed_walks = {t: s for t, s in self.failed_walks.items() if self.steps - s < WALK_BLOCK_STEPS}
+        r = WALK_BLOCK_RADIUS
+        return {(x + dx, y + dy) for (x, y) in self.failed_walks
+                for dx in range(-r, r + 1) for dy in range(-r, r + 1)}
 
     def _get_placeable(self, inventory):
         """
@@ -659,6 +679,9 @@ class FactorioEnv:
             if walk in ('no_path', 'stuck'):
                 move_failed = True
                 self.move_state['active'] = False
+                if walk == 'no_path':  # stuck isn't the target's fault (got blocked on the way), so it isn't blocked
+                    tx, ty = self.move_state['target']
+                    self.failed_walks[(int(round(tx)), int(round(ty)))] = self.steps
                 self.failures_by_type['moveto'] += 1
                 self.failure_reasons[f"moveto: {walk}"] += 1
             elif walk in ('arrived', 'idle') or self.move_state['timer'] >= MOVE_TIMEOUT_STEPS:
