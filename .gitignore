@@ -1,8 +1,11 @@
 # Everything a run creates. None of it belongs in git (some of it is huge, some of it holds the RCON password).
 
-# Checkpoints and weights (autosave.pth alone can be several GB with its replay buffer)
+# Checkpoints and weights (the replay buffer next to autosave.pth can be 10+ GB)
 *.pth
 *.pth.tmp
+*_buffer/
+*_buffer.tmp/
+*_buffer.old/
 uploaded_weights/
 
 # Per-actor Factorio server folders and run output

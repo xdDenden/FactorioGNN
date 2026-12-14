@@ -1,12 +1,21 @@
 """
 Autosaves of the learner: what is written, how it's kept from filling the disk, and how a run resumes.
 
-    autosave.pth                     networks + optimizer + REPLAY BUFFER (only the newest copy has the buffer)
+    autosave.pth                     networks + optimizer of the newest full save
+    autosave_buffer/part_*.pth       ... and its REPLAY BUFFER, in parts of BUFFER_PART_SEQS sequences
     autosave_u<updates>_<time>.pth   networks + optimizer, rolling (NUM_AUTOSAVES), ~20 MB each
     jimbo_dqn_weights[_u...].pth     policy weights only, rolling (NUM_WEIGHTAUTOSAVE)
 
 Every file is written to <name>.tmp first and renamed, so a crash mid-save never corrupts the last good one.
-(A leftover *.pth.tmp is such an interrupted save. Nothing reads it, it's safe to delete.)
+(A leftover *.pth.tmp or autosave_buffer.tmp/ is such an interrupted save. Nothing reads it, it's safe to delete.)
+
+Why the buffer is in parts: torch.save pickles everything that isn't a tensor (the masks are numpy arrays) into
+one bytes object in RAM and then copies it. The masks are about half the buffer, so saving it in one go needed
+about the buffer's own size again ON TOP of it (measured: 0.48 GiB pickled per 0.95 GiB of buffer, held twice).
+Dec 14 2026 (BUFFER_SIZE 250000, ~15 GiB of buffer): the first autosave pushed the learner pod past its
+32 GiB and the OOM killer took the learner, and the hub with it, so every worker died with EOFError. The memory
+metric (every 30 s) never saw the spike, it was at 18 GiB. In parts the extra RAM is one part's worth.
+Older autosave.pth files with the buffer inside ('memory') still load.
 """
 import glob
 import os
@@ -18,6 +27,7 @@ import torch
 from replay import SEQ_FORMAT_VERSION
 
 MIN_FREE_DISK_GB = 5.0  # never let an autosave take the disk below this (Docker/Factorio need space too)
+BUFFER_PART_SEQS = 250  # sequences per buffer part: ~0.3 GB each, so saving needs ~0.6 GB extra RAM, not ~15
 
 
 def _atomic_torch_save(obj, target_path):
@@ -48,6 +58,71 @@ def _prune_old_files(pattern, max_keep):
             pass
 
 
+def _buffer_dir(base_path):
+    return f"{os.path.splitext(base_path)[0]}_buffer"
+
+
+def _size_gb(path):
+    """A file's or a whole folder's size in GB (0 if it isn't there)."""
+    if os.path.isfile(path):
+        return os.path.getsize(path) / 1e9
+    return sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(path) for f in fs) / 1e9
+
+
+def _save_buffer(memory, base_path):
+    """
+    The replay buffer as <stem>_buffer/part_00000.pth, ... (BUFFER_PART_SEQS sequences each). Written into
+    <stem>_buffer.tmp/ and swapped in at the end, so a crash mid-save leaves the last complete buffer alone.
+    Returns how many sequences were saved.
+    """
+    final = _buffer_dir(base_path)
+    tmp, old = f"{final}.tmp", f"{final}.old"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    try:
+        part, n = [], 0
+        for seq in memory.buffer:
+            part.append(seq)
+            if len(part) == BUFFER_PART_SEQS:
+                torch.save(part, os.path.join(tmp, f"part_{n // BUFFER_PART_SEQS:05d}.pth"))
+                n += len(part)
+                part = []
+        if part:
+            torch.save(part, os.path.join(tmp, f"part_{n // BUFFER_PART_SEQS:05d}.pth"))
+            n += len(part)
+        with open(os.path.join(tmp, "complete"), "w") as f:  # load_checkpoint ignores a folder without this
+            f.write(str(n))
+        # Swap: two renames, the old buffer is only deleted once the new one is in place
+        shutil.rmtree(old, ignore_errors=True)
+        if os.path.exists(final):
+            os.replace(final, old)
+        os.replace(tmp, final)
+        shutil.rmtree(old, ignore_errors=True)
+        return n
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
+def _load_buffer(base_path):
+    """The sequences _save_buffer wrote, or None if there is no complete buffer folder."""
+    folder = _buffer_dir(base_path)
+    try:
+        with open(os.path.join(folder, "complete")) as f:
+            expected = int(f.read())
+        out = []
+        for part in sorted(glob.glob(os.path.join(folder, "part_*.pth"))):
+            out.extend(torch.load(part, weights_only=False))
+    except (OSError, ValueError, RuntimeError, EOFError) as e:
+        if os.path.exists(folder):
+            print(f"Replay buffer in {folder} unreadable ({e}), starting with an empty buffer.")
+        return None
+    if len(out) != expected:
+        print(f"Replay buffer in {folder} has {len(out)} of {expected} sequences, starting with an empty buffer.")
+        return None
+    return out
+
+
 def _free_gb(path):
     try:
         return shutil.disk_usage(os.path.dirname(os.path.abspath(path)) or ".").free / 1e9
@@ -58,7 +133,7 @@ def _free_gb(path):
 def save_checkpoint(base_path, policy_net, target_net, optimizer, memory, total_steps_ingested, updates_done, cfg):
     """
     Writes all three kinds of file (see the module docstring). The buffer is the big part, so it only goes into
-    autosave.pth: keeping it in every rolling copy too multiplied the disk use.
+    autosave.pth (in parts, see the module docstring): keeping it in every rolling copy too multiplied the disk use.
     Before the buffer is written, the free disk space is checked; if it's short, the buffer is skipped with a
     warning instead of filling the disk. A failed save never stops training.
     """
@@ -81,16 +156,20 @@ def save_checkpoint(base_path, policy_net, target_net, optimizer, memory, total_
     except Exception as e:
         print(f"[Autosave] WARNING: rolling checkpoint failed: {e}")
 
-    # 2. Newest full checkpoint with the replay buffer (overwritten each time)
-    #    Needs room for the new copy next to the old one until the rename, plus the safety margin.
-    old_size = os.path.getsize(base_path) / 1e9 if os.path.exists(base_path) else 0.0
+    # 2. Newest full checkpoint with the replay buffer (overwritten each time). Buffer first, then autosave.pth:
+    #    autosave.pth being newer than the rolling file is what makes load_checkpoint pick it (with the buffer).
+    #    Needs room for the new copy next to the old one until the swap, plus the safety margin.
+    old_size = _size_gb(base_path) + _size_gb(_buffer_dir(base_path))
     free = _free_gb(base_path)
     if free - max(old_size, 1.0) < MIN_FREE_DISK_GB:
         print(f"[Autosave] WARNING: only {free:.1f} GB free, replay buffer NOT saved "
               f"(needs ~{max(old_size, 1.0):.1f} GB + {MIN_FREE_DISK_GB:.0f} GB margin). Networks are saved.")
     else:
         try:
-            _atomic_torch_save({**nets, 'memory': memory.buffer}, base_path)
+            t = time.time()
+            n = _save_buffer(memory, base_path)
+            _atomic_torch_save({**nets, 'buffer_seqs': n}, base_path)
+            print(f"[Autosave] Replay buffer saved: {n} sequences in {time.time() - t:.0f} s.")
         except Exception as e:
             print(f"[Autosave] WARNING: full checkpoint failed: {e}")
 
@@ -113,8 +192,9 @@ def save_checkpoint(base_path, policy_net, target_net, optimizer, memory, total_
 def load_checkpoint(base_path, policy_net, target_net, optimizer, memory):
     """
     Loads the newest valid checkpoint. Returns (total_steps_ingested, updates_done), (0, 0) for a fresh start.
-    autosave.pth (with the replay buffer) wins unless a rolling checkpoint is newer (e.g. the buffer was skipped
-    for lack of disk space); a rolling one restores the networks and optimizer with an empty buffer.
+    autosave.pth wins unless a rolling checkpoint is newer (e.g. the buffer save was skipped or failed).
+    The replay buffer is the last complete autosave_buffer/ either way: it doesn't have to match the networks'
+    exact version (replay is off-policy anyway), and an older buffer beats an empty one.
     Falls back to older files if one is corrupted.
     """
     stem, ext = os.path.splitext(base_path)
@@ -136,7 +216,10 @@ def load_checkpoint(base_path, policy_net, target_net, optimizer, memory):
             optimizer.load_state_dict(checkpoint['optimizer'])
             # Only sequences in the current format survive; older layouts (and the even older single-transition
             # buffers) would crash or silently confuse the learner, see replay.SEQ_FORMAT_VERSION
-            old_buf = checkpoint.get('memory', [])
+            # The buffer: inside the file (autosave.pth before Dec 14 2026) or the last complete one in parts
+            old_buf = checkpoint.get('memory')
+            if old_buf is None:
+                old_buf = _load_buffer(base_path) or []
             memory.buffer.clear()
             memory.buffer.extend(t for t in old_buf if isinstance(t, dict) and t.get("v") == SEQ_FORMAT_VERSION)
             if len(memory.buffer) < len(old_buf):
