@@ -16,6 +16,7 @@ logs/
 user_config.json
 dashboard_state.json
 actor_*_state.json
+play_state.json
 
 # Control files: pids and stop flags
 .train.pid

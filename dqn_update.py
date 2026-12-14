@@ -3,31 +3,37 @@ One gradient step of the learner: n-step double DQN on a batch of replay sequenc
 
     sequence_update(...)          the whole step, called by train_dqn.learner_loop
       build_sequence_batch(...)   lays the sequences out on one time axis, all graphs in one padded tensor batch
-      unroll(...)                 graph encoder on every graph at once, then the LSTM step by step
+      unroll(...)                 graph encoder on every graph at once, then the LSTM over the whole sequence
       masked_greedy_value(...)    the bootstrap value: policy net picks a LEGAL action, target net scores it
 
 The action is chosen by four heads one after another (action -> item -> rotation + cell), so a "Q-value" here
 is the mean over the heads an action actually uses (branching-DQN style), and each head is trained only on
 the rows that use it.
 """
+import warnings
+
 import numpy as np
 import torch
 import torch.nn as nn
+from torch.nn.utils.rnn import pack_padded_sequence
 
-from mappings import BUILD, WAIT, ITEM_ACTIONS, NO_MAP_ACTIONS
+from FactorioHGNN import hypergraph_adjacency, hypergraph_adjacency_sparse
+from mappings import BUILD, WAIT, ITEM_ACTIONS, NO_MAP_ACTIONS, ACTION_MAP
 from replay import packed_rotations
+
+# Which heads each action uses, one row per action id: (uses_item, uses_rot, uses_map), as 0/1 floats
+_HEAD_USAGE = torch.tensor([[float(a in ITEM_ACTIONS), float(a == BUILD), float(a not in NO_MAP_ACTIONS)]
+                            for a in range(max(ACTION_MAP.values()) + 1)], dtype=torch.float32)
+_head_usage_on = {}  # the same table per device, so it's copied over once and not every update
 
 
 def head_usage(act_idx):
     """Float masks (uses_item, uses_rot, uses_map) for a tensor of action indices."""
-    uses_item = torch.zeros_like(act_idx, dtype=torch.float32)
-    for a in ITEM_ACTIONS:
-        uses_item += (act_idx == a).float()
-    uses_rot = (act_idx == BUILD).float()
-    uses_map = torch.ones_like(act_idx, dtype=torch.float32)
-    for a in NO_MAP_ACTIONS:
-        uses_map -= (act_idx == a).float()
-    return uses_item, uses_rot, uses_map
+    table = _head_usage_on.get(act_idx.device)
+    if table is None:
+        table = _head_usage_on[act_idx.device] = _HEAD_USAGE.to(act_idx.device)
+    u = table[act_idx]
+    return u[:, 0], u[:, 1], u[:, 2]
 
 
 def build_sequence_batch(seqs, cfg, device):
@@ -41,71 +47,135 @@ def build_sequence_batch(seqs, cfg, device):
     S = len(seqs)
 
     offsets = [B - sq["burn_in"] for sq in seqs]
-    valid = torch.zeros(S, T, dtype=torch.bool)
-    flat = []  # (seq, pos, nodes, H)
+    # Every graph of every sequence, the trained window's first: only those can get a gradient, so unroll runs
+    # the encoder's backward on just that slice (a view, no copy) instead of on all of them
+    trained, rest = [], []
     for i, sq in enumerate(seqs):
         for j in range(len(sq["nodes"])):
             p = offsets[i] + j
-            valid[i, p] = True
-            flat.append((i, p, sq["nodes"][j], sq["H"][j]))
+            (trained if B <= p < B + sq["train_len"] else rest).append((i, j, p))
+    order = trained + rest
+    nodes = [seqs[i]["nodes"][j] for i, j, _ in order]
+    Hs = [seqs[i]["H"][j] for i, j, _ in order]
 
     # Padded into one (graphs, max nodes, ...) batch ON THE DEVICE: only the non-zero entries (pack_sparse) are
     # copied over. Building the padded tensors on the CPU and copying them meant ~300 MB per update for a big
     # factory (and a CPU fill of the same size); a GPU with its own memory has to pull that over PCIe.
-    G = len(flat)
-    n_nodes = torch.tensor([f[2][0] for f in flat])
-    max_n = int(n_nodes.max())
-    max_e = max(f[3][1] for f in flat)
-    feat = flat[0][2][1]
-    xg, xi, xv, hg, hi = [], [], [], [], []
-    for g, (_, _, nodes, H) in enumerate(flat):  # both pack_sparse()
-        xg.append(torch.full((len(nodes[2]),), g)); xi.append(nodes[2]); xv.append(nodes[3])
-        hg.append(torch.full((len(H[2]),), g)); hi.append(H[2])
-    xi, hi = torch.cat(xi).long().to(device), torch.cat(hi).long().to(device)
+    # All the index vectors go over in ONE copy (it used to be ~10 copies and ~1300 tiny CPU ops per update).
+    G = len(order)
+    n_nodes = [nd[0] for nd in nodes]
+    max_n = max(n_nodes)
+    max_e = max(H[1] for H in Hs)
+    feat = nodes[0][1]
+    xi = torch.cat([nd[2] for nd in nodes]).long()
+    hi = torch.cat([H[2] for H in Hs]).long()
+    graph_ids = torch.arange(G)
+    xg = graph_ids.repeat_interleave(torch.tensor([len(nd[2]) for nd in nodes]))
+    hg = graph_ids.repeat_interleave(torch.tensor([len(H[2]) for H in Hs]))
+    flat_ip = torch.tensor([(i, p) for i, _, p in order])
+    parts = [xg, xi[:, 0], xi[:, 1], hg, hi[:, 0], hi[:, 1], torch.tensor(n_nodes), flat_ip[:, 0], flat_ip[:, 1]]
+    xg, xi0, xi1, hg, hi0, hi1, n_nodes_d, flat_i, flat_p = \
+        torch.cat(parts).to(device).split([len(t) for t in parts])
+
     X = torch.zeros(G, max_n, feat, device=device)
-    X[torch.cat(xg).to(device), xi[:, 0], xi[:, 1]] = torch.cat(xv).to(device).float()
-    Hb = torch.zeros(G, max_n, max_e, device=device)
-    Hb[torch.cat(hg).to(device), hi[:, 0], hi[:, 1]] = 1.0
-    node_mask = torch.arange(max_n, device=device).unsqueeze(0) < n_nodes.to(device).unsqueeze(1)
+    X[xg, xi0, xi1] = torch.cat([nd[3] for nd in nodes]).to(device).float()
+    node_mask = torch.arange(max_n, device=device).unsqueeze(0) < n_nodes_d.unsqueeze(1)
+    # The conv layers only need the adjacency, the same for both nets, so it's built once here. Straight from the
+    # incidence list where possible (the dense (graphs, nodes, hyperedges) H is never built). Not on MPS: it
+    # compiles a kernel for every new tensor shape, and the sparse build's shapes change with every batch
+    # (~25 ms of compiling per update), so the Mac pads H and multiplies it out like before (~1-20 ms there).
+    if device.type == "mps":
+        Hb = torch.zeros(G, max_n, max_e, device=device)
+        Hb[hg, hi0, hi1] = 1.0
+        A = hypergraph_adjacency(Hb)
+        del Hb
+    else:
+        A = hypergraph_adjacency_sparse(hg, hi0, hi1, G, max_n, max_e)
+    hc = torch.cat([torch.cat([sq["h0"].view(1, -1) for sq in seqs]),
+                    torch.cat([sq["c0"].view(1, -1) for sq in seqs])]).to(device)
 
     return {
         "S": S, "T": T, "offsets": offsets,
-        "valid": valid.to(device),
-        "flat_i": torch.tensor([f[0] for f in flat], device=device),
-        "flat_p": torch.tensor([f[1] for f in flat], device=device),
-        "X": X, "H": Hb, "node_mask": node_mask,
-        "h0": torch.cat([sq["h0"].view(1, -1) for sq in seqs]).to(device),
-        "c0": torch.cat([sq["c0"].view(1, -1) for sq in seqs]).to(device),
+        "flat_i": flat_i, "flat_p": flat_p, "n_grad": len(trained),
+        "X": X, "A": A, "node_mask": node_mask, "graph_shape": (G, max_n, max_e),
+        "h0": hc[:S], "c0": hc[S:],
     }
+
+
+# _lstm passes the LSTMCell's own 4 weight tensors to the fused kernel; cuDNN wants them in one block and warns
+# that it copies them over on every call. That's ~1 MB, nothing next to the rest of an update.
+warnings.filterwarnings("ignore", message="RNN module weights are not part of single contiguous chunk")
+
+
+def _lstm(cell, x, h, c, lengths=None):
+    """
+    Runs an nn.LSTMCell over a whole (batch, time, features) sequence in ONE fused call (cuDNN on CUDA) instead of
+    one cell call per step: same weights, same maths, a handful of kernels instead of a handful PER STEP (the
+    step loop was most of the learner's kernel launches). Same function nn.LSTM itself calls.
+    On CUDA it has to run with TF32 off, see sequence_update.
+    lengths (CPU, each >= 1): sequence i only runs its first lengths[i] steps.
+    Returns (outputs, h, c) at the end; outputs is None with lengths.
+    """
+    params = [cell.weight_ih, cell.weight_hh, cell.bias_ih, cell.bias_hh]
+    train = torch.is_grad_enabled()  # cuDNN only keeps what backward needs in "train" mode (there's no dropout)
+    hx = (h.unsqueeze(0), c.unsqueeze(0))
+    if lengths is None:
+        out, hn, cn = torch._VF.lstm(x, hx, params, True, 1, 0.0, train, False, True)
+        return out, hn[0], cn[0]
+    pk = pack_padded_sequence(x, lengths, batch_first=True, enforce_sorted=False)
+    hx = (hx[0][:, pk.sorted_indices], hx[1][:, pk.sorted_indices])
+    _, hn, cn = torch._VF.lstm(pk.data, pk.batch_sizes, hx, params, True, 1, 0.0, train, False)
+    return None, hn[0][pk.unsorted_indices], cn[0][pk.unsorted_indices]
 
 
 def unroll(net, batch, burn_in):
     """
-    Graph encoder on every graph at once, then the LSTM step by step from each sequence's stored state.
+    Graph encoder on every graph at once, then the LSTM from each sequence's stored state.
     Burn-in steps run without gradient: they only warm up the recurrent state, so the stored (stale) start
     state matters less.
-    Returns h for every (sequence, time) position: (S, T, lstm_hidden).
+    Returns h for positions burn_in .. T-1 of every sequence: (S, T - burn_in, lstm_hidden), so position p is at
+    index p - burn_in (the burn-in outputs were never used, so they aren't kept).
     """
-    g_flat = net.embed_graphs(batch["X"], batch["H"], mask=batch["node_mask"])
-    g = torch.zeros(batch["S"], batch["T"], g_flat.shape[-1], device=g_flat.device, dtype=g_flat.dtype)
+    X, A, mask, k = batch["X"], batch["A"], batch["node_mask"], batch["n_grad"]
+    if torch.is_grad_enabled() and k < X.shape[0]:
+        # Burn-in and look-ahead graphs never get a gradient (the first run without one, the second are only
+        # bootstrapped from, detached), so they skip the backward: build_sequence_batch put the others first
+        part = lambda t, sl: None if t is None else t[sl]
+        g_grad = net.embed_graphs(X[:k], None, mask=mask[:k], A=part(A, slice(None, k)))
+        with torch.no_grad():
+            g_rest = net.embed_graphs(X[k:], None, mask=mask[k:], A=part(A, slice(k, None)))
+        g_flat = torch.cat([g_grad, g_rest])
+    else:
+        g_flat = net.embed_graphs(X, None, mask=mask, A=A)
+    S, T = batch["S"], batch["T"]
+    g = torch.zeros(S, T, g_flat.shape[-1], device=g_flat.device, dtype=g_flat.dtype)
     g = g.index_put((batch["flat_i"], batch["flat_p"]), g_flat)
 
     h, c = batch["h0"], batch["c0"]
-    outs = []
-    for t in range(batch["T"]):
-        v = batch["valid"][:, t].unsqueeze(1)
-        if t < burn_in:
-            with torch.no_grad():
-                nh, nc = net.lstm(g[:, t], (h, c))
+    with torch.no_grad():
+        offs = batch["offsets"]
+        if all(o == 0 for o in offs):
+            if burn_in > 0:
+                _, h, c = _lstm(net.lstm, g[:, :burn_in], h, c)
         else:
-            if t == burn_in:
-                h, c = h.detach(), c.detach()
-            nh, nc = net.lstm(g[:, t], (h, c))
-        # Padded positions keep the previous state (left padding keeps the stored start state)
-        h = torch.where(v, nh, h)
-        c = torch.where(v, nc, c)
-        outs.append(h)
-    return torch.stack(outs, dim=1)
+            # Left-padded sequences (episode start) only run from their first real state: each one's burn-in
+            # is moved to the front and runs for its own length; one without any burn-in keeps its start state
+            run = [i for i, o in enumerate(offs) if o < burn_in]
+            if run:
+                dev = g.device
+                idx = torch.tensor(run, device=dev)
+                t_idx = (torch.tensor([offs[i] for i in run], device=dev).unsqueeze(1)
+                         + torch.arange(burn_in, device=dev)).clamp(max=T - 1)
+                _, h_run, c_run = _lstm(net.lstm, g[idx.unsqueeze(1), t_idx], h[idx], c[idx],
+                                        lengths=[burn_in - offs[i] for i in run])
+                h, c = h.clone(), c.clone()
+                h[idx], c[idx] = h_run, c_run
+
+    # Trained window + look-ahead, with gradient from the (detached) burn-in state. Every sequence has a real
+    # state at every position from burn_in up to its last one. A short sequence (episode end) keeps running on
+    # zero input after that, but those positions are never read (sequence_update never looks past `last`).
+    out, _, _ = _lstm(net.lstm, g[:, burn_in:], h.detach(), c.detach())
+    return out
 
 
 @torch.no_grad()
@@ -139,14 +209,14 @@ def masked_greedy_value(policy_net, target_net, p_h, t_h, masks, device):
     next_map = p_map.view(R, -1).masked_fill(~space_m, -1e9).argmax(dim=1)
 
     # Rotation last, like select_action: only rotations that fit on the chosen cell
-    rot_m = torch.ones(R, 4, dtype=torch.bool)
+    rot_m = np.ones((R, 4), dtype=np.bool_)
     for r, cell in enumerate(next_map.tolist()):
         packed = masks[r][4].get(ni[r]) if na[r] == BUILD else None
         if packed is not None:
             allowed = packed_rotations(packed, cell)
             if allowed.any():
-                rot_m[r] = torch.from_numpy(allowed)
-    next_rot = p_rot.masked_fill(~rot_m.to(device), -1e9).argmax(dim=1)
+                rot_m[r] = allowed
+    next_rot = p_rot.masked_fill(~torch.as_tensor(rot_m, device=device), -1e9).argmax(dim=1)
 
     t_act = target_net.get_action_q(t_h)
     t_item = target_net.get_item_q(t_h, next_act)
@@ -165,6 +235,18 @@ def sequence_update(policy_net, target_net, optimizer, seqs, cfg, device):
     One gradient step on a batch of sequences with n-step double-DQN targets.
     Returns (loss, number of trained rows).
     """
+    # cuDNN (the fused LSTM in unroll) is allowed to use TF32 by default, i.e. ~3 significant digits on an A100.
+    # The step-by-step LSTMCell it replaced ran in full fp32 (plain matmuls don't use TF32 by default), so it's
+    # switched off for the whole update: the backward runs inside, and it reads the flag again.
+    tf32 = torch.backends.cudnn.allow_tf32
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        return _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device)
+    finally:
+        torch.backends.cudnn.allow_tf32 = tf32
+
+
+def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device):
     B, n, gamma = cfg.BURN_IN, cfg.N_STEP, cfg.GAMMA
     batch = build_sequence_batch(seqs, cfg, device)
 
@@ -175,6 +257,7 @@ def sequence_update(policy_net, target_net, optimizer, seqs, cfg, device):
     # Trained rows: positions B .. B+train_len-1 of every sequence. For each one: the discounted reward of the
     # next n steps, and where to bootstrap from (fewer than n steps left at the end of an episode)
     rows_i, rows_p, boot_p, returns, discounts, actions, boot_masks = [], [], [], [], [], [], []
+    disc = [gamma ** k for k in range(n + 1)]
     for i, sq in enumerate(seqs):
         off = batch["offsets"][i]
         last = off + len(sq["nodes"]) - 1           # last stored state of this sequence
@@ -182,18 +265,18 @@ def sequence_update(policy_net, target_net, optimizer, seqs, cfg, device):
         for p in range(B, B + sq["train_len"]):
             j = p - off
             n_eff = min(n, last - p)                # shorter look-ahead at the end of an episode
-            ret = sum((gamma ** k) * rewards[j + k] for k in range(n_eff))
+            ret = sum(disc[k] * rewards[j + k] for k in range(n_eff))
             rows_i.append(i)
-            rows_p.append(p)
-            boot_p.append(p + n_eff)
+            rows_p.append(p - B)                    # unroll's output starts at position B
+            boot_p.append(p + n_eff - B)
             returns.append(ret)
-            discounts.append(gamma ** n_eff)
-            actions.append(sq["actions"][j])
+            discounts.append(disc[n_eff])
             boot_masks.append(sq["masks"][j + n_eff])
+        actions.append(sq["actions"][B - off:B - off + sq["train_len"]])  # the same rows, one slice per sequence
 
-    ri = torch.tensor(rows_i, device=device)
-    rp = torch.tensor(rows_p, device=device)
-    bp = torch.tensor(boot_p, device=device)
+    # One copy each for the indices and the targets' constants (was one per list)
+    ri, rp, bp = torch.tensor([rows_i, rows_p, boot_p]).to(device)
+    ret_t, disc_t = torch.tensor([returns, discounts], dtype=torch.float32).to(device)
     R = len(rows_i)
     ar = torch.arange(R, device=device)
 
@@ -201,10 +284,9 @@ def sequence_update(policy_net, target_net, optimizer, seqs, cfg, device):
     with torch.no_grad():
         boot_value = masked_greedy_value(policy_net, target_net,
                                          h_online[ri, bp].detach(), h_target[ri, bp], boot_masks, device)
-        target_vals = (torch.tensor(returns, dtype=torch.float32, device=device)
-                       + torch.tensor(discounts, dtype=torch.float32, device=device) * boot_value)
+        target_vals = ret_t + disc_t * boot_value
 
-    actions_t = torch.stack(actions).to(device)
+    actions_t = torch.cat(actions).to(device)
     act_idx, item_idx, rot_idx, map_idx = actions_t[:, 0], actions_t[:, 1], actions_t[:, 2], actions_t[:, 3]
 
     # Online Q-values conditioned on the action/item that was ACTUALLY taken

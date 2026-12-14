@@ -40,15 +40,22 @@ from mappings import ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVET
 #   failed_action      -0.5 .. -1.3 in practice
 #   crafting           <= ~2.0 (capped)
 #   working edges      ~2.1 for the first working link, ~7.2 for 10, ~13.8 for 100 (log scale, one-time record)
-#   working machines   0.02 per machine per step -> up to 40 per machine that runs the whole episode
+#   working machines   0.02 per AUTOMATED machine per step -> up to 40 per machine that runs the whole episode;
+#                      a hand-fed one pays a quarter of that (hand_fed_factor)
 #   firsts             1 .. 5 each, once per machine type / recipe
-#   production         0.05 .. 0.5 per finished product
+#   production         0.05 .. 0.5 per finished product (a quarter of that from hand-fed machines)
 #   milestones         <= ~6.5 in total, once per item
 #
 # Reweighted Dec 2026 after run 20261202_202110_linux (38 actors, 1.17M steps): the less random the agent acted,
 # the fewer machines ran (0.50 -> 0.28 on average) and the fewer it built, while the largest spread between
 # episodes came from milestones, which can be reached by hand. Since then: edges x3 (was 1.0; spread 0.49, almost
 # invisible), working machines x2 (was 0.01), milestones halved. Episode returns before/after are not comparable.
+#
+# Reweighted again after run 20261212_183414_linux (48 actors, 6.1M steps, 3079 episodes): the return went from
+# 8 to 46, but ~85% of it came from ONE furnace he fed by hand (mine ore -> insert -> ~300 plates per episode).
+# Building fell from 20% to 3.5% of all actions and working edges stayed at ~0.1. A hand-fed furnace paid exactly
+# as much per step as a drill feeding it, and it's way easier to find. Since then machines whose ingredients come
+# from the hand pay a quarter (hand_fed_factor), automated ones the full amount. Returns not comparable again ^^
 # ============================================================================================================
 REWARD = {
     # --------------------------------------------------------------------------------------------------------
@@ -109,6 +116,19 @@ REWARD = {
     # always reports "working". It pays through the machines it ends up powering instead.
     # --------------------------------------------------------------------------------------------------------
     "working_step": 0.02,
+
+    # --------------------------------------------------------------------------------------------------------
+    # HAND-FED vs AUTOMATED  (applies to WORKING MACHINES and PRODUCTION)
+    # Intent: running a furnace by carrying ore to it is what the agent should grow OUT of. It's still worth
+    # something (it's how every factory starts and it teaches what a furnace does), but a quarter of a machine
+    # that gets its ingredients from the factory itself.
+    # A machine counts as AUTOMATED when (see FactorioEnv._automated_keys):
+    #   - it's a drill (it mines its own input; hand-fuelling it is fine, burner stuff needs fuel), or
+    #   - something feeds it: a functional edge from a drill or an inserter that has worked this episode.
+    # Fuel doesn't count as feeding: a furnace with coal from the hand and ore from a drill is automated, one
+    # with ore from the hand isn't, whatever its fuel.
+    # --------------------------------------------------------------------------------------------------------
+    "hand_fed_factor": 0.25,
 
     # --------------------------------------------------------------------------------------------------------
     # FIRSTS  (once per episode: first time a machine type works / a recipe is finished by a machine)
@@ -176,6 +196,10 @@ PRODUCTION_ENTITIES = {
 
 STATUS_WORKING = 1  # defines.entity_status.working (checked live: Factorio 2.0.72)
 
+# Backstop for a walk the game never reports as finished (it always should: arrived / no_path / stuck).
+# A walk across the whole 17x17 view takes ~2 steps at TICKS_PER_STEP 50
+MOVE_TIMEOUT_STEPS = 20
+
 # Machines that are paid for working: they mine, smelt, craft or research something. Infrastructure
 # (offshore pump, boiler, steam engine) is left out so it can't be spammed for a steady income.
 PAID_WORKING = PRODUCTION_ENTITIES - {"offshore-pump", "boiler", "steam-engine"}
@@ -184,6 +208,11 @@ PAID_WORKING = PRODUCTION_ENTITIES - {"offshore-pump", "boiler", "steam-engine"}
 # "working" as soon as it stands in water, so pump-to-pipe links would be free. Its link to a boiler still
 # counts, through the boiler, once the boiler has run.
 EDGE_ANCHORS = PRODUCTION_ENTITIES - {"offshore-pump"}
+
+# Automated vs hand-fed (REWARD["hand_fed_factor"]): drills mine their own input, and these feed machines
+DRILLS = {"burner-mining-drill", "electric-mining-drill", "pumpjack"}
+FEEDERS = DRILLS | {"burner-inserter", "inserter", "long-handed-inserter", "fast-inserter", "stack-inserter",
+                    "bulk-inserter"}
 NO_RECIPE = {"", "No Recipe", "None"}
 
 
@@ -230,7 +259,8 @@ class FactorioEnv:
         self.patch_nodes = []
         self.tree_tiles = set()
         self.reward_breakdown = self._init_reward_breakdown()
-        # A move runs over several steps; while it's active, new moves are masked (see ActionMasking)
+        # A move runs over several steps; while it's active, new moves are masked (see ActionMasking).
+        # Its end comes from the game (/char_info "walk", see WALKING in control.lua); the timer is only a backstop
         self.move_state = {'active': False, 'target': (0.0, 0.0), 'timer': 0}
 
         self._placeable_key = None    # cache key / result of the game's own placement check
@@ -254,7 +284,10 @@ class FactorioEnv:
         self.failed_actions = 0
         self.working_sum = 0
         self.producing_sum = 0
+        self.automated_sum = 0         # working machine-steps of automated machines (see hand_fed_factor)
+        self.hand_fed_sum = 0          # ... and of hand-fed ones
         self.raw_products = 0
+        self.automated_products = 0
         self.actions_by_type = Counter()
         self.failures_by_type = Counter()
         self.failure_reasons = Counter()
@@ -503,6 +536,25 @@ class FactorioEnv:
             counted.add(('power', b) if relation == 'power_supply' else (a, b))
         return len(counted)
 
+    def _automated_keys(self):
+        """
+        (name, x, y) of machines that get their ingredients from the factory: something feeds them through a
+        functional edge, and that something is a drill or an inserter that has worked this episode. Drills
+        themselves count as automated in _automation_split. See REWARD["hand_fed_factor"].
+        """
+        fed = set()
+        for e in self._functional_edges:
+            if e.get('relation_type'):  # power edges: power isn't an ingredient
+                continue
+            src = self._entity_key(e.get('from_name'), e.get('from_x'), e.get('from_y'))
+            if src[0] in FEEDERS and src in self._worked:
+                fed.add(self._entity_key(e.get('to_name'), e.get('to_x'), e.get('to_y')))
+        return fed
+
+    def _is_automated(self, e, automated):
+        name = e.get('machine_name', '')
+        return name in DRILLS or self._entity_key(name, e.get('x'), e.get('y')) in automated
+
     def _record_tick(self):
         tick = self._last_raw_player.get('tick')
         if tick is None:
@@ -569,16 +621,24 @@ class FactorioEnv:
         self._last_obs = next_obs
         tick_delta = self._record_tick()
 
-        # 4. Update Movement State
+        # 4. Update Movement State: the game says how the walk is going (control.lua, WALKING)
+        #    arrived          -> done, the next move is allowed again
+        #    no_path / stuck  -> done, and it counts as a failed moveto, charged in THIS step (the n-step return
+        #                        carries it back to the moveto that caused it). Before Dec 2026 a blocked walk
+        #                        just ran into the wall for 50 steps without anyone noticing (fail_rate 0.0)
+        move_failed = False
         if self.move_state['active']:
             self.move_state['timer'] += 1
-            px = self._last_raw_player.get('pos', {}).get('x', 0)
-            py = self._last_raw_player.get('pos', {}).get('y', 0)
-            tx, ty = self.move_state['target']
-            if math.sqrt((px - tx) ** 2 + (py - ty) ** 2) < 2.0 or self.move_state['timer'] >= 50:
+            walk = self._last_raw_player.get('walk', 'idle')
+            if walk in ('no_path', 'stuck'):
+                move_failed = True
+                self.move_state['active'] = False
+                self.failures_by_type['moveto'] += 1
+                self.failure_reasons[f"moveto: {walk}"] += 1
+            elif walk in ('arrived', 'idle') or self.move_state['timer'] >= MOVE_TIMEOUT_STEPS:
                 self.move_state['active'] = False
 
-        reward = self._compute_reward(action_failed, action_idx, item_idx)
+        reward = self._compute_reward(action_failed or move_failed, action_idx, item_idx)
 
         info = {
             "reward_breakdown": self.reward_breakdown,
@@ -607,13 +667,15 @@ class FactorioEnv:
         return {e.get('machine_name', '') for e in self._last_raw_entities
                 if self._int(e.get('status')) == STATUS_WORKING}
 
-    def _new_production(self):
+    def _new_production(self, automated=None):
         """
-        (weighted value, count, recipes) of products finished since the last call.
+        (weighted value, count, recipes, automated count) of products finished since the last call.
         Counted per machine, so changing a recipe can't re-value old output. A lower count means the machine
         was rebuilt. Machines missing from a scan keep their count, so a failed scan can't pay twice.
+        automated: _automated_keys(); products of the other (hand-fed) machines are worth hand_fed_factor.
+        None (the baseline at reset) values everything in full.
         """
-        value, count, recipes = 0.0, 0, set()
+        value, count, recipes, auto_count = 0.0, 0, set(), 0
         for e in self._last_raw_entities:
             finished = self._int(e.get('products_finished'))
             key = (e.get('machine_name', ''), e.get('x'), e.get('y'))
@@ -622,11 +684,16 @@ class FactorioEnv:
             self._finished[key] = finished
             if new > 0:
                 recipe = e.get('recipe_name') or ''
-                value += new * REWARD["production"].get(recipe, REWARD["production_default"])
+                worth = REWARD["production"].get(recipe, REWARD["production_default"])
+                if automated is None or self._is_automated(e, automated):
+                    auto_count += new
+                else:
+                    worth *= REWARD["hand_fed_factor"]
+                value += new * worth
                 count += new
                 if recipe not in NO_RECIPE:
                     recipes.add(recipe)
-        return value, count, recipes
+        return value, count, recipes, auto_count
 
     def _compute_reward(self, action_failed, action_idx, item_idx=0):
         reward = 0.0
@@ -652,19 +719,29 @@ class FactorioEnv:
             reward += self._add("edge_record", r)
             self.max_edges = edges
 
-        # 4. Machines working right now, new products, and firsts
-        paid = sum(1 for e in self._last_raw_entities
-                   if e.get('machine_name', '') in PAID_WORKING and self._int(e.get('status')) == STATUS_WORKING)
-        if paid:
-            reward += self._add("working_reward", REWARD["working_step"] * paid)
+        # 4. Machines working right now (hand-fed ones at hand_fed_factor), new products, and firsts
+        automated = self._automated_keys()
+        paid_auto = paid_hand = 0
+        for e in self._last_raw_entities:
+            if e.get('machine_name', '') in PAID_WORKING and self._int(e.get('status')) == STATUS_WORKING:
+                if self._is_automated(e, automated):
+                    paid_auto += 1
+                else:
+                    paid_hand += 1
+        if paid_auto or paid_hand:
+            reward += self._add("working_reward", REWARD["working_step"] *
+                                (paid_auto + REWARD["hand_fed_factor"] * paid_hand))
         self.working_sum += self._working_machines()
-        self.producing_sum += paid
+        self.producing_sum += paid_auto + paid_hand
+        self.automated_sum += paid_auto
+        self.hand_fed_sum += paid_hand
 
-        value, count, recipes = self._new_production()
+        value, count, recipes, auto_count = self._new_production(automated)
         if count:
             reward += self._add("production_reward", value)
             self.production_total += value
             self.raw_products += count
+            self.automated_products += auto_count
 
         for name in (self._working_types() & PRODUCTION_ENTITIES) - {"offshore-pump"} - self.first_working:
             reward += self._add("first_reward", REWARD["first_working"].get(name, REWARD["first_working_default"]))
@@ -695,6 +772,10 @@ class FactorioEnv:
             "working_machines_mean": self.working_sum / max(self.steps, 1),
             # Without pumps/boilers/engines: a lone offshore pump always reports "working"
             "producing_machines_mean": self.producing_sum / max(self.steps, 1),
+            # The split of the above: fed by drills/inserters (the goal) vs. by hand (see hand_fed_factor)
+            "automated_machines_mean": self.automated_sum / max(self.steps, 1),
+            "hand_fed_machines_mean": self.hand_fed_sum / max(self.steps, 1),
+            "automated_products": self.automated_products,
             # Structural edge count (what used to be rewarded) vs. edges that have actually done something
             "functional_edges_final": self._current_edge_count,
             "working_edges_final": self._working_edge_count(),

@@ -121,6 +121,13 @@ def code_fingerprint(repo_dir=None):
             h.update(_code_only(source).encode())
         except SyntaxError:  # can't parse it: then the exact bytes have to match
             h.update(source)
+    # The mod runs inside every actor's Factorio server, so it's training code too: an old control.lua on a
+    # worker (e.g. without the pathfinding walk) would quietly play a different game. Exact bytes for these
+    for path in sorted(glob.glob(os.path.join(repo_dir, "rcon_bridge", "*.lua")) +
+                       glob.glob(os.path.join(repo_dir, "rcon_bridge", "*.py"))):
+        h.update(os.path.relpath(path, repo_dir).encode())
+        with open(path, "rb") as f:
+            h.update(f.read())
     return h.hexdigest()[:16]
 
 

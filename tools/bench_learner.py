@@ -77,7 +77,7 @@ def timed_update(policy, target, opt, seqs, cfg, dev, parts):
     T.sequence_update(policy, target, opt, seqs, cfg, dev)
     sync(dev); t3 = t()
     build, unroll, full = t1 - t0, t2 - t1, t3 - t2
-    parts["build batch (CPU + copy to device)"].append(build)
+    parts["build batch + adjacency"].append(build)
     parts["graph encoder + LSTM unroll (x2 nets)"].append(unroll)
     parts["targets, losses, backward, step"].append(max(0.0, full - build - unroll))
     parts["TOTAL per update"].append(full)
@@ -118,15 +118,17 @@ def main():
         target = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM).to(dev)
         target.load_state_dict(policy.state_dict())
         opt = torch.optim.Adam(policy.parameters(), lr=cfg.LR)
-        parts = {k: [] for k in ("build batch (CPU + copy to device)", "graph encoder + LSTM unroll (x2 nets)",
+        parts = {k: [] for k in ("build batch + adjacency", "graph encoder + LSTM unroll (x2 nets)",
                                  "targets, losses, backward, step", "TOTAL per update")}
         for i in range(args.updates + 3):
             b = timed_update(policy, target, opt, random.sample(buf, min(seqs_per_batch, len(buf))), cfg, dev, parts)
             if i < 3:  # warm-up (kernel compilation, allocator)
                 for v in parts.values():
                     v.clear()
-        mb = (b["X"].numel() + b["H"].numel()) * 4 / 1e6
-        print(f"\n{name}: {seqs_per_batch} sequences/update, padded batch {tuple(b['H'].shape)} = {mb:.0f} MB on {dev}")
+        G, N, E = b["graph_shape"]  # graphs, max nodes, max hyperedges
+        mb = (b["X"].numel() + G * N * N) * 4 / 1e6  # node features + adjacency
+        print(f"\n{name}: {seqs_per_batch} sequences/update, {G} graphs of up to {N} nodes x {E} hyperedges "
+              f"(X + A = {mb:.0f} MB) on {dev}")
         for k, v in parts.items():
             print(f"  {k:38s} {1000 * np.median(v):8.1f} ms")
         print(f"  -> {1 / np.median(parts['TOTAL per update']):.2f} updates/s")

@@ -161,6 +161,7 @@ copied to another machine as a whole.
 | `server-settings.json` | Template for every actor's Factorio server settings |
 | `kubeflow/` | Scripts and a detailed runbook for Kubeflow |
 | `tools/bench_learner.py` | Benchmark of one learner update, without Factorio |
+| `tools/play.py` | Watch trained weights play on their own server (the dashboard's Play section) |
 | `tools/graph_export.py` | Exports a running server's factory as a yEd graph (GraphML with icons) |
 | `docs/` | The diagrams in this README (Graphviz sources + SVGs) and the building icons |
 
@@ -289,6 +290,15 @@ Good signs: `Server is ONLINE and responding`, then `Episode N done` lines.
 | `autosave.pth` | newest full checkpoint (with replay buffer) |
 | `autosave_u<updates>_<time>.pth` | rolling small checkpoints (`NUM_AUTOSAVES`) |
 | `jimbo_dqn_weights.pth` (+ rolling copies) | policy weights only |
+
+### 8. Watching Jimbo play
+
+The dashboard's **Play** section (or `python tools/play.py`) runs a trained network on its own Factorio server,
+without training: pick a weights file (newest first), a map or all maps in turn, epsilon (0 = exactly the greedy
+eval, default 0.02) and how many episodes. Join it in Factorio via Multiplayer > Connect to address >
+`localhost:35196` (GAME_PORT + 999; every map starts a new server, so reconnect after a map change). It runs
+next to a training without touching it; nothing it plays goes into the replay buffer or the metrics. Weights
+from an older version of the network (other features or actions) only play on the commit they were trained with.
 
 ### Linux without Docker
 

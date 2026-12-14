@@ -164,9 +164,9 @@ class Rcon_reciever:
         except json.JSONDecodeError:
             return []
 
-    def move_to(self, x: int, y: int) -> None:
-        self._send_command_with_retry(f"/moveto {x} {y}")
-        return None
+    def move_to(self, x: int, y: int) -> str:
+        """Starts a walk along a pathfinder path. The reply only says it started: /char_info's "walk" says how it went."""
+        return self._send_command_with_retry(f"/moveto {x} {y}") or ""
 
     def char_info(self) -> CharInfo:
         response = self._send_command_with_retry("/char_info")

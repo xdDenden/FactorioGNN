@@ -373,7 +373,6 @@ local AI_RESEARCH_QUEUE = {
     "advanced-circuit"
 }
 
-local moving_characters = {}
 
 local buildings = {
   "storage-tank",
@@ -744,73 +743,180 @@ commands.add_command("mine", "", function(event)
     end
 end)
 
---makes the character move to a point
---/moveto x y
+-- ============================================================================================================
+-- WALKING  (/moveto x y)
+-- Jimbo walks (no teleport: getting somewhere costs game time, like for a player), along a path from Factorio's
+-- own pathfinder, so he goes AROUND his buildings instead of into them.
+-- Until Dec 2026 he walked straight along x, then along y, and pushed against whatever stood in the way until
+-- the env gave up after 50 steps (2500 ticks!) and nobody ever told him. Run 20261212_183414_linux: lots of
+-- "getting stuck on objects", fail_rate_moveto 0.0 all run long >_<
+--
+-- State per AI character in storage.ai_walk[unit_number] (storage, not a local: a player who joins to watch gets
+-- the same state from the save, a local would desync them):
+--   pending   path requested, the pathfinder answers a few ticks later (on_script_path_request_finished)
+--   walking   following the path's waypoints
+--   arrived   within WALK_GOAL_RADIUS of the target
+--   no_path   the pathfinder found no way there (water, walled in, target inside a big building, ...)
+--   stuck     no progress for WALK_STUCK_TICKS even after asking for a fresh path once
+-- /char_info reports it as "walk", the env turns no_path/stuck into a failed moveto.
+-- ============================================================================================================
+local WALK_GOAL_RADIUS = 1.5     -- close enough (the target is often a building he wants to stand next to)
+local WAYPOINT_REACHED = 0.3     -- waypoint done when this close (he walks ~0.15 tiles per tick)
+local WALK_AXIS_DEADZONE = 0.15  -- no sideways component below this, so he doesn't zig-zag along a straight line
+local WALK_STUCK_TICKS = 30      -- less than 0.1 tiles of progress in this many ticks = blocked
+
+local function walk_storage()
+    storage.ai_walk = storage.ai_walk or {}
+    storage.ai_walk_requests = storage.ai_walk_requests or {}  -- path request id -> unit_number
+    return storage.ai_walk
+end
+
+local function find_ai_character()
+    return game.surfaces[1].find_entities_filtered{name = "character", force = "AI"}[1]
+end
+
+local function stop_walking(character, walk, state)
+    walk.state = state
+    walk.path = nil
+    if character and character.valid then
+        character.walking_state = {walking = false, direction = defines.direction.north}
+    end
+end
+
+local function request_walk_path(character, walk)
+    local proto = character.prototype
+    local id = character.surface.request_path{
+        bounding_box = proto.collision_box,
+        collision_mask = proto.collision_mask,
+        start = character.position,
+        goal = walk.target,
+        force = character.force,
+        radius = WALK_GOAL_RADIUS,
+        entity_to_ignore = character,
+        can_open_gates = true,
+        pathfind_flags = {cache = false, prefer_straight_paths = true},
+    }
+    storage.ai_walk_requests[id] = character.unit_number
+    walk.request_id = id
+    walk.state = "pending"
+    walk.path = nil
+end
+
+-- (sx, sy) in {-1, 0, 1} -> one of the 8 walking directions
+local WALK_DIRECTIONS = {
+    ["0,-1"] = defines.direction.north, ["1,-1"] = defines.direction.northeast,
+    ["1,0"] = defines.direction.east, ["1,1"] = defines.direction.southeast,
+    ["0,1"] = defines.direction.south, ["-1,1"] = defines.direction.southwest,
+    ["-1,0"] = defines.direction.west, ["-1,-1"] = defines.direction.northwest,
+}
+
+local function axis_sign(d)
+    if d > WALK_AXIS_DEADZONE then return 1 elseif d < -WALK_AXIS_DEADZONE then return -1 else return 0 end
+end
+
+--/moveto x y   (replies right away; how the walk went shows up in /char_info's "walk")
 commands.add_command("moveto", "", function(event)
     local params = {}
-    for word in event.parameter:gmatch("%S+") do
+    for word in (event.parameter or ""):gmatch("%S+") do
         table.insert(params, tonumber(word))
     end
+    if not params[1] or not params[2] then
+        rcon.print("ERROR: usage /moveto x y")
+        return
+    end
 
-    local target_x = math.floor(params[1] or 0)
-    local target_y = math.floor(params[2] or 0)
+    local character = find_ai_character()
+    if not character then
+        rcon.print("ERROR: No AI character found.")
+        return
+    end
 
-    local character = game.surfaces[1].find_entities_filtered{
-        name = "character",
-        force = "AI"
-    }[1]
+    -- Centre of the target tile
+    local target = {x = math.floor(params[1]) + 0.5, y = math.floor(params[2]) + 0.5}
+    local walks = walk_storage()
+    local walk = {target = target, replanned = false}
+    walks[character.unit_number] = walk
 
-    if character then
-        moving_characters[character.unit_number] = {
-            character = character,
-            target = {x = target_x, y = target_y}
-        }
+    local pos = character.position
+    if (pos.x - target.x) ^ 2 + (pos.y - target.y) ^ 2 <= WALK_GOAL_RADIUS ^ 2 then
+        stop_walking(character, walk, "arrived")
+        rcon.print("OK: already there")
+        return
+    end
 
-        game.print("char walks to: " .. target_x .. ", " .. target_y)
+    request_walk_path(character, walk)
+    rcon.print("OK: walking to " .. target.x .. ", " .. target.y)
+end)
+
+script.on_event(defines.events.on_script_path_request_finished, function(event)
+    local walks = walk_storage()
+    local unit = storage.ai_walk_requests[event.id]
+    if not unit then return end  -- not one of ours
+    storage.ai_walk_requests[event.id] = nil
+
+    local walk = walks[unit]
+    if not walk or walk.request_id ~= event.id then return end  -- a newer /moveto replaced this walk
+
+    if event.try_again_later then
+        walk.retry = true  -- pathfinder busy: on_tick asks again
+    elseif event.path and #event.path > 0 then
+        walk.path = {}
+        for i, wp in ipairs(event.path) do
+            walk.path[i] = {x = wp.position.x, y = wp.position.y}
+        end
+        walk.index = 1
+        walk.state = "walking"
+        walk.check_tick = event.tick
+        walk.check_pos = nil
+    else
+        walk.state = "no_path"
     end
 end)
 
--- Move logic, every tick: walk along x until within half a tile of the target, then along y, then stop.
--- (Walking, no teleport: the agent has to spend game time to get somewhere, like a player)
+-- Every tick: walk towards the current waypoint, detect being blocked
 script.on_event(defines.events.on_tick, function(event)
-    for id, data in pairs(moving_characters) do
-        local character = data.character
-        local target = data.target
+    if not storage.ai_walk then return end
+    for unit, walk in pairs(storage.ai_walk) do
+        local character = game.get_entity_by_unit_number(unit)
+        if not (character and character.valid) then
+            storage.ai_walk[unit] = nil
+        elseif walk.retry then
+            walk.retry = nil
+            request_walk_path(character, walk)
+        elseif walk.state == "walking" then
+            local pos = character.position
 
-        if character and character.valid then
-            local char_x = math.floor(character.position.x)
-            local char_y = math.floor(character.position.y)
+            -- Next waypoint(s) already reached? (several can be within reach on a straight stretch)
+            local wp = walk.path[walk.index]
+            while wp and (pos.x - wp.x) ^ 2 + (pos.y - wp.y) ^ 2 <= WAYPOINT_REACHED ^ 2 do
+                walk.index = walk.index + 1
+                wp = walk.path[walk.index]
+            end
 
-
-            local diff_x = math.abs(char_x - target.x)
-            local diff_y = math.abs(char_y - target.y)
-
-            -- arrived?
-            if diff_x <= 0.5 and diff_y <= 0.5 then
-                moving_characters[id] = nil
-                character.walking_state = {walking = false}
-                game.print("arrived at position")
-
+            if not wp then
+                stop_walking(character, walk, "arrived")
             else
-                local direction
-
-                --X
-                if diff_x > 0.5 then
-                    if target.x < char_x then
-                        direction = defines.direction.west
-                    else
-                        direction = defines.direction.east
-                    end
-                --Y
-                elseif diff_y > 0.5 then
-                    if target.y < char_y then
-                        direction = defines.direction.north
-                    else
-                        direction = defines.direction.south
-                    end
+                local dir = WALK_DIRECTIONS[axis_sign(wp.x - pos.x) .. "," .. axis_sign(wp.y - pos.y)]
+                if dir then
+                    character.walking_state = {walking = true, direction = dir}
                 end
 
-                character.walking_state = {walking = true, direction = direction}
+                -- Blocked? (something got built into the path, or the pathfinder's path clips a corner)
+                walk.check_pos = walk.check_pos or {x = pos.x, y = pos.y}
+                if event.tick - walk.check_tick >= WALK_STUCK_TICKS then
+                    local moved2 = (pos.x - walk.check_pos.x) ^ 2 + (pos.y - walk.check_pos.y) ^ 2
+                    if moved2 < 0.01 then
+                        if walk.replanned then
+                            stop_walking(character, walk, "stuck")
+                        else
+                            walk.replanned = true  -- one fresh path from where he is now
+                            character.walking_state = {walking = false, direction = defines.direction.north}
+                            request_walk_path(character, walk)
+                        end
+                    end
+                    walk.check_tick = event.tick
+                    walk.check_pos = {x = pos.x, y = pos.y}
+                end
             end
         end
     end
@@ -935,9 +1041,13 @@ commands.add_command("char_info", "", function(event)
   local inventory = character.get_main_inventory()
 
   -- Data container to return
+  -- How the last /moveto went (see WALKING): idle / pending / walking / arrived / no_path / stuck
+  local walk = storage.ai_walk and storage.ai_walk[character.unit_number]
+
   local result = {
     pos = {x = pos.x, y = pos.y},
     tick = game.tick,
+    walk = walk and walk.state or "idle",
     inventory = {}
   }
 
@@ -1248,6 +1358,10 @@ commands.add_command("reset", "", function(event)
     }
 
     -- (AI buildings are not deleted here: every episode loads a fresh copy of the map anyway)
+
+    -- Forget the old character's walk (and its pending path requests)
+    storage.ai_walk = {}
+    storage.ai_walk_requests = {}
 
     -- Delete AI characters
     for _, entity in pairs(surface.find_entities_filtered{name = "character", force = "AI"}) do

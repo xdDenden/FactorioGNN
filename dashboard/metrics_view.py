@@ -49,6 +49,9 @@ LABELS = {
     "episode_reward": ("Episode reward", ".2f"),
     "reward_core": ("Reward without shaping", ".2f"),
     "producing_machines_mean": ("Producing machines (mean)", ".2f"),
+    "automated_machines_mean": ("Automated machines (mean)", ".2f"),
+    "hand_fed_machines_mean": ("Hand-fed machines (mean)", ".2f"),
+    "automated_products": ("Products from automated machines", ".1f"),
     "working_machines_mean": ("Working machines incl. pumps (mean)", ".2f"),
     "working_machines_final": ("Working machines (end)", ".1f"),
     "functional_edges_final": ("Functional edges, all (end)", ".1f"),
@@ -78,10 +81,12 @@ LABELS = {
     "pod_mem_gib": ("Pod memory in use (GiB)", ".1f"),
 }
 PRESETS = {
-    "Overview": ["episode_reward", "reward_core", "producing_machines_mean", "working_edges_final",
-                 "functional_edges_final", "production_weighted", "products_per_machine", "failed_action_rate"],
+    "Overview": ["episode_reward", "reward_core", "automated_machines_mean", "hand_fed_machines_mean",
+                 "working_edges_final", "functional_edges_final", "automated_products", "production_weighted",
+                 "failed_action_rate"],
     "Actions": [f"share_{a}" for a in ACTIONS],
-    "Failures": ["failed_action_rate"] + [f"fail_rate_{a}" for a in ACTIONS if a not in ("moveto", "wait")],
+    # moveto can fail since the pathfinding walk (no_path / stuck), before Dec 2026 it never reported anything
+    "Failures": ["failed_action_rate"] + [f"fail_rate_{a}" for a in ACTIONS if a != "wait"],
     "Rewards": ["episode_reward", "reward_core", "reward_failed_action", "reward_crafting_reward",
                 "reward_milestone_reward", "reward_production_reward", "reward_edge_record", "reward_working_reward",
                 "reward_first_reward", "reward_edge_shaping", "reward_working_shaping"],
@@ -93,14 +98,18 @@ PRESETS = {
 # what is left is failures, crafting, milestones and production.
 SHAPING = ["reward_edge_shaping", "reward_working_shaping",                          # runs up to 1 Dec
            "reward_edge_record", "reward_working_reward", "reward_first_reward"]     # current reward
-KPIS = [("reward_core", "normal"), ("producing_machines_mean", "normal"), ("working_edges_final", "normal"),
+KPIS = [("reward_core", "normal"), ("automated_machines_mean", "normal"), ("working_edges_final", "normal"),
         ("production_weighted", "normal"), ("products_per_machine", "normal"), ("failed_action_rate", "inverse")]
 # Failure rates are pooled (all failures / all attempts): {rate column: attempts column}
 POOLED = {"failed_action_rate": "steps", **{f"fail_rate_{a}": f"actions_{a}" for a in ACTIONS}}
 HELP = {"reward_core": "Failures, crafting, milestones and production only, so runs with different shaping are comparable.",
         "working_edges_final": "Connections between machines that have actually run (what the edge reward pays for). "
                                "Recorded from 2 Dec; older runs show –.",
-        "products_per_machine": "Products finished per production machine standing at the end of the episode."}
+        "products_per_machine": "Products finished per production machine standing at the end of the episode.",
+        "automated_machines_mean": "Working machines per step whose ingredients come from a drill or inserter (or "
+                                   "that are drills). THE number to watch from mid Dec 2026; older runs show –.",
+        "hand_fed_machines_mean": "Working machines per step that only run because jimbo carries their input to "
+                                  "them. Should shrink while automated machines grow."}
 # learner.csv column -> episode column. Each episode gets the learner's values from when it finished.
 LEARNER_COLUMNS = {"utd_ratio": "utd_ratio", "update_ms": "learner_update_ms", "waiting_share": "learner_waiting_share",
                    "update_share": "learner_update_share", "receive_share": "learner_receive_share",

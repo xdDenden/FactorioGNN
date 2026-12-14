@@ -12,6 +12,7 @@ import datetime
 import glob
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -40,6 +41,9 @@ st.set_page_config(page_title="Factorio AI Dashboard", layout="wide")
 
 TRAIN_PID_FILE = ".train.pid"
 STOP_TRAIN_FILE = ".stop_train"
+PLAY_PID_FILE = ".play.pid"
+STOP_PLAY_FILE = ".stop_play"
+PLAY_STATE_FILE = "play_state.json"  # written by tools/play.py while it plays
 
 # The ngrok tunnel belongs to this browser session (Streamlit reruns this whole script on every click)
 if "ngrok_proc" not in st.session_state:
@@ -90,6 +94,14 @@ def is_pid_running(pid_file: str):
             if str(pid) in out:
                 return True, pid
         else:
+            # A process this dashboard started stays a zombie after it ends until we collect it, and kill(pid, 0)
+            # succeeds on zombies: Stop would always wait its full time and then kill. Collect it first
+            # (ChildProcessError: not our child, e.g. started by an earlier dashboard, nothing to collect)
+            try:
+                if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                    raise ProcessLookupError
+            except ChildProcessError:
+                pass
             os.kill(pid, 0)  # signal 0 kills nothing, it only checks that the process exists
             return True, pid
     except Exception:
@@ -122,10 +134,10 @@ def start_background_process(cmd, pid_file: str, stop_file: str):
     return proc.pid
 
 
-def stop_background_process(pid_file: str, stop_file: str, cleanup_containers_prefix: str = None):
+def stop_background_process(pid_file: str, stop_file: str, cleanup_containers_prefix: str = None, wait_s: float = 10):
     """
     1. Writes the stop file (.stop_train), so every loop finishes its step and exits cleanly.
-    2. Waits up to 10 s for that.
+    2. Waits up to wait_s seconds for that.
     3. Still running (e.g. stuck while a container boots)? Kills the whole process group.
     4. Removes leftover Docker containers whose name starts with the prefix.
     """
@@ -134,7 +146,7 @@ def stop_background_process(pid_file: str, stop_file: str, cleanup_containers_pr
 
     running, pid = is_pid_running(pid_file)
     if running and pid:
-        for _ in range(20):
+        for _ in range(int(wait_s * 2)):
             time.sleep(0.5)
             still_alive, _ = is_pid_running(pid_file)
             if not still_alive:
@@ -175,13 +187,16 @@ def stop_background_process(pid_file: str, stop_file: str, cleanup_containers_pr
             pass
 
 
-def get_launch_cmd():
-    """The command that starts training: through launcher.py (or the packaged launcher binary) if there is one."""
+def get_launch_cmd(mode="train", extra_args=()):
+    """
+    The command that starts training (mode "train") or tools/play.py (mode "play", extra_args are its options):
+    through launcher.py (or the packaged launcher binary) if there is one.
+    """
     if getattr(sys, "frozen", False):  # running inside a PyInstaller bundle: it's our own executable
-        return [sys.executable, "--mode", "train"]
+        return [sys.executable, "--mode", mode, *extra_args]
     if os.path.exists("launcher.py"):
-        return [sys.executable, "launcher.py", "--mode", "train"]
-    return [sys.executable, "train_dqn.py"]
+        return [sys.executable, "launcher.py", "--mode", mode, *extra_args]
+    return [sys.executable, "train_dqn.py" if mode == "train" else os.path.join("tools", "play.py"), *extra_args]
 
 
 def fetch_ngrok_public_url():
@@ -221,13 +236,13 @@ with st.sidebar:
 
     col_t1, col_t2 = st.columns(2)
     with col_t1:
-        if st.button("▶️ Start Train", disabled=(train_running or not docker_ok), width="stretch", type="primary"):
+        if st.button("Start Train", disabled=(train_running or not docker_ok), width="stretch", type="primary"):
             cmd = get_launch_cmd()
             pid = start_background_process(cmd, TRAIN_PID_FILE, STOP_TRAIN_FILE)
             st.toast(f"Started train_dqn (PID {pid})!", icon="🚀")
             st.rerun()
     with col_t2:
-        if st.button("⏹️ Stop Train", disabled=(not train_running), width="stretch"):
+        if st.button("Stop Train", disabled=(not train_running), width="stretch"):
             with st.spinner("Stopping actors and cleaning up Factorio containers..."):
                 stop_background_process(TRAIN_PID_FILE, STOP_TRAIN_FILE, cleanup_containers_prefix="factorio_actor_")
             st.toast("Stopped train_dqn and cleaned up containers.", icon="🛑")
@@ -240,10 +255,88 @@ with st.sidebar:
 
     st.divider()
 
-    # --- 2. NGROK REMOTE TUNNEL ---
+    # --- 2. PLAY (watch trained weights, no training) ---
+    st.subheader("2. Play (`tools/play.py`)")
+    play_running, play_pid = is_pid_running(PLAY_PID_FILE)
+    # Exported weights first (newest on top); autosaves work too but load slowly (they hold the replay buffer)
+    weight_files = sorted(glob.glob("jimbo_dqn_weights*.pth"), key=os.path.getmtime, reverse=True) + \
+        sorted(glob.glob("autosave*.pth"), key=os.path.getmtime, reverse=True) + \
+        sorted(glob.glob(os.path.join("uploaded_weights", "*.pth")), key=os.path.getmtime, reverse=True)
+    uploaded_weights = st.file_uploader("Upload weights (.pth)", type=["pth"], disabled=play_running)
+    chosen_weights = st.selectbox("Or pick local weights", options=weight_files or ["(none found)"],
+                                  disabled=play_running or not weight_files,
+                                  help="Newest first. jimbo_dqn_weights_* are the exports of every autosave.")
+    pool_maps = sorted((f for f in os.listdir(cfg.SAVES_POOL) if f.endswith(".zip")),
+                       key=lambda n: [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", n)]) \
+        if os.path.isdir(cfg.SAVES_POOL) else []  # natural order: 2.zip before 10.zip
+    play_map = st.selectbox("Map", options=["(all maps in turn)"] + pool_maps, disabled=play_running)
+    pc1, pc2 = st.columns(2)
+    play_eps = pc1.number_input("Epsilon", min_value=0.0, max_value=1.0, value=0.02, step=0.01, format="%.2f",
+                                disabled=play_running, help="0 = exactly the greedy eval. 0.02 = a random action "
+                                                            "now and then, so it can't get stuck repeating one.")
+    play_episodes = pc2.number_input("Episodes", min_value=0, value=0, step=1, disabled=play_running,
+                                     help="0 = until Stop Play.")
+    play_backend_ok = cfg.SERVER_BACKEND == "process" or is_docker_running()
+
+    col_p1, col_p2 = st.columns(2)
+    with col_p1:
+        if st.button("Play", disabled=(play_running or not play_backend_ok), width="stretch", type="primary"):
+            target = None
+            if uploaded_weights is not None:
+                os.makedirs("uploaded_weights", exist_ok=True)
+                target = os.path.join("uploaded_weights", os.path.basename(uploaded_weights.name))
+                with open(target, "wb") as f:
+                    f.write(uploaded_weights.getbuffer())
+            elif weight_files:
+                target = chosen_weights
+            if not target:
+                st.error("No weights yet: train first or upload a .pth file.")
+            else:
+                args = ["--weights", os.path.abspath(target), "--epsilon", str(play_eps),
+                        "--episodes", str(int(play_episodes))]
+                if play_map != "(all maps in turn)":
+                    args += ["--map", play_map]
+                pid = start_background_process(get_launch_cmd("play", args), PLAY_PID_FILE, STOP_PLAY_FILE)
+                st.toast(f"Started play (PID {pid})!", icon="🎮")
+                st.rerun()
+    with col_p2:
+        if st.button("Stop Play", disabled=not play_running, width="stretch"):
+            with st.spinner("Stopping the play server..."):
+                # Stop during a map change waits for the new server to finish booting (~20 s) before play.py
+                # sees it, so give it longer than training's 10 s before killing it
+                stop_background_process(PLAY_PID_FILE, STOP_PLAY_FILE, cleanup_containers_prefix="factorio_play",
+                                        wait_s=45)
+                if os.path.exists(PLAY_STATE_FILE):
+                    os.remove(PLAY_STATE_FILE)
+            st.toast("Stopped play.", icon="🛑")
+            st.rerun()
+
+    if play_running:
+        ps = load_json(PLAY_STATE_FILE) or {}
+        st.success(f"🟢 Playing (PID: {play_pid})")
+        if ps:
+            st.caption(f"{os.path.basename(ps.get('weights', ''))} on {ps.get('map')}: step {ps.get('step')}/"
+                       f"{ps.get('max_steps')}, reward {ps.get('reward')}, {ps.get('episodes', 0)} episodes done")
+            if ps.get("last"):
+                last = ps["last"]
+                st.caption(f"Last episode: {last['map']} reward {last['reward']}, working {last['working']}, "
+                           f"edges {last['edges']}, production {last['production']}")
+            if ps.get("backend") == "docker":
+                st.caption(f"Watch: Factorio > Multiplayer > Connect to address > `{ps.get('join')}` "
+                           "(new server each map: reconnect after a map change)")
+        else:
+            st.caption("Starting the server...")
+    elif not play_backend_ok:
+        st.caption("⚪ Play needs Docker running (or SERVER_BACKEND = process)")
+    else:
+        st.caption("⚪ Play Idle")
+
+    st.divider()
+
+    # --- 3. NGROK REMOTE TUNNEL ---
     # Anyone with the URL could otherwise start and stop training and change every setting, so the tunnel asks
     # for a login. A fresh password per tunnel, shown only here (ngrok wants 8-128 characters)
-    st.subheader("2. Remote Observation (`ngrok`)")
+    st.subheader("3. Remote Observation (`ngrok`)")
     ngrok_proc = st.session_state.ngrok_proc
     ngrok_running = ngrok_proc is not None and ngrok_proc.poll() is None
     existing_tunnel = fetch_ngrok_public_url()
@@ -284,12 +377,12 @@ with st.sidebar:
             st.caption("This tunnel wasn't started from this browser session, so its password isn't known here. "
                        "Stop it and launch a new one to get a login.")
     elif ngrok_running:
-        st.info("⏳ Starting Ngrok tunnel... (Refresh in a moment)")
+        st.info("Starting Ngrok tunnel... (Refresh in a moment)")
     else:
         st.caption("⚪ Ngrok Offline (Port 8501)")
 
     st.divider()
-    auto_refresh = st.toggle("🔄 Auto-Refresh Telemetry", value=True)
+    auto_refresh = st.toggle("Auto Refresh Telemetry", value=True)
 
 
 # ==========================================
@@ -443,7 +536,7 @@ with main_tabs[1]:
             cfg.VERBOSE = bool(verbose)
 
             cfg.save()
-            st.success("✅ Parameters saved to `user_config.json`! The next training run starts with these settings.")
+            st.success(" Parameters saved to `user_config.json`! The next training run starts with these settings.")
 
 
 # ------------------------------------------
@@ -533,8 +626,7 @@ def render_live_telemetry():
                     wdf = pd.DataFrame(workers)[["host", "actors", "running", "alive", "last_seen_s", "joined", "worker"]]
                     wdf.columns = ["Host", "Actors", "Playing now", "Connected", "Last heartbeat (s)", "Joined", "Worker id"]
                     st.dataframe(wdf, hide_index=True, width="stretch")
-                    st.caption(f"Greedy evaluations: actor {cluster_info.get('evaluator')}. "
-                               "Start more workers any time; they join the running training.")
+                    st.caption(f"Start more workers any time; they join the running training.")
                 else:
                     st.info("No worker has joined yet. In a CPU notebook run `bash kubeflow/worker.sh start <address>` "
                             "(see kubeflow/README.md).")

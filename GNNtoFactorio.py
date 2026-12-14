@@ -22,7 +22,7 @@ def translateGNNtoFactorio(x, y, action, item, rotation, receiver, verbose) -> s
     reply = ""
     try:
         if action == MOVETO:
-            receiver.move_to(x, y)
+            reply = receiver.move_to(x, y)
         elif action == MINE:
             reply = receiver.mine(x, y)
         elif action == CRAFT:

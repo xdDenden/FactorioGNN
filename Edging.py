@@ -11,6 +11,14 @@ from typing import Any
 
 
 # ---------------------------------------------------------------- helpers
+# Burner drill drop point relative to its centre, per facing (measured in 2.0.72 via LuaEntity.drop_position).
+# It's NOT straight ahead: the output sits half a tile to the side. Until Dec 2026 we looked 2 tiles straight
+# ahead, which only hit the furnace when it happened to cover that point too, e.g. a north-facing drill with its
+# furnace placed on the drop point never got an edge (3 of 4 legal setups found in the live test). Every missed one
+# was invisible to the working-edge reward, the hand-fed/automated split and the functional hypergraph >_<
+BURNER_DRILL_DROP = {0: (-0.5, -1.3), 4: (1.3, -0.5), 8: (0.5, 1.3), 12: (-1.3, 0.5)}
+
+
 def get_search_coords(x, y, rotation, distance=1):
     """Return the coordinates at a certain distance in the direction of rotation."""
     if rotation == 0:
@@ -40,7 +48,7 @@ def find_edges(machine_list, check_from, check_to, max_distance=1, strict_rotati
       is_inserter          pickup tile in front -> inserter -> drop tile behind (long-handed: 2 tiles)
       is_pipe_to_ground    pipe-to-ground pairs (underground, up to max_distance) and touching entrances
       is_underground_belt  underground belt pairs, up to max_distance
-      is_burner_miner      a burner drill's output tile (2 tiles ahead) into a furnace or belt
+      is_burner_miner      a burner drill's drop point (BURNER_DRILL_DROP) into a furnace or belt
       (none)               the next tile(s) ahead in the facing direction; strict_rotation = same direction only,
                            otherwise side-loading (+-90 degrees) counts too; check_selection_box = the target's
                            box has to cover that tile (multi-tile targets)
@@ -164,8 +172,9 @@ def find_edges(machine_list, check_from, check_to, max_distance=1, strict_rotati
             if machine['machine_name'] not in check_from: continue
             x, y, rotation = machine['x'], machine['y'], machine['rotation']
 
-            # The drill is 2x2 with its centre on a tile corner: 2 tiles ahead lands inside the output tile
-            sx, sy = get_search_coords(x, y, rotation, distance=2)
+            # Where the drill really drops its ore (see BURNER_DRILL_DROP), not "2 tiles straight ahead"
+            dx, dy = BURNER_DRILL_DROP.get(rotation, (0.0, 0.0))
+            sx, sy = x + dx, y + dy
 
             for other in valid_targets:
                 if other == machine: continue

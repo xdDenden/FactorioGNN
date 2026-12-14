@@ -3,6 +3,7 @@ One entry point for both ways of running the project:
 
     python launcher.py                  # the dashboard (Streamlit on port 8501)
     python launcher.py --mode train     # training without the dashboard (what the dashboard's Start runs)
+    python launcher.py --mode play ...  # tools/play.py, watch trained weights play (the dashboard's Play)
 
 Also the entry point of a PyInstaller build, which is why the dashboard is found via resolve_path.
 """
@@ -25,15 +26,20 @@ def main():
     parser = argparse.ArgumentParser(description="Factorio RL Unified Launcher")
     parser.add_argument(
         "--mode",
-        choices=["ui", "train"],
+        choices=["ui", "train", "play"],
         default="ui",
-        help="'ui' starts the Streamlit dashboard, 'train' runs train_dqn.",
+        help="'ui' starts the Streamlit dashboard, 'train' runs train_dqn, 'play' runs tools/play.py "
+             "(its own options follow, e.g. --weights).",
     )
-    args, _ = parser.parse_known_args()
+    args, rest = parser.parse_known_args()
 
     if args.mode == "train":
         import train_dqn
         train_dqn.main()
+    elif args.mode == "play":
+        sys.path.insert(0, resolve_path("tools"))
+        import play
+        play.main(rest)
     else:
         from streamlit.web import cli as stcli
         sys.argv = [

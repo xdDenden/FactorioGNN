@@ -173,10 +173,67 @@ def preprocess_features_for_gnn(feature_list: List[Dict[str, Any]],
     return output_tensor
 
 
+def hypergraph_adjacency(H):
+    """
+    Node-to-node mixing matrix of a hypergraph conv: A = D_v^-1 H D_e^-1 H^T, i.e. "average over my hyperedges of
+    the average of their nodes" (degree-normalised, done elementwise instead of with dense diagonal matrices).
+    H: (N, E) -> (N, N), or a padded batch (B, N, E) -> (B, N, N). None for a graph without nodes or hyperedges.
+    It depends only on H, so compute it once and hand it to every conv layer (and to the target net): it used to
+    be recomputed per layer per net, 4x per update, and it's the most expensive matmul in there (N*N*E per graph).
+    """
+    if H.dim() not in (2, 3):
+        raise ValueError("Incidence matrix H must be 2D or 3D.")
+    N, E = H.shape[-2], H.shape[-1]
+    if E == 0 or N == 0:
+        return None
+    # d_e_inv: (..., E), d_v_inv: (..., N)
+    d_e_inv = torch.pow(H.sum(dim=-2) + 1e-6, -1.0)
+    d_v_inv = torch.pow(H.sum(dim=-1) + 1e-6, -1.0)
+
+    # Elementwise broadcast: (..., N, 1) * (..., N, E) * (..., 1, E) -> (..., N, E)
+    H_norm = d_v_inv.unsqueeze(-1) * H * d_e_inv.unsqueeze(-2)
+    if H.dim() == 2:
+        return H_norm @ H.transpose(0, 1)  # (N, N)
+    return torch.bmm(H_norm, H.transpose(1, 2))  # (B, N, N)
+
+
+def hypergraph_adjacency_sparse(g, node, edge, G, N, E):
+    """
+    hypergraph_adjacency of a padded batch (G, N, N), built from the incidence list (graph, node, hyperedge) of all
+    graphs instead of from the dense (G, N, E) H: it only touches pairs of nodes that share a hyperedge, so it
+    costs (sum of hyperedge sizes squared) instead of N*N*E per graph, and the dense H (G*N*E floats, ~300 MB
+    for 6 sequences of a big factory) never exists. Same values as the dense version (same degrees, same
+    products), only the order in which a pair's shared hyperedges are summed can differ (float rounding).
+    g, node, edge: long tensors on the target device, one entry per non-zero of H (no duplicates).
+    """
+    dev = g.device
+    if N == 0 or E == 0:
+        return None
+    A = torch.zeros(G, N, N, device=dev)
+    if len(g) == 0:
+        return A
+    deg_e = torch.bincount(g * E + edge, minlength=G * E)  # nodes per hyperedge
+    deg_v = torch.bincount(g * N + node, minlength=G * N)  # hyperedges per node
+    d_e_inv = torch.pow(deg_e.to(A.dtype) + 1e-6, -1.0)
+    d_v_inv = torch.pow(deg_v.to(A.dtype) + 1e-6, -1.0)
+
+    # Every incidence (i, e) is paired with every incidence (j, e) of the same hyperedge -> A[i, j] += 1/d_i * 1/d_e
+    key, order = torch.sort(g * E + edge, stable=True)  # grouped by hyperedge
+    ns = node[order]
+    size = deg_e[key]                                    # size of the hyperedge each incidence is in
+    start = (torch.cumsum(deg_e, 0) - deg_e)[key]        # where that hyperedge's group starts in `order`
+    P = int(size.sum())                                  # number of pairs (one sync, fine: the GPU is idle here)
+    first = torch.repeat_interleave(torch.arange(len(key), device=dev), size, output_size=P)
+    k = torch.arange(P, device=dev) - torch.repeat_interleave(torch.cumsum(size, 0) - size, size, output_size=P)
+    gi, i, j = key[first] // E, ns[first], ns[start[first] + k]
+    val = d_v_inv[gi * N + i] * d_e_inv[key[first]]
+    return A.index_put_((gi, i, j), val, accumulate=True)
+
+
 class HypergraphConv(nn.Module):
     """
     Hypergraph convolution: every node gets the average of its hyperedges, each hyperedge being the average of its
-    nodes (degree-normalised, done elementwise instead of with dense diagonal matrices).
+    nodes (see hypergraph_adjacency).
 
     out = (average over the node's hyperedges) @ weight + x @ self_weight
 
@@ -194,40 +251,17 @@ class HypergraphConv(nn.Module):
         self.self_weight = nn.Parameter(torch.FloatTensor(in_features, out_features))
         nn.init.xavier_uniform_(self.self_weight)
 
-    def forward(self, x, H):
-        return self._aggregate(x, H) + x @ self.self_weight
+    def forward(self, x, H, A=None):
+        """A: hypergraph_adjacency(H) if you already have it (then H isn't looked at)."""
+        if A is None and H is not None:
+            A = hypergraph_adjacency(H)
+        return self._aggregate(x, A) + x @ self.self_weight
 
-    def _aggregate(self, x, H):
-        if H.dim() == 2:  # one graph
-            N, E = H.shape
-            if E == 0 or N == 0:
-                return torch.zeros((N, self.out_features), device=x.device)
-
-            # d_e_inv: (E,), d_v_inv: (N,)
-            d_e_inv = torch.pow(H.sum(dim=0) + 1e-6, -1.0)
-            d_v_inv = torch.pow(H.sum(dim=1) + 1e-6, -1.0)
-
-            # Elementwise broadcast: (N, 1) * (N, E) * (1, E) -> (N, E)
-            H_norm = d_v_inv.unsqueeze(-1) * H * d_e_inv.unsqueeze(0)
-            A = H_norm @ H.transpose(0, 1)  # (N, N)
-            return A @ (x @ self.weight)
-
-        elif H.dim() == 3:  # a padded batch of graphs
-            B, N, E = H.shape
-            if E == 0 or N == 0:
-                return torch.zeros((B, N, self.out_features), device=x.device)
-
-            # d_e_inv: (B, E), d_v_inv: (B, N)
-            d_e_inv = torch.pow(H.sum(dim=1) + 1e-6, -1.0)
-            d_v_inv = torch.pow(H.sum(dim=2) + 1e-6, -1.0)
-
-            # Elementwise broadcast: (B, N, 1) * (B, N, E) * (B, 1, E) -> (B, N, E)
-            H_norm = d_v_inv.unsqueeze(-1) * H * d_e_inv.unsqueeze(1)
-            A = torch.bmm(H_norm, H.transpose(1, 2))  # (B, N, N)
-            x_w = x @ self.weight                     # (B, N, out_features)
-            return torch.bmm(A, x_w)
-        else:
-            raise ValueError("Incidence matrix H must be 2D or 3D.")
+    def _aggregate(self, x, A):
+        if A is None:  # no nodes or no hyperedges
+            return torch.zeros((*x.shape[:-1], self.out_features), device=x.device)
+        x_w = x @ self.weight  # (N, out) or (B, N, out)
+        return A @ x_w if A.dim() == 2 else torch.bmm(A, x_w)
 
 
 class GlobalAttention(nn.Module):
@@ -326,15 +360,18 @@ class FactorioHGNN(nn.Module):
         h_n, c_n = self.lstm(g, hidden_state)
         return h_n, (h_n, c_n)
 
-    def embed_graphs(self, x, H, mask=None):
+    def embed_graphs(self, x, H, mask=None, A=None):
         """
         The non-recurrent part: node features + incidence matrix -> one pooled vector per graph.
         x: (N, F) or (B, N, F), H: (N, E) or (B, N, E), mask: (B, N) for padded batches.
+        A: hypergraph_adjacency(H), if the caller already has it (the learner computes it once for both nets).
         The sequence learner embeds every graph of every sequence in ONE batched call with this,
-        then runs only the LSTM step by step.
+        then runs only the LSTM over the sequences (dqn_update.unroll).
         """
-        x_emb = self.relu(self.hgc1(x, H))
-        x_emb = self.relu(self.hgc2(x_emb, H))
+        if A is None and H is not None:
+            A = hypergraph_adjacency(H)  # once for both layers
+        x_emb = self.relu(self.hgc1(x, H, A=A))
+        x_emb = self.relu(self.hgc2(x_emb, H, A=A))
         g = self.attention_pool(x_emb, mask=mask)
         if g.dim() == 1:
             g = g.unsqueeze(0)
