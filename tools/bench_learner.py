@@ -3,7 +3,7 @@
 Learner speed benchmark: times one gradient update part by part, without Factorio or actors.
 
     python tools/bench_learner.py                       # synthetic replay, small + large factory
-    python tools/bench_learner.py --replay autosave.pth # real sequences from a checkpoint (needs 'memory')
+    python tools/bench_learner.py --replay autosave.pth # real sequences from a checkpoint (its autosave_buffer/)
     python tools/bench_learner.py --device cpu          # force a device
 
 Run it on each machine and compare the tables: it shows whether the time goes into the CPU (Python, batch
@@ -122,7 +122,12 @@ def main():
     rng = np.random.default_rng(0); random.seed(0); torch.manual_seed(0)
 
     if args.replay:
-        buf = list(torch.load(args.replay, weights_only=False)["memory"])
+        ckpt = torch.load(args.replay, weights_only=False)
+        if "memory" in ckpt:  # before Dec 14 2026 the buffer was inside the file
+            buf = list(ckpt["memory"])
+        else:                 # now it's in parts next to it (checkpoints._save_buffer)
+            import checkpoints
+            buf = (checkpoints._load_buffer(args.replay) or ([], None))[0]
         buf = [s for s in buf if isinstance(s, dict) and s.get("v") == R.SEQ_FORMAT_VERSION]
         cases = [(f"replay {os.path.basename(args.replay)} ({len(buf)} sequences)", buf)]
     else:

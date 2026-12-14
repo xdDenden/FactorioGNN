@@ -9,6 +9,8 @@ One gradient step of the learner: n-step double DQN on a batch of replay sequenc
 The action is chosen by four heads one after another (action -> item -> rotation + cell), so a "Q-value" here
 is the mean over the heads an action actually uses (branching-DQN style), and each head is trained only on
 the rows that use it.
+With prioritized replay (replay.SequenceReplay) every row's loss is scaled by its sequence's importance weight,
+and the update hands back a new priority per sequence from the same TD errors.
 """
 import warnings
 
@@ -230,10 +232,11 @@ def masked_greedy_value(policy_net, target_net, p_h, t_h, masks, device):
     return q / (1.0 + uses_item + uses_rot + uses_map)
 
 
-def sequence_update(policy_net, target_net, optimizer, seqs, cfg, device):
+def sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weights=None):
     """
     One gradient step on a batch of sequences with n-step double-DQN targets.
-    Returns (loss, number of trained rows).
+    weights: importance weight per sequence (prioritized replay), None = all 1.
+    Returns (loss, number of trained rows, new priority per sequence as a numpy array).
     """
     # cuDNN (the fused LSTM in unroll) is allowed to use TF32 by default, i.e. ~3 significant digits on an A100.
     # The step-by-step LSTMCell it replaced ran in full fp32 (plain matmuls don't use TF32 by default), so it's
@@ -241,12 +244,12 @@ def sequence_update(policy_net, target_net, optimizer, seqs, cfg, device):
     tf32 = torch.backends.cudnn.allow_tf32
     torch.backends.cudnn.allow_tf32 = False
     try:
-        return _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device)
+        return _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weights)
     finally:
         torch.backends.cudnn.allow_tf32 = tf32
 
 
-def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device):
+def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weights=None):
     B, n, gamma = cfg.BURN_IN, cfg.N_STEP, cfg.GAMMA
     batch = build_sequence_batch(seqs, cfg, device)
 
@@ -296,21 +299,43 @@ def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device):
     q_rot, q_map = policy_net.get_rot_and_map_q(h, act_idx, item_idx)
 
     uses_item, uses_rot, uses_map = head_usage(act_idx)
+    sel_act = q_act[ar, act_idx]
+    sel_item = q_item[ar, item_idx]
+    sel_rot = q_rot[ar, rot_idx]
+    sel_map = q_map.view(R, -1)[ar, map_idx]
+
+    # Importance weight of each row's sequence (prioritized replay); all 1 for uniform replay
+    S = len(seqs)
+    w = torch.ones(R, device=device) if weights is None else torch.as_tensor(weights, dtype=torch.float32).to(device)[ri]
 
     # Each head's loss is averaged over the rows that use it, so e.g. the rotation head (build only) isn't
     # diluted by all the walking and mining
     def masked_mean(per_row, used):
-        return (per_row * used).sum() / used.sum().clamp(min=1.0)
+        return (per_row * w * used).sum() / used.sum().clamp(min=1.0)
 
-    loss_act = nn.functional.smooth_l1_loss(q_act[ar, act_idx], target_vals)
-    loss_item = masked_mean(nn.functional.smooth_l1_loss(q_item[ar, item_idx], target_vals, reduction='none'), uses_item)
-    loss_rot = masked_mean(nn.functional.smooth_l1_loss(q_rot[ar, rot_idx], target_vals, reduction='none'), uses_rot)
-    loss_map = masked_mean(nn.functional.smooth_l1_loss(q_map.view(R, -1)[ar, map_idx], target_vals,
-                                                        reduction='none'), uses_map)
+    def huber(q):
+        return nn.functional.smooth_l1_loss(q, target_vals, reduction='none')
+
+    loss_act = (huber(sel_act) * w).mean()
+    loss_item = masked_mean(huber(sel_item), uses_item)
+    loss_rot = masked_mean(huber(sel_rot), uses_rot)
+    loss_map = masked_mean(huber(sel_map), uses_map)
     loss = loss_act + loss_item + loss_rot + loss_map
 
     optimizer.zero_grad()
     loss.backward()
     torch.nn.utils.clip_grad_norm_(policy_net.parameters(), max_norm=1.0)
     optimizer.step()
-    return loss.item(), R
+
+    # New priorities (R2D2): eta * max + (1 - eta) * mean of |TD error| over each sequence's trained rows. The TD
+    # error is that of the action's Q-value as masked_greedy_value scores it: the mean over the heads it uses
+    with torch.no_grad():
+        q_taken = (sel_act + uses_item * sel_item + uses_rot * sel_rot + uses_map * sel_map) / \
+                  (1.0 + uses_item + uses_rot + uses_map)
+        td = (q_taken - target_vals).abs()
+        td_max = torch.zeros(S, device=device).scatter_reduce_(0, ri, td, reduce="amax", include_self=False)
+        td_mean = torch.zeros(S, device=device).index_add_(0, ri, td) / \
+                  torch.zeros(S, device=device).index_add_(0, ri, torch.ones_like(td)).clamp(min=1.0)
+        eta = float(getattr(cfg, "PRIORITY_ETA", 0.9))
+        priorities = (eta * td_max + (1.0 - eta) * td_mean).cpu().numpy()
+    return loss.item(), R, priorities

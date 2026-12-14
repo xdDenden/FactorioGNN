@@ -509,6 +509,13 @@ with main_tabs[1]:
             burn_in = st.number_input("BURN_IN", min_value=0, value=int(cfg.BURN_IN), step=5,
                                       help="Steps replayed only to warm up the LSTM state (no gradient).")
             n_step = st.number_input("N_STEP", min_value=1, value=int(cfg.N_STEP), step=1, help="n-step returns.")
+            prio_alpha = st.number_input("PRIORITY_ALPHA", min_value=0.0, max_value=1.0, value=float(cfg.PRIORITY_ALPHA),
+                                         step=0.1, format="%.2f",
+                                         help="Prioritized replay: sequences the net predicts badly are trained on "
+                                              "more often. 0 = uniform replay.")
+            prio_beta = st.number_input("PRIORITY_BETA", min_value=0.0, max_value=1.0, value=float(cfg.PRIORITY_BETA),
+                                        step=0.1, format="%.2f",
+                                        help="How much the importance weights correct for the prioritized sampling.")
             replay_cap = st.number_input("MAX_REPLAY_RATIO", min_value=0.0, value=float(cfg.MAX_REPLAY_RATIO), step=1.0,
                                          help="Max trained steps per new actor step. The learner waits for actor data "
                                               "beyond it, so updates/s follows the actors. 0 = no cap.")
@@ -559,6 +566,8 @@ with main_tabs[1]:
             cfg.BURN_IN = int(burn_in)
             cfg.N_STEP = int(n_step)
             cfg.MAX_REPLAY_RATIO = float(replay_cap)
+            cfg.PRIORITY_ALPHA = float(prio_alpha)
+            cfg.PRIORITY_BETA = float(prio_beta)
             cfg.EVAL_EVERY_EPISODES = int(eval_every)
             cfg.EVAL_HOLDOUT_MAPS = int(eval_holdout)
             cfg.TARGET_UPDATE = int(target_update)

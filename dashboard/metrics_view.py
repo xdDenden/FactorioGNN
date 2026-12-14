@@ -76,6 +76,9 @@ LABELS = {
     "learner_receive_share": ("Learner time: taking data off the queue", ".0%"),
     "learner_unpack_share": ("Learner time: unpacking data", ".0%"),
     "learner_ingest_ms_per_seq": ("Learner ms to take in one sequence", ".1f"),
+    "replay_sampled_reward": ("Reward of a trained-on sequence", ".3f"),
+    "replay_buffer_reward": ("Reward of an average buffered sequence", ".3f"),
+    "replay_is_weight": ("Importance weight (mean)", ".2f"),
     "pod_cpu_used": ("Pod CPUs in use", ".1f"),
     "pod_cpu_throttled_share": ("Pod CPU throttled (share of periods)", ".0%"),
     "pod_mem_gib": ("Pod memory in use (GiB)", ".1f"),
@@ -92,6 +95,7 @@ PRESETS = {
                 "reward_first_reward", "reward_edge_shaping", "reward_working_shaping"],
     "Health": ["utd_ratio", "learner_update_ms", "learner_update_share", "learner_unpack_share",
                "learner_receive_share", "learner_waiting_share", "pod_cpu_throttled_share", "pod_mem_gib",
+               "replay_sampled_reward", "replay_buffer_reward", "replay_is_weight",
                "ticks_per_step_mean", "steps", "epsilon", "placeable_fallbacks"],
 }
 # Parts that guide the agent towards building. Without them, runs with different shaping can be compared:
@@ -111,6 +115,8 @@ HELP = {"reward_core": "Failures, crafting, milestones and production only, so r
                                    "that are drills). THE number to watch from mid Dec 2026; older runs show –.",
         "hand_fed_machines_mean": "Working machines per step that only run because jimbo carries their input to "
                                   "them. Should shrink while automated machines grow.",
+        "replay_sampled_reward": "Prioritized replay: what a sequence the learner trains on paid. Above the "
+                                 "buffer's average = the surprising (often good) sequences get replayed more.",
         "reward_idle_wait": "Cost of WAITs while nothing was running (no paid machine working, not walking, no "
                             "hand craft queued). Should go towards 0; from mid Dec 2026, older runs show –."}
 # learner.csv column -> episode column. Each episode gets the learner's values from when it finished.
@@ -118,7 +124,8 @@ LEARNER_COLUMNS = {"utd_ratio": "utd_ratio", "update_ms": "learner_update_ms", "
                    "update_share": "learner_update_share", "receive_share": "learner_receive_share",
                    "unpack_share": "learner_unpack_share", "ingest_ms_per_seq": "learner_ingest_ms_per_seq",
                    "cpu_used": "pod_cpu_used", "cpu_throttled_share": "pod_cpu_throttled_share",
-                   "mem_working_set_gib": "pod_mem_gib"}
+                   "mem_working_set_gib": "pod_mem_gib", "sampled_seq_reward": "replay_sampled_reward",
+                   "buffer_seq_reward": "replay_buffer_reward", "is_weight_mean": "replay_is_weight"}
 NOT_METRICS = {"actor_id", "episode", "total_actor_steps", "global_steps", "run_id"}
 X_AXES = {"Training steps (all actors)": "global_steps", "Time": "timestamp", "Episodes finished": "episode_no"}
 

@@ -524,11 +524,13 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
 
     optimizer = optim.Adam(policy_net.parameters(), lr=cfg.LR)
     # Capacity and batch are configured in trained steps; sequences hold SEQ_LEN trained steps each
-    memory = SequenceReplay(cfg.BUFFER_SIZE // cfg.SEQ_LEN)
+    memory = SequenceReplay(cfg.BUFFER_SIZE // cfg.SEQ_LEN, alpha=float(getattr(cfg, 'PRIORITY_ALPHA', 0.0)),
+                            beta=float(getattr(cfg, 'PRIORITY_BETA', 0.0)), eta=float(getattr(cfg, 'PRIORITY_ETA', 0.9)))
     seqs_per_batch = max(1, cfg.BATCH_SIZE // cfg.SEQ_LEN)
     min_seqs = max(seqs_per_batch * 5, cfg.MIN_BUFFER_SIZE // cfg.SEQ_LEN)
-    print(f"[Learner] Sequence replay: {memory.buffer.maxlen} sequences x {cfg.SEQ_LEN} steps "
-          f"(burn-in {cfg.BURN_IN}, {cfg.N_STEP}-step returns), {seqs_per_batch} sequences per update.")
+    print(f"[Learner] Sequence replay: {memory.capacity} sequences x {cfg.SEQ_LEN} steps "
+          f"(burn-in {cfg.BURN_IN}, {cfg.N_STEP}-step returns), {seqs_per_batch} sequences per update, "
+          + (f"prioritized (alpha {memory.alpha}, beta {memory.beta}, eta {memory.eta})." if memory.alpha else "uniform."))
 
     total_steps_ingested, updates_done = load_checkpoint(
         cfg.AUTOSAVE_PATH, policy_net, target_net, optimizer, memory
@@ -553,7 +555,7 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
     # learner.csv (append_learner_metrics): its own interval, longer than the dashboard's, so the rates are steady
     learner_log_sec = float(getattr(cfg, 'LEARNER_LOG_SEC', 30.0))
     log = {"t": time.time(), "steps": total_steps_ingested, "rows": 0, "updates": 0, "update_s": 0.0, "waited": 0.0,
-           "get_s": 0.0, "unpack_s": 0.0, "seqs": 0}
+           "get_s": 0.0, "unpack_s": 0.0, "seqs": 0, "sampled": 0, "sampled_reward": 0.0, "weight_sum": 0.0}
     pod = PodStats()
 
     # Replay ratio cap: trained steps per NEW step from the actors. Without it the learner trains as fast as the
@@ -598,9 +600,16 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
             ahead_of_data = ratio_cap > 0 and rows_trained_session >= ratio_cap * (total_steps_ingested - steps_at_start)
             if len(memory) >= min_seqs and not ahead_of_data:
                 t_update = time.perf_counter()
-                current_loss, rows_trained = sequence_update(
-                    policy_net, target_net, optimizer, memory.sample(seqs_per_batch), cfg, device
+                idx, seqs, is_weights = memory.sample(seqs_per_batch)
+                current_loss, rows_trained, priorities = sequence_update(
+                    policy_net, target_net, optimizer, seqs, cfg, device,
+                    weights=is_weights if memory.alpha else None
                 )
+                memory.update_priorities(idx, priorities)
+                # learner.csv: do the sequences that get trained on pay more than the buffer's average one?
+                log["sampled"] += len(idx)
+                log["sampled_reward"] += float(memory.reward_sums[idx].sum())
+                log["weight_sum"] += float(is_weights.sum())
                 # loss.item() at the end of sequence_update waits for the GPU, so this includes the GPU's work
                 log["update_s"] += time.perf_counter() - t_update
                 log["updates"] += 1
@@ -706,11 +715,16 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                     "unpack_share": round(min(1.0, log["unpack_s"] / span), 3),  # unpickling + pushing into the replay
                     "ingest_ms_per_seq": round(1000 * (log["get_s"] + log["unpack_s"]) / log["seqs"], 2) if log["seqs"] else "",
                     "batch_size": cfg.BATCH_SIZE,
-                    "buffer_capacity_seqs": memory.buffer.maxlen,
+                    "buffer_capacity_seqs": memory.capacity,
+                    # Prioritized replay: reward of a trained-on sequence vs one from the buffer (same = uniform),
+                    # and the mean importance weight (1 = uniform; small = the batches lean hard on few sequences)
+                    "sampled_seq_reward": round(log["sampled_reward"] / log["sampled"], 4) if log["sampled"] else "",
+                    "buffer_seq_reward": round(float(memory.reward_sums[:len(memory)].mean()), 4) if len(memory) else "",
+                    "is_weight_mean": round(log["weight_sum"] / log["sampled"], 3) if log["sampled"] else "",
                     **pod.sample(),  # CPU in use / limit / throttling and memory of the whole pod
                 })
                 log.update(t=current_time, steps=total_steps_ingested, rows=0, updates=0, update_s=0.0, waited=0.0,
-                           get_s=0.0, unpack_s=0.0, seqs=0)
+                           get_s=0.0, unpack_s=0.0, seqs=0, sampled=0, sampled_reward=0.0, weight_sum=0.0)
 
             if updates_done > 0 and time.time() - last_autosave_time >= cfg.AUTOSAVE_INTERVAL_SEC:
                 save_checkpoint(

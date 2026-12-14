@@ -46,6 +46,10 @@ class Config:
     SEQ_LEN: int = 20  # trained steps per stored sequence
     BURN_IN: int = 10  # steps replayed before them only to warm up the LSTM state (no gradient)
     N_STEP: int = 5  # n-step returns: reward of the next N_STEP steps before bootstrapping
+    # Prioritized replay (R2D2 values): sequences the net predicts badly are trained on more often (replay.py)
+    PRIORITY_ALPHA: float = 0.9  # how much the priority counts: 0 = uniform replay, 1 = fully by priority
+    PRIORITY_BETA: float = 0.6  # importance-weight correction of the bias that comes with it (0 = none, 1 = full)
+    PRIORITY_ETA: float = 0.9  # a sequence's priority: ETA * max + (1 - ETA) * mean of its TD errors
 
     # Greedy evaluation (a clean learning curve without exploration noise)
     EVAL_EVERY_EPISODES: int = 10  # actor 0 plays one epsilon=0 episode every N training episodes (0 = off)

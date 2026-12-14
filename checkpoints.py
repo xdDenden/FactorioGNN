@@ -3,6 +3,7 @@ Autosaves of the learner: what is written, how it's kept from filling the disk, 
 
     autosave.pth                     networks + optimizer of the newest full save
     autosave_buffer/part_*.pth       ... and its REPLAY BUFFER, in parts of BUFFER_PART_SEQS sequences
+    autosave_buffer/priorities.pth   ... and the buffer's replay priorities, oldest sequence first
     autosave_u<updates>_<time>.pth   networks + optimizer, rolling (NUM_AUTOSAVES), ~20 MB each
     jimbo_dqn_weights[_u...].pth     policy weights only, rolling (NUM_WEIGHTAUTOSAVE)
 
@@ -75,14 +76,16 @@ def _save_buffer(memory, base_path):
     <stem>_buffer.tmp/ and swapped in at the end, so a crash mid-save leaves the last complete buffer alone.
     Returns how many sequences were saved.
     """
+    import numpy as np
     final = _buffer_dir(base_path)
     tmp, old = f"{final}.tmp", f"{final}.old"
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
     try:
-        part, n = [], 0
-        for seq in memory.buffer:
+        part, n, prios = [], 0, []
+        for seq, prio in memory.items():
             part.append(seq)
+            prios.append(prio)
             if len(part) == BUFFER_PART_SEQS:
                 torch.save(part, os.path.join(tmp, f"part_{n // BUFFER_PART_SEQS:05d}.pth"))
                 n += len(part)
@@ -90,6 +93,7 @@ def _save_buffer(memory, base_path):
         if part:
             torch.save(part, os.path.join(tmp, f"part_{n // BUFFER_PART_SEQS:05d}.pth"))
             n += len(part)
+        torch.save(torch.from_numpy(np.asarray(prios, dtype=np.float64)), os.path.join(tmp, "priorities.pth"))
         with open(os.path.join(tmp, "complete"), "w") as f:  # load_checkpoint ignores a folder without this
             f.write(str(n))
         # Swap: two renames, the old buffer is only deleted once the new one is in place
@@ -105,7 +109,7 @@ def _save_buffer(memory, base_path):
 
 
 def _load_buffer(base_path):
-    """The sequences _save_buffer wrote, or None if there is no complete buffer folder."""
+    """(sequences, priorities or None) as _save_buffer wrote them, or None if there is no complete buffer folder."""
     folder = _buffer_dir(base_path)
     try:
         with open(os.path.join(folder, "complete")) as f:
@@ -113,6 +117,8 @@ def _load_buffer(base_path):
         out = []
         for part in sorted(glob.glob(os.path.join(folder, "part_*.pth"))):
             out.extend(torch.load(part, weights_only=False))
+        prio_path = os.path.join(folder, "priorities.pth")
+        prios = torch.load(prio_path).tolist() if os.path.exists(prio_path) else None
     except (OSError, ValueError, RuntimeError, EOFError) as e:
         if os.path.exists(folder):
             print(f"Replay buffer in {folder} unreadable ({e}), starting with an empty buffer.")
@@ -120,7 +126,7 @@ def _load_buffer(base_path):
     if len(out) != expected:
         print(f"Replay buffer in {folder} has {len(out)} of {expected} sequences, starting with an empty buffer.")
         return None
-    return out
+    return out, (prios if prios is not None and len(prios) == len(out) else None)
 
 
 def _free_gb(path):
@@ -217,13 +223,19 @@ def load_checkpoint(base_path, policy_net, target_net, optimizer, memory):
             # Only sequences in the current format survive; older layouts (and the even older single-transition
             # buffers) would crash or silently confuse the learner, see replay.SEQ_FORMAT_VERSION
             # The buffer: inside the file (autosave.pth before Dec 14 2026) or the last complete one in parts
-            old_buf = checkpoint.get('memory')
+            # (priorities: saved since prioritized replay, Dec 2026; without them every sequence starts at the top)
+            old_buf, prios = checkpoint.get('memory'), None
             if old_buf is None:
-                old_buf = _load_buffer(base_path) or []
-            memory.buffer.clear()
-            memory.buffer.extend(t for t in old_buf if isinstance(t, dict) and t.get("v") == SEQ_FORMAT_VERSION)
-            if len(memory.buffer) < len(old_buf):
-                print(f"Dropped {len(old_buf) - len(memory.buffer)} replay entries in an old format.")
+                old_buf, prios = _load_buffer(base_path) or ([], None)
+            old_buf = list(old_buf)
+            prios = prios or [None] * len(old_buf)
+            memory.clear()
+            # Oldest first, so a buffer bigger than the replay keeps its newest sequences (as the deque did)
+            for seq, prio in zip(old_buf, prios):
+                if isinstance(seq, dict) and seq.get("v") == SEQ_FORMAT_VERSION:
+                    memory.push(seq, prio)
+            if len(memory) < min(len(old_buf), memory.capacity):
+                print(f"Dropped {min(len(old_buf), memory.capacity) - len(memory)} replay entries in an old format.")
             print(f"Successfully loaded checkpoint: {path}")
             return checkpoint.get('total_steps_ingested', 0), checkpoint.get('updates_done', 0)
         except Exception as e:
