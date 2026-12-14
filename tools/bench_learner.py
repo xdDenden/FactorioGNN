@@ -89,7 +89,19 @@ def main():
     ap.add_argument("--replay", help="checkpoint with a replay buffer (autosave.pth)")
     ap.add_argument("--device", help="cuda / mps / cpu (default: what training would use)")
     ap.add_argument("--updates", type=int, default=30)
+    ap.add_argument("--threads", type=int, default=0,
+                    help="CPU threads for torch (default: what the cluster learner uses in a pod, else all)")
     args = ap.parse_args()
+
+    # Same thread count as the training learner (train_dqn.limit_threads_to_container(learner_only=True)): in a
+    # pod torch would otherwise start one thread per NODE core (64+) under a ~12-CPU quota and get throttled,
+    # which makes the CPU part of building a batch look several times slower than it is in training
+    from run_metrics import container_cpu_limit
+    limit = container_cpu_limit()
+    if args.threads:
+        torch.set_num_threads(args.threads)
+    elif limit < (os.cpu_count() or 1):
+        torch.set_num_threads(max(1, min(8, limit - 2)))
 
     cfg = Config()
     if args.device:
@@ -97,11 +109,15 @@ def main():
     else:
         dev = torch.device("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
     print(f"python {platform.python_version()} | torch {torch.__version__} | {platform.system()} {platform.machine()} | "
-          f"cpu threads {torch.get_num_threads()} | device {dev}"
+          f"cpu threads {torch.get_num_threads()} (CPU limit {limit}) | device {dev}"
           + (f" ({torch.cuda.get_device_name(0)}, CUDA {torch.version.cuda})" if dev.type == "cuda" else ""))
     if dev.type == "cpu" and not args.device:
         print(f"!! No GPU in use (torch {torch.__version__}, {'CUDA ' + torch.version.cuda if torch.version.cuda else 'CPU-only build'}). "
               "With an NVIDIA card this PyTorch can't use it and training runs on the CPU.")
+        # Kubeflow: plain `python3` is Jupyter's own Python (CPU torch); the training venv from setup.sh has CUDA
+        venv_python = os.path.expanduser("~/venvs/factoriognn/bin/python")
+        if os.path.exists(venv_python) and not os.path.samefile(sys.executable, venv_python):
+            print(f"!! This is {sys.executable}, not the training venv. Run: {venv_python} tools/bench_learner.py")
     seqs_per_batch = max(1, cfg.BATCH_SIZE // cfg.SEQ_LEN)
     rng = np.random.default_rng(0); random.seed(0); torch.manual_seed(0)
 
