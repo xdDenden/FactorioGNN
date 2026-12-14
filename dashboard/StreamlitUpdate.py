@@ -728,7 +728,7 @@ def render_live_telemetry():
                 else:
                     st.info(f"Waiting for actor {i} to start exploring and report in...")
     else:
-        st.info("No active telemetry files found yet. Configure your parameters in the **Startup Parameters** tab or click **▶️ Start Train** in the sidebar.")
+        st.info("No active telemetry files found yet. Configure your parameters in the **Startup Parameters** tab or click Start Train in the sidebar.")
         render_metrics()  # earlier runs stay viewable without live telemetry
 
 with main_tabs[0]:
