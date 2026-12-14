@@ -38,7 +38,8 @@ from mappings import ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVET
 #
 # Rough size per 2000-step episode (so no single part can drown the others):
 #   failed_action      -0.5 .. -1.3 in practice
-#   crafting           <= ~2.0 (capped)
+#   idle_wait          -0.01 per WAIT in an idle factory: 0 if he never does that, -20 if he does nothing else
+#   crafting          <= ~2.0 (capped)
 #   working edges      ~2.1 for the first working link, ~7.2 for 10, ~13.8 for 100 (log scale, one-time record)
 #   working machines   0.02 per AUTOMATED machine per step -> up to 40 per machine that runs the whole episode;
 #                      a hand-fed one pays a quarter of that (hand_fed_factor)
@@ -56,6 +57,12 @@ from mappings import ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVET
 # Building fell from 20% to 3.5% of all actions and working edges stayed at ~0.1. A hand-fed furnace paid exactly
 # as much per step as a drill feeding it, and it's way easier to find. Since then machines whose ingredients come
 # from the hand pay a quarter (hand_fed_factor), automated ones the full amount. Returns not comparable again ^^
+#
+# After run 20261214_042552_linux (40 actors, 2.95M steps, 1500 episodes): hand-feeding stopped dominating
+# (automated = hand-fed machines by the end, first automated products), but WAIT took over (18% -> 43% of
+# actions, building 17% -> 4%) because it was the one action that could never cost anything. Since then a WAIT
+# in an idle factory costs a little (idle_wait), and unwalkable walk targets get moved next to where he can
+# stand (control.lua, WALKING) instead of failing 17-27% of the time.
 # ============================================================================================================
 REWARD = {
     # --------------------------------------------------------------------------------------------------------
@@ -67,6 +74,20 @@ REWARD = {
     # the agent learned to only walk around; at -0.02 it is a tie-breaker, not a goal.
     # --------------------------------------------------------------------------------------------------------
     "failed_action": -0.02,
+
+    # --------------------------------------------------------------------------------------------------------
+    # IDLE WAIT  (a WAIT while nothing is going on: no paid machine working, not walking, no hand craft queued)
+    # Intent: WAIT is how you let a running factory run, not how you spend an episode. Waiting next to a
+    # working furnace stays free, waiting for a walk or a hand craft to finish too; waiting in an empty factory
+    # costs half a failed action.
+    # Why: WAIT was the only action that can never cost anything. Once the easy bonuses (crafting, firsts) are
+    # collected nothing else reliably beats it, so it became the safe choice. Run 20261214_042552_linux: WAIT
+    # went 18% -> 43% of all actions, building 17% -> 4%, and 6 of 8 greedy evals built nothing (the worst
+    # waited 1955 of 2000 steps).
+    # Watch for: idleness moving to another free action instead (change_recipe, a moveto to where he
+    # already stands). If those shares climb while WAIT drops, this only moved the problem.
+    # --------------------------------------------------------------------------------------------------------
+    "idle_wait": -0.01,
 
     # --------------------------------------------------------------------------------------------------------
     # HAND CRAFTING  (successful /craft of an item in USEFUL_EARLY_CRAFTS)
@@ -300,6 +321,7 @@ class FactorioEnv:
         """Per reward part: sum and count this episode (the dashboard's reward breakdown)."""
         return {
             "failed_action": {"sum": 0.0, "count": 0},
+            "idle_wait": {"sum": 0.0, "count": 0},
             "crafting_reward": {"sum": 0.0, "count": 0},
             "edge_record": {"sum": 0.0, "count": 0},
             "working_reward": {"sum": 0.0, "count": 0},
@@ -576,6 +598,10 @@ class FactorioEnv:
 
         should_send_rcon = True
         log_msg = ""
+        # A WAIT for a walk or a hand craft to finish is fine (REWARD idle_wait). Read BEFORE this step, from
+        # what the agent saw when it decided; a craft that finishes during the wait still counts as waited for
+        idle_wait = (action_idx == WAIT and not self.move_state['active']
+                     and not self._int(self._last_raw_player.get('crafting')))
 
         # 1. Action Logic
         if action_idx == MOVETO:
@@ -638,7 +664,7 @@ class FactorioEnv:
             elif walk in ('arrived', 'idle') or self.move_state['timer'] >= MOVE_TIMEOUT_STEPS:
                 self.move_state['active'] = False
 
-        reward = self._compute_reward(action_failed or move_failed, action_idx, item_idx)
+        reward = self._compute_reward(action_failed or move_failed, action_idx, item_idx, idle_wait)
 
         info = {
             "reward_breakdown": self.reward_breakdown,
@@ -695,7 +721,7 @@ class FactorioEnv:
                     recipes.add(recipe)
         return value, count, recipes, auto_count
 
-    def _compute_reward(self, action_failed, action_idx, item_idx=0):
+    def _compute_reward(self, action_failed, action_idx, item_idx=0, idle_wait=False):
         reward = 0.0
         self.steps += 1
 
@@ -731,6 +757,8 @@ class FactorioEnv:
         if paid_auto or paid_hand:
             reward += self._add("working_reward", REWARD["working_step"] *
                                 (paid_auto + REWARD["hand_fed_factor"] * paid_hand))
+        elif idle_wait:  # waited, and nothing was running (not walking, no craft queued: see step)
+            reward += self._add("idle_wait", REWARD["idle_wait"])
         self.working_sum += self._working_machines()
         self.producing_sum += paid_auto + paid_hand
         self.automated_sum += paid_auto

@@ -759,8 +759,15 @@ end)
 --   no_path   the pathfinder found no way there (water, walled in, target inside a big building, ...)
 --   stuck     no progress for WALK_STUCK_TICKS even after asking for a fresh path once
 -- /char_info reports it as "walk", the env turns no_path/stuck into a failed moveto.
+--
+-- The target is a tile from the map head. If he can't stand there (water, under a furnace, in a tree, ...) it's
+-- moved to the nearest spot within WALK_SNAP_RADIUS where the character fits, BEFORE asking for a path: he can't
+-- see which tiles are walkable, and "walk next to the furnace" is what he means anyway. Run 20261214_042552_linux
+-- without this: 17-27% of all walks were no_path, a greedy eval tried 994 walks and 61% of them failed.
+-- Still no_path: nothing walkable nearby (middle of a lake) or walled in, which he can actually learn to avoid.
 -- ============================================================================================================
 local WALK_GOAL_RADIUS = 1.5     -- close enough (the target is often a building he wants to stand next to)
+local WALK_SNAP_RADIUS = 3       -- how far an unwalkable target may be moved (gets out of a 3x3 building/shore)
 local WAYPOINT_REACHED = 0.3     -- waypoint done when this close (he walks ~0.15 tiles per tick)
 local WALK_AXIS_DEADZONE = 0.15  -- no sideways component below this, so he doesn't zig-zag along a straight line
 local WALK_STUCK_TICKS = 30      -- less than 0.1 tiles of progress in this many ticks = blocked
@@ -831,8 +838,10 @@ commands.add_command("moveto", "", function(event)
         return
     end
 
-    -- Centre of the target tile
+    -- Centre of the target tile, moved to the nearest spot he fits if he can't stand there (see WALKING)
     local target = {x = math.floor(params[1]) + 0.5, y = math.floor(params[2]) + 0.5}
+    local snapped = character.surface.find_non_colliding_position(character.name, target, WALK_SNAP_RADIUS, 0.5)
+    if snapped then target = snapped end
     local walks = walk_storage()
     local walk = {target = target, replanned = false}
     walks[character.unit_number] = walk
@@ -1048,6 +1057,7 @@ commands.add_command("char_info", "", function(event)
     pos = {x = pos.x, y = pos.y},
     tick = game.tick,
     walk = walk and walk.state or "idle",
+    crafting = character.crafting_queue_size,  -- hand crafts still queued (waiting for those is free: idle_wait)
     inventory = {}
   }
 
