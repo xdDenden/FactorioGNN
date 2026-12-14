@@ -70,6 +70,39 @@ def format_time(seconds):
     return str(datetime.timedelta(seconds=int(seconds)))
 
 
+def file_age(path):
+    """Seconds since path was written, 0 if it's missing."""
+    try:
+        return max(0.0, time.time() - os.path.getmtime(path))
+    except OSError:
+        return 0.0
+
+
+def finish_estimate(elapsed_s, fraction, state_age_s=0.0):
+    """
+    (seconds left, finish time in UTC): ONE estimate that both ETA tiles show, so they always agree.
+    elapsed_s is from when the learner last wrote its state; the time since then counts as elapsed too,
+    so the estimate refers to NOW (and keeps counting while the learner doesn't write).
+    """
+    elapsed = elapsed_s + state_age_s
+    remaining = elapsed * (1 - fraction) / fraction
+    return remaining, datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=remaining)
+
+
+def in_browser_time(dt):
+    """An aware datetime in the timezone of the browser looking at the dashboard. The server's own clock
+    can be on another timezone (Kubeflow pods run on UTC: a finish time an hour off in Germany >_<)."""
+    try:
+        import zoneinfo  # Windows needs the tzdata package for names, the offset below covers that
+        if st.context.timezone:
+            return dt.astimezone(zoneinfo.ZoneInfo(st.context.timezone))
+    except Exception:
+        pass
+    if st.context.timezone_offset is not None:  # minutes, JS sign: UTC+1 is -60
+        return dt.astimezone(datetime.timezone(-datetime.timedelta(minutes=st.context.timezone_offset)))
+    return dt.astimezone()  # no browser info (e.g. tests): the server's timezone
+
+
 def load_json(path):
     try:
         with open(path, 'r') as f:
@@ -383,6 +416,12 @@ with st.sidebar:
 
     st.divider()
     auto_refresh = st.toggle("Auto Refresh Telemetry", value=True)
+    # The charts are the expensive part for the browser (a Plotly redraw of every panel), and with 80 actors an
+    # episode finishes every few seconds, so they'd redraw at the telemetry rate. Their own, slower interval
+    chart_refresh = st.select_slider("Chart refresh", ["5 s", "15 s", "30 s", "1 min", "5 min"], value="30 s",
+                                     disabled=not auto_refresh,
+                                     help="How often the metric charts pick up finished episodes. The numbers "
+                                          "above them follow Auto Refresh Telemetry.")
 
 
 # ==========================================
@@ -543,6 +582,60 @@ with main_tabs[1]:
 # TAB 0: LIVE TELEMETRY (Non-blocking Fragment)
 # ------------------------------------------
 refresh_interval = cfg.UPDATE_INTERVAL_SEC if auto_refresh else None
+CHART_SECONDS = {"5 s": 5, "15 s": 15, "30 s": 30, "1 min": 60, "5 min": 300}
+chart_interval = CHART_SECONDS[chart_refresh] if auto_refresh else None
+
+
+def actor_table(actor_ids, max_timesteps):
+    """One row per actor (what used to be a tab each: 80 tabs = 80 charts + tables redrawn every refresh)."""
+    rows, now = [], time.time()
+    for i in actor_ids:
+        path = f"actor_{i}_state.json"
+        a = load_json(path) or {}
+        try:
+            age = now - os.path.getmtime(path)
+        except OSError:
+            age = None
+        rows.append({"Actor": i, "Map": a.get("current_map"), "Episode": a.get("episode"),
+                     "Step": max(0.0, min(a.get("step", 0) / max_timesteps, 1.0)) if a else None,
+                     "Reward so far": a.get("episode_reward"), "Epsilon": a.get("epsilon"),
+                     "Steps / s": a.get("steps_per_sec"), "Updated (s ago)": age})
+    return pd.DataFrame(rows)
+
+
+def actor_detail(i, max_timesteps, episodes_per_actor, cluster_info):
+    actor_state = load_json(f"actor_{i}_state.json")
+    if not actor_state:
+        st.info(f"Waiting for actor {i} to start exploring and report in...")
+        return
+    ac1, ac2, ac3, ac4 = st.columns(4)
+    ac1.metric("Current Map", actor_state.get("current_map", "Unknown"))
+    ac2.metric("Epsilon (Exploration)", f"{actor_state.get('epsilon', 0.0):.4f}")
+    ac3.metric("Total Actor Steps", f"{actor_state.get('total_actor_steps', 0):,}")
+    ac4.metric("Iterations / Sec", actor_state.get("steps_per_sec", 0.0))
+
+    current_step = actor_state.get("step", 0)
+    ep1, ep2 = st.columns(2)
+    if cluster_info:
+        ep1.metric("Episode of this actor", f"{actor_state.get('episode', 1)}")
+    else:
+        ep1.metric("Episode", f"{min(actor_state.get('episode', 1), episodes_per_actor)} / {episodes_per_actor}")
+    ep2.metric("Current Episode Reward", round(actor_state.get("episode_reward", 0.0), 3))
+
+    progress_val = max(0.0, min(current_step / max_timesteps, 1.0))
+    st.progress(progress_val, text=f"Episode Progress (Step {current_step} / {max_timesteps})")
+
+    reward_breakdown = actor_state.get("reward_breakdown")
+    if reward_breakdown:
+        st.subheader("Reward Breakdown (Current Episode)")
+        breakdown_df = pd.DataFrame(reward_breakdown).T
+        breakdown_df.index = breakdown_df.index.str.replace("_", " ").str.title()
+        breakdown_df.columns = ["Total Reward", "Trigger Count"]
+        rb_col1, rb_col2 = st.columns(2)
+        with rb_col1:
+            st.dataframe(breakdown_df, width='content')
+        with rb_col2:
+            st.bar_chart(breakdown_df["Total Reward"])
 
 @st.fragment(run_every=refresh_interval)
 def render_live_telemetry():
@@ -583,153 +676,130 @@ def render_live_telemetry():
                 progress_units += max(0.0, min(a.get("step", 0) / max_timesteps, 1.0))
         overall_fraction = progress_units / total_episodes if total_episodes > 0 else 0.0
 
-    if state or num_actors > 0:
-        tab_names = ["Overall Progress"] + [f"actor {i}" for i in actor_ids]
-        tabs = st.tabs(tab_names)
-
-        with tabs[0]:
-            if total_episodes > 0:
-                st.header("Total Completion")
-                elapsed_total = state.get("elapsed_total", 0) if state else 0
-
-                st.progress(
-                    min(overall_fraction, 1.0),
-                    text=f"{episodes_done} / {total_episodes} episodes completed "
-                         f"({overall_fraction * 100:.1f}%) across {num_actors} actors"
-                )
-
-                e1, e2, e3 = st.columns(3)
-                if overall_fraction >= 1.0:
-                    e1.metric("ETA", "Complete")
-                elif overall_fraction > 0.01 and elapsed_total > 0:
-                    remaining = elapsed_total * (1 - overall_fraction) / overall_fraction
-                    finish_at = datetime.datetime.now() + datetime.timedelta(seconds=remaining)
-                    e1.metric("ETA (Time Remaining)", format_time(remaining))
-                    e2.metric("Estimated Finish", finish_at.strftime("%a %H:%M"))
-                else:
-                    e1.metric("ETA (Time Remaining)", "Calculating...",
-                              help="Needs ~1% of total progress before an estimate is meaningful.")
-                if cluster_info:
-                    e3.metric("Actors playing now", f"{num_actors}")
-                else:
-                    e3.metric("Episodes Per Actor", f"{episodes_per_actor}")
-                st.divider()
-            elif cluster_info:
-                st.header("Run")
-                st.metric("Training episodes played", f"{episodes_done:,}",
-                          help="RUN_TOTAL_EPISODES = 0: the run lasts until you press Stop.")
-
-            if cluster_info:
-                st.header("Cluster Workers")
-                workers = cluster_info.get("workers", [])
-                if workers:
-                    wdf = pd.DataFrame(workers)[["host", "actors", "running", "alive", "last_seen_s", "joined", "worker"]]
-                    wdf.columns = ["Host", "Actors", "Playing now", "Connected", "Last heartbeat (s)", "Joined", "Worker id"]
-                    st.dataframe(wdf, hide_index=True, width="stretch")
-                    st.caption(f"Start more workers any time; they join the running training.")
-                else:
-                    st.info("No worker has joined yet. In a CPU notebook run `bash kubeflow/worker.sh start <address>` "
-                            "(see kubeflow/README.md).")
-                st.divider()
-
-            if state:
-                st.header("Learner Status")
-                c1, c2, c3, c4, c5 = st.columns(5)
-                c1.metric("Total Steps Ingested", f"{state.get('steps_ingested', 0):,}")
-                c2.metric("Network Updates Done", f"{state.get('updates_done', 0):,}")
-                c3.metric("Replay Buffer", f"{state.get('buffer_size', 0):,}")
-
-                raw_qsize = state.get('queue_size', 0)
-                display_qsize = f"{raw_qsize:,}" if isinstance(raw_qsize, (int, float)) else str(raw_qsize)
-                c4.metric("MP Queue Size", display_qsize)
-                c5.metric("Current Loss", state.get("current_loss", 0.0))
-
-                st.subheader("Performance")
-                t1, t2, t3 = st.columns(3)
-                t1.metric("Iterations / Sec (Learner GPU)", state.get("updates_per_sec", 0))
-                t2.metric("Elapsed (Total)", format_time(state.get("elapsed_total", 0)))
-                queue_health = "Healthy" if state.get('updates_per_sec', 0) > 0 else "Stalled"
-                t3.metric("Training Status", queue_health)
-
-                st.divider()
-                st.subheader("Bottleneck Analysis (System Flow)")
-                b1, b2, b3 = st.columns(3)
-                ingest_rate = state.get("ingestion_rate", 0)
-                train_rate = state.get("training_rate", 0)
-                utd = state.get("utd_ratio", 0)
-
-                b1.metric("Actor Ingestion Rate", f"{ingest_rate} steps/sec")
-                b2.metric("GPU Training Rate", f"{train_rate} samples/sec")
-
-                safe_qsize_for_math = raw_qsize if isinstance(raw_qsize, (int, float)) else 0
-                cap = state.get("replay_ratio_cap", 0) or 0
-                waiting = state.get("learner_waiting_share", 0) or 0
-                if cap and waiting > 0.05:
-                    # Expected with the cap: the actors set the pace and updates/s follows them
-                    bottleneck = f"🟡 Actor Limited (capped at {cap:g}x, learner waits {waiting:.0%})"
-                elif utd > 8:
-                    bottleneck = "🔴 Actor Limited (GPU Starving)"
-                elif safe_qsize_for_math > 100:
-                    bottleneck = "🔴 Learner Limited (CPU Waiting)"
-                else:
-                    bottleneck = "🟢 Balanced Pipeline"
-
-                b3.metric("Update To Data (UTD) Ratio", f"{utd}x", delta=bottleneck, delta_color="off")
-                st.divider()
-
-                col1, col2 = st.columns(2)
-                with col1:
-                    st.subheader("Architecture")
-                    st.info("Actors stream chunks of steps to Host RAM queue.\n\nLearner unrolls chunks, batches, trains on GPU, and pushes weights back to CPU.")
-                with col2:
-                    st.subheader("Active Hyperparameters")
-                    with st.expander("View Config Variables"):
-                        st.json(state.get("hyperparameters", {}))
-            else:
-                st.warning("Waiting for live data from the Learner...")
-
-            st.divider()
-            render_metrics()
-
-        for tab_no, i in enumerate(actor_ids, start=1):
-            with tabs[tab_no]:
-                actor_state = load_json(f"actor_{i}_state.json")
-                if actor_state:
-                    st.header(f"Live Feed: actor {i}")
-                    ac1, ac2, ac3, ac4 = st.columns(4)
-                    ac1.metric("Current Map", actor_state.get("current_map", "Unknown"))
-                    ac2.metric("Epsilon (Exploration)", f"{actor_state.get('epsilon', 0.0):.4f}")
-                    ac3.metric("Total Actor Steps", f"{actor_state.get('total_actor_steps', 0):,}")
-                    ac4.metric("Iterations / Sec", actor_state.get("steps_per_sec", 0.0))
-
-                    current_step = actor_state.get("step", 0)
-                    ep1, ep2 = st.columns(2)
-                    if cluster_info:
-                        ep1.metric("Episode of this actor", f"{actor_state.get('episode', 1)}")
-                    else:
-                        ep1.metric("Episode", f"{min(actor_state.get('episode', 1), episodes_per_actor)} / {episodes_per_actor}")
-                    ep2.metric("Current Episode Reward", round(actor_state.get("episode_reward", 0.0), 3))
-
-                    progress_val = max(0.0, min(current_step / max_timesteps, 1.0))
-                    st.progress(progress_val, text=f"Episode Progress (Step {current_step} / {max_timesteps})")
-
-                    reward_breakdown = actor_state.get("reward_breakdown")
-                    if reward_breakdown:
-                        st.divider()
-                        st.subheader("Reward Breakdown (Current Episode)")
-                        breakdown_df = pd.DataFrame(reward_breakdown).T
-                        breakdown_df.index = breakdown_df.index.str.replace("_", " ").str.title()
-                        breakdown_df.columns = ["Total Reward", "Trigger Count"]
-                        rb_col1, rb_col2 = st.columns(2)
-                        with rb_col1:
-                            st.dataframe(breakdown_df, width='content')
-                        with rb_col2:
-                            st.bar_chart(breakdown_df["Total Reward"])
-                else:
-                    st.info(f"Waiting for actor {i} to start exploring and report in...")
-    else:
+    if not (state or num_actors > 0):
         st.info("No active telemetry files found yet. Configure your parameters in the **Startup Parameters** tab or click Start Train in the sidebar.")
-        render_metrics()  # earlier runs stay viewable without live telemetry
+        return
+
+    if total_episodes > 0:
+        st.header("Total Completion")
+        elapsed_total = state.get("elapsed_total", 0) if state else 0
+
+        st.progress(
+            min(overall_fraction, 1.0),
+            text=f"{episodes_done} / {total_episodes} episodes completed "
+                 f"({overall_fraction * 100:.1f}%) across {num_actors} actors"
+        )
+
+        e1, e2, e3 = st.columns(3)
+        if overall_fraction >= 1.0:
+            e1.metric("ETA", "Complete")
+        elif overall_fraction > 0.01 and elapsed_total > 0:
+            remaining, finish_at = finish_estimate(elapsed_total, overall_fraction, file_age(cfg.STATE_FILE))
+            e1.metric("ETA (Time Remaining)", format_time(remaining))
+            e2.metric("Estimated Finish", in_browser_time(finish_at).strftime("%a %H:%M"),
+                      help="In your browser's timezone (the server's clock may run on another one, e.g. UTC "
+                           "on Kubeflow).")
+        else:
+            e1.metric("ETA (Time Remaining)", "Calculating...",
+                      help="Needs ~1% of total progress before an estimate is meaningful.")
+        if cluster_info:
+            e3.metric("Actors playing now", f"{num_actors}")
+        else:
+            e3.metric("Episodes Per Actor", f"{episodes_per_actor}")
+        st.divider()
+    elif cluster_info:
+        st.header("Run")
+        st.metric("Training episodes played", f"{episodes_done:,}",
+                  help="RUN_TOTAL_EPISODES = 0: the run lasts until you press Stop.")
+
+    if cluster_info:
+        st.header("Cluster Workers")
+        workers = cluster_info.get("workers", [])
+        if workers:
+            wdf = pd.DataFrame(workers)[["host", "actors", "running", "alive", "last_seen_s", "joined", "worker"]]
+            wdf.columns = ["Host", "Actors", "Playing now", "Connected", "Last heartbeat (s)", "Joined", "Worker id"]
+            st.dataframe(wdf, hide_index=True, width="stretch")
+            st.caption(f"Start more workers any time; they join the running training.")
+        else:
+            st.info("No worker has joined yet. In a CPU notebook run `bash kubeflow/worker.sh start <address>` "
+                    "(see kubeflow/README.md).")
+        st.divider()
+
+    if state:
+        st.header("Learner Status")
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric("Total Steps Ingested", f"{state.get('steps_ingested', 0):,}")
+        c2.metric("Network Updates Done", f"{state.get('updates_done', 0):,}")
+        c3.metric("Replay Buffer", f"{state.get('buffer_size', 0):,}")
+
+        raw_qsize = state.get('queue_size', 0)
+        display_qsize = f"{raw_qsize:,}" if isinstance(raw_qsize, (int, float)) else str(raw_qsize)
+        c4.metric("MP Queue Size", display_qsize)
+        c5.metric("Current Loss", state.get("current_loss", 0.0))
+
+        st.subheader("Performance")
+        t1, t2, t3 = st.columns(3)
+        t1.metric("Iterations / Sec (Learner GPU)", state.get("updates_per_sec", 0))
+        t2.metric("Elapsed (Total)", format_time(state.get("elapsed_total", 0)))
+        queue_health = "Healthy" if state.get('updates_per_sec', 0) > 0 else "Stalled"
+        t3.metric("Training Status", queue_health)
+
+        st.divider()
+        st.subheader("Bottleneck Analysis (System Flow)")
+        b1, b2, b3 = st.columns(3)
+        ingest_rate = state.get("ingestion_rate", 0)
+        train_rate = state.get("training_rate", 0)
+        utd = state.get("utd_ratio", 0)
+
+        b1.metric("Actor Ingestion Rate", f"{ingest_rate} steps/sec")
+        b2.metric("GPU Training Rate", f"{train_rate} samples/sec")
+
+        safe_qsize_for_math = raw_qsize if isinstance(raw_qsize, (int, float)) else 0
+        cap = state.get("replay_ratio_cap", 0) or 0
+        waiting = state.get("learner_waiting_share", 0) or 0
+        if cap and waiting > 0.05:
+            # Expected with the cap: the actors set the pace and updates/s follows them
+            bottleneck = f"🟡 Actor Limited (capped at {cap:g}x, learner waits {waiting:.0%})"
+        elif utd > 8:
+            bottleneck = "🔴 Actor Limited (GPU Starving)"
+        elif safe_qsize_for_math > 100:
+            bottleneck = "🔴 Learner Limited (CPU Waiting)"
+        else:
+            bottleneck = "🟢 Balanced Pipeline"
+
+        b3.metric("Update To Data (UTD) Ratio", f"{utd}x", delta=bottleneck, delta_color="off")
+        st.divider()
+
+        col1, col2 = st.columns(2)
+        with col1:
+            st.subheader("Architecture")
+            st.info("Actors stream chunks of steps to Host RAM queue.\n\nLearner unrolls chunks, batches, trains on GPU, and pushes weights back to CPU.")
+        with col2:
+            st.subheader("Active Hyperparameters")
+            with st.expander("View Config Variables"):
+                st.json(state.get("hyperparameters", {}))
+    else:
+        st.warning("Waiting for live data from the Learner...")
+
+    if actor_ids:
+        st.header("Actors")
+        table = actor_table(actor_ids, max_timesteps)
+        st.dataframe(table, hide_index=True, width="stretch", height=min(400, 38 + 35 * len(table)),
+                     column_config={
+                         "Step": st.column_config.ProgressColumn("Step", min_value=0.0, max_value=1.0, format="percent"),
+                         "Reward so far": st.column_config.NumberColumn(format="%.2f"),
+                         "Epsilon": st.column_config.NumberColumn(format="%.4f"),
+                         "Updated (s ago)": st.column_config.NumberColumn(format="%.0f")})
+        if st.session_state.get("live_actor") not in actor_ids:  # that actor left the run
+            st.session_state.pop("live_actor", None)
+        picked = st.selectbox("Details for actor", actor_ids, key="live_actor")
+        actor_detail(picked, max_timesteps, episodes_per_actor, cluster_info)
+
+
+# Own fragment, so a telemetry refresh doesn't redraw the charts (and a chart refresh doesn't re-read the actors)
+render_metrics_live = st.fragment(run_every=chart_interval)(render_metrics)
 
 with main_tabs[0]:
     render_live_telemetry()
+    st.divider()
+    render_metrics_live()

@@ -265,33 +265,59 @@ def _zip_folders(folders, metrics_dir):
     return buf.getvalue()
 
 
+def _signature(paths):
+    """(path, mtime, size) of every file that exists: changes whenever one of them is written."""
+    out = []
+    for path in paths:
+        try:
+            stat = os.stat(path)
+        except OSError:
+            continue
+        out.append((path, stat.st_mtime_ns, stat.st_size))
+    return tuple(out)
+
+
+@st.cache_data(show_spinner=False, max_entries=256)
+def _load_folder(folder, metrics_dir, signature):
+    """
+    All episodes of one folder, runs assigned, learner values added. Cached per version of its files
+    (signature), so while a run is going only ITS folder is processed again, not every run ever recorded.
+    """
+    frames = []
+    for path, mtime, size in signature:
+        name = os.path.basename(path)
+        if name in ("learner.csv", "run_info.json"):
+            continue
+        d = _read_csv(path, mtime, size)
+        if len(d):
+            frames.append(d.assign(source="train" if name.startswith("episodes") else "eval"))
+    if not frames:
+        return pd.DataFrame()
+    d = _with_learner(_assign_runs(pd.concat(frames, ignore_index=True)), folder)
+    rel = os.path.relpath(folder, metrics_dir)
+    d = d.assign(origin=_folder_origin(folder, metrics_dir), folder="" if rel == "." else rel)
+    if rel != ".":
+        d["run"] = rel.replace(os.sep, "/") + "/" + d["run"].astype(str)
+    return d
+
+
 def load_metrics(metrics_dir=METRICS_DIR):
     """
     All episodes of all runs with derived columns, or an empty frame.
     Every folder is read on its own: metrics/runs/<run_id>/ (one per training run, written by train_dqn),
     anything copied in from another machine (any folder below metrics/), and the old flat metrics/*.csv.
     Runs are found per folder, so two machines' runs never merge, even if they ran at the same time.
+    Only checks the files' sizes and times when nothing changed (the dashboard calls this on every refresh).
     """
-    parts_by_folder = []
-    for folder, paths in _metric_folders(metrics_dir).items():
-        frames = []
-        for path in paths:
-            kind = os.path.basename(path).split("_actor_")[0]
-            try:
-                stat = os.stat(path)
-            except OSError:
-                continue
-            d = _read_csv(path, stat.st_mtime_ns, stat.st_size)
-            if len(d):
-                frames.append(d.assign(source="train" if kind == "episodes" else "eval"))
-        if not frames:
-            continue
-        d = _with_learner(_assign_runs(pd.concat(frames, ignore_index=True)), folder)
-        rel = os.path.relpath(folder, metrics_dir)
-        d = d.assign(origin=_folder_origin(folder, metrics_dir), folder="" if rel == "." else rel)
-        if rel != ".":
-            d["run"] = rel.replace(os.sep, "/") + "/" + d["run"].astype(str)
-        parts_by_folder.append(d)
+    signatures = tuple((folder, _signature(paths + [os.path.join(folder, "learner.csv"),
+                                                    os.path.join(folder, "run_info.json")]))
+                       for folder, paths in _metric_folders(metrics_dir).items())
+    return _combine(signatures, metrics_dir)
+
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def _combine(signatures, metrics_dir):
+    parts_by_folder = [d for d in (_load_folder(folder, metrics_dir, sig) for folder, sig in signatures) if len(d)]
     if not parts_by_folder:
         return pd.DataFrame()
     df = pd.concat(parts_by_folder, ignore_index=True)
@@ -542,8 +568,9 @@ def render_metrics(metrics_dir=METRICS_DIR):
         return
     folders = sorted({f for f in df.loc[df["run"].isin(runs), "folder"].dropna() if f}) if "folder" in df else []
     if folders:
+        # A callable: zipped when clicked, not on every refresh
         st.download_button(f"Export selected runs ({len(folders)} folder{'s' if len(folders) > 1 else ''}, .zip)",
-                           _zip_folders(folders, metrics_dir), "factorio_runs.zip", "application/zip",
+                           lambda: _zip_folders(folders, metrics_dir), "factorio_runs.zip", "application/zip",
                            key="mv_export",
                            help="Unzip into the metrics folder of another machine to see these runs there.")
     data = df[df["run"].isin(runs) & df["source"].isin(sources or [])]
@@ -639,5 +666,5 @@ def render_metrics(metrics_dir=METRICS_DIR):
         front = ["timestamp", "source", "actor_id", "episode", "map", "episode_reward"]
         table = table[[c for c in front if c in table] + [c for c in table if c not in front]]
         st.dataframe(table, width="stretch", hide_index=True, height=420, key="mv_table")
-        st.download_button("Download as CSV", table.to_csv(index=False), "metrics_selection.csv", "text/csv",
+        st.download_button("Download as CSV", lambda: table.to_csv(index=False), "metrics_selection.csv", "text/csv",
                            key="mv_download")
