@@ -82,6 +82,19 @@ LABELS = {
     "pod_cpu_used": ("Pod CPUs in use", ".1f"),
     "pod_cpu_throttled_share": ("Pod CPU throttled (share of periods)", ".0%"),
     "pod_mem_gib": ("Pod memory in use (GiB)", ".1f"),
+    # learner telemetry from Dec 2026 (dqn_update.UPDATE_STATS etc.), older runs show nothing
+    "learner_loss": ("Loss (mean per update)", ".4f"),
+    "learner_loss_act": ("Loss: action head", ".4f"),
+    "learner_loss_item": ("Loss: item head", ".4f"),
+    "learner_loss_map": ("Loss: cell head", ".4f"),
+    "learner_loss_rot": ("Loss: rotation head", ".4f"),
+    "learner_grad_norm": ("Gradient norm (before clipping)", ".2f"),
+    "learner_grad_clipped_share": ("Updates with clipped gradient", ".0%"),
+    "learner_q_taken": ("Q of the taken actions", ".2f"),
+    "learner_td_abs_p95": ("TD error |δ| (p95)", ".3f"),
+    "learner_priority_p99": ("Replay priority (p99)", ".3f"),
+    "learner_sample_age_min": ("Age of a trained-on sequence (min)", ".1f"),
+    "learner_buffer_span_min": ("Play time the buffer holds (min)", ".1f"),
 }
 PRESETS = {
     "Overview": ["episode_reward", "reward_core", "automated_machines_mean", "hand_fed_machines_mean",
@@ -93,10 +106,14 @@ PRESETS = {
     "Rewards": ["episode_reward", "reward_core", "reward_failed_action", "reward_idle_wait", "reward_crafting_reward",
                 "reward_milestone_reward", "reward_production_reward", "reward_edge_record", "reward_working_reward",
                 "reward_first_reward", "reward_edge_shaping", "reward_working_shaping"],
+    # Presets hold at most MAX_PANELS metrics (the multiselect raises past that), so health is split in two
     "Health": ["utd_ratio", "learner_update_ms", "learner_update_share", "learner_unpack_share",
-               "learner_receive_share", "learner_waiting_share", "pod_cpu_throttled_share", "pod_mem_gib",
-               "replay_sampled_reward", "replay_buffer_reward", "replay_is_weight",
-               "ticks_per_step_mean", "steps", "epsilon", "placeable_fallbacks"],
+               "learner_receive_share", "learner_waiting_share", "pod_cpu_throttled_share", "pod_mem_gib"],
+    "Replay & actors": ["replay_sampled_reward", "replay_buffer_reward", "replay_is_weight",
+                        "ticks_per_step_mean", "steps", "epsilon", "placeable_fallbacks"],
+    "Learning": ["learner_loss", "learner_loss_act", "learner_loss_item", "learner_loss_map", "learner_loss_rot",
+                 "learner_grad_norm", "learner_grad_clipped_share", "learner_q_taken", "learner_td_abs_p95",
+                 "learner_priority_p99", "learner_sample_age_min", "learner_buffer_span_min"],
 }
 # Parts that guide the agent towards building. Without them, runs with different shaping can be compared:
 # what is left is failures, crafting, milestones and production.
@@ -125,7 +142,11 @@ LEARNER_COLUMNS = {"utd_ratio": "utd_ratio", "update_ms": "learner_update_ms", "
                    "unpack_share": "learner_unpack_share", "ingest_ms_per_seq": "learner_ingest_ms_per_seq",
                    "cpu_used": "pod_cpu_used", "cpu_throttled_share": "pod_cpu_throttled_share",
                    "mem_working_set_gib": "pod_mem_gib", "sampled_seq_reward": "replay_sampled_reward",
-                   "buffer_seq_reward": "replay_buffer_reward", "is_weight_mean": "replay_is_weight"}
+                   "buffer_seq_reward": "replay_buffer_reward", "is_weight_mean": "replay_is_weight",
+                   **{c: f"learner_{c}" for c in ("loss_act", "loss_item", "loss_map", "loss_rot", "grad_norm",
+                                                  "grad_clipped_share", "q_taken", "td_abs_p95", "priority_p99",
+                                                  "sample_age_min", "buffer_span_min")},
+                   "loss_mean": "learner_loss"}
 NOT_METRICS = {"actor_id", "episode", "total_actor_steps", "global_steps", "run_id"}
 X_AXES = {"Training steps (all actors)": "global_steps", "Time": "timestamp", "Episodes finished": "episode_no"}
 
@@ -629,12 +650,14 @@ def render_metrics(metrics_dir=METRICS_DIR):
         def apply_preset():
             p = st.session_state.get("mv_preset")
             if p:
-                st.session_state["mv_metrics"] = [m for m in PRESETS[p] if m in st.session_state["mv_options"]]
+                st.session_state["mv_metrics"] = [m for m in PRESETS[p]
+                                                  if m in st.session_state["mv_options"]][:MAX_PANELS]
         st.session_state["mv_options"] = numeric
         if "mv_metrics" not in st.session_state:
             st.session_state["mv_metrics"] = [m for m in PRESETS["Overview"] if m in numeric]
-        # Drop saved metrics the current selection doesn't have (older runs have fewer columns)
-        st.session_state["mv_metrics"] = [m for m in st.session_state["mv_metrics"] if m in numeric]
+        # Drop saved metrics the current selection doesn't have (older runs have fewer columns), and never keep
+        # more than the multiselect allows (a session saved before a preset got trimmed would raise otherwise)
+        st.session_state["mv_metrics"] = [m for m in st.session_state["mv_metrics"] if m in numeric][:MAX_PANELS]
         st.pills("Presets", [p for p, ms in PRESETS.items() if any(m in numeric for m in ms)], key="mv_preset",
                  on_change=apply_preset)
         metrics = st.multiselect("Metrics", numeric, format_func=label, key="mv_metrics", max_selections=MAX_PANELS)
