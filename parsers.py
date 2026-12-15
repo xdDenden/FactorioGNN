@@ -5,6 +5,7 @@ control.lua sends every value as it comes out of the game, so numbers can arrive
 (an entity that has no such value). Everything numeric goes through _int, so one odd value never crashes a step:
 it simply counts as "not reported".
 """
+import math
 from dataclasses import dataclass
 from typing import Dict, Callable, List, Optional, Any
 
@@ -29,18 +30,6 @@ class AssemblingMachine(Entity):
 @dataclass
 class TransportBelt(Entity):
     rotation: Optional[int] = None
-
-
-@dataclass
-class StoneFurnace(Entity):
-    status: Optional[int] = None
-    is_crafting: Optional[bool] = None
-
-
-@dataclass
-class BurnerMiningDrill(Entity):
-    status: Optional[int] = None
-    mining_target: Optional[str] = None
 
 
 # ---------------------------------------------------------------- parser registry
@@ -78,12 +67,23 @@ def _int(v: Any) -> Optional[int]:
 
 
 def _pos(kv: Dict[str, str]) -> Dict[str, int]:
-    return {"x": int(float(kv["x"])), "y": int(float(kv["y"]))}
+    """
+    The tile an entity's centre is on. Floor, not int(): int() rounds toward zero, so for x < 0 or y < 0 an
+    entity at -3.5 landed on tile -3 while it covers tile -4 (and the masks, which floor, put it on -4). Half
+    of every map is negative, so half of all buildings sat one tile off from where the masks say they are.
+    """
+    return {"x": math.floor(float(kv["x"])), "y": math.floor(float(kv["y"]))}
 
 
 # ---------------------------------------------------------------- parsers
 def default_parser(t: str, kv: Dict[str, str]) -> Entity:
-    """Any entity without its own parser: a plain Entity plus whichever known fields it reports."""
+    """
+    Any entity without its own parser: a plain Entity plus whichever known fields it reports.
+    Furnaces and drills go through here too. They used to have their own parsers that kept only status and
+    is_crafting / mining_target, so the network never saw which way a drill faces (= where its output goes, the
+    one thing a drill -> furnace chain depends on), nor a furnace's recipe, energy or products_finished, even
+    though control.lua sends all of them.
+    """
     e = Entity(type=t, **_pos(kv))
     if "status" in kv:
         setattr(e, "status", _int(kv["status"]))
@@ -136,22 +136,6 @@ def parse_transport_belt(t: str, kv: Dict[str, str]) -> Entity:
     return TransportBelt(type=t, **_pos(kv), rotation=_int(kv.get("rotation")))
 
 
-@register("stone-furnace")
-def parse_stone_furnace(t: str, kv: Dict[str, str]) -> Entity:
-    return StoneFurnace(
-        type=t,
-        **_pos(kv),
-        status=_int(kv.get("status")),
-        is_crafting=to_bool(kv["is_crafting"]) if "is_crafting" in kv else None,
-    )
-
-
-@register("burner-mining-drill")
-def parse_burner_drill(t: str, kv: Dict[str, str]) -> Entity:
-    return BurnerMiningDrill(type=t, **_pos(kv), status=_int(kv.get("status")), mining_target=kv.get("mining_target"))
-
-
 # Same fields, so same parser
 register_many(["assembling-machine-2", "assembling-machine-3"])(parse_assembling_machine)
 register_many(["fast-transport-belt", "express-transport-belt"])(parse_transport_belt)
-register_many(["steel-furnace", "electric-furnace"])(parse_stone_furnace)

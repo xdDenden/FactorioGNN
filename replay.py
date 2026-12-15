@@ -6,7 +6,7 @@ Learner side: SequenceReplay holds them and hands out batches (dqn_update.py tra
               ones more often (prioritized replay, see SequenceReplay).
 
 Everything here is about keeping that data small: node features and incidence matrices are almost all zeros,
-so they are stored sparse (pack_sparse), and masks are stored as bools / packed bits (pack_masks).
+so they are stored sparse (pack_sparse), and masks as one bit-packed array per state (pack_masks).
 If you change the layout of a stored sequence, bump SEQ_FORMAT_VERSION: old checkpoints then drop their
 buffer instead of feeding the learner something it can't read.
 """
@@ -16,35 +16,65 @@ from collections import deque
 import numpy as np
 import torch
 
+from mappings import ACTION_MAP, ITEM_MAP, GRID_CELLS
+
+# 6: node features: drills/furnaces report rotation/energy/recipe/products, floor coordinates, status
+#    waiting_for_space_in_destination (FEATURE_DIM 173), masks gated on power; compact storage (numpy, ones
+#    without values, masks as one bit-packed array)
 # 5: node features have a real "not reported" slot (index 0) for status / mining target / recipe
 # 4: sparse H + working-edge reward
 # 3: rotation masks + new reward
-SEQ_FORMAT_VERSION = 5
+SEQ_FORMAT_VERSION = 6
 
 
 # ---------------------------------------------------------------- sparse tensors
+def _index_dtype(n):
+    """The smallest integer type that holds 0 .. n - 1."""
+    return np.uint8 if n <= 256 else np.int16 if n <= 32768 else np.int32
+
+
 def pack_sparse(t, values=True):
     """
-    Sparse copy of a 2-D tensor for the replay: (rows, cols, [nnz, 2] positions, float16 values or None).
+    Sparse copy of a 2-D tensor for the replay: (rows, cols, n_ones, positions [nnz, 2], other values or None).
     Both things stored per state are almost all zeros:
-      - node features: 8 continuous values + a few one-hot entries out of FEATURE_DIM (172) per node
+      - node features: 8 continuous values + a few one-hot entries out of FEATURE_DIM (173) per node
       - incidence matrix [nodes, hyperedges]: every node sits in only a few hyperedges (values=False, all ones)
     Stored densely they grew with the size of the factory and made each autosave ~20 GB, which filled the disk
     and crashed Docker ("no space left on device", Dec 2026) >_<
+    Compact since Dec 2026 (run 20261214_234326_linux used 20 GiB of the learner's 32 for 15k sequences): numpy
+    instead of torch tensors (a tensor costs ~10x the bytes of a small array just in bookkeeping), positions in
+    the smallest type that fits (uint8 below 256 rows/cols), and entries that are exactly 1 (every one-hot, every
+    incidence) stored as positions only: the first n_ones positions are ones, values (float16) are only kept for
+    the rest. pack_H keeps no values at all.
     """
-    t = t.detach().cpu()
-    rows, cols = int(t.shape[0]), int(t.shape[1])
-    idx = (t != 0).nonzero()
-    vals = t[idx[:, 0], idx[:, 1]].to(torch.float16) if values else None
-    idx = idx.to(torch.int16 if max(rows, cols) < 32767 else torch.int32)
-    return rows, cols, idx, vals
+    a = t.detach().cpu().numpy() if isinstance(t, torch.Tensor) else np.asarray(t)
+    rows, cols = int(a.shape[0]), int(a.shape[1])
+    dt = _index_dtype(max(rows, cols))
+    if not values:
+        return rows, cols, None, np.argwhere(a != 0).astype(dt), None
+    ones = np.argwhere(a == 1)
+    rest = np.argwhere((a != 0) & (a != 1))
+    vals = a[rest[:, 0], rest[:, 1]].astype(np.float16) if len(rest) else None
+    return rows, cols, len(ones), np.concatenate([ones, rest]).astype(dt), vals
+
+
+def sparse_values(packed):
+    """The values of pack_sparse's positions, in the same order (float16)."""
+    _, _, n_ones, idx, vals = packed
+    if n_ones is None:  # pack_H: all ones
+        return np.ones(len(idx), dtype=np.float16)
+    out = np.ones(len(idx), dtype=np.float16)
+    if vals is not None:
+        out[n_ones:] = vals
+    return out
 
 
 def unpack_into(dst, packed):
     """Writes a pack_sparse() result into the top-left corner of the (zeroed) 2-D tensor `dst`."""
-    _, _, idx, vals = packed
+    idx = packed[3]
     if len(idx):
-        dst[idx[:, 0].long(), idx[:, 1].long()] = 1.0 if vals is None else vals.to(dst.dtype)
+        idx = torch.from_numpy(idx.astype(np.int64))
+        dst[idx[:, 0], idx[:, 1]] = torch.from_numpy(sparse_values(packed)).to(dst.dtype)
 
 
 def pack_H(H):
@@ -53,25 +83,79 @@ def pack_H(H):
 
 
 # ---------------------------------------------------------------- masks
+# pack_masks turns get_action_masks' output into ONE uint8 array per state (it used to be ~15 numpy arrays and two
+# dicts: 6 KB of a 9.5 KB state, 65% of the replay). Fixed part first, so a batch's can be unpacked in one go:
+#   [actions: 1 byte][items: N_ACT x 7 bytes][cells per action: N_ACT x 37 bytes]
+# then the variable part:
+#   [K][Rr][K x (action, item)][Rr x item][K x 37 bytes: cells of that (action, item)][Rr x 4 x 37: rotations]
+# Every row of bits is packed on its own (np.packbits, 289 cells -> 37 bytes), so packed_rotations still works.
+_N_ACT = max(ACTION_MAP.values()) + 1
+_N_ITEMS = max(ITEM_MAP.values()) + 1
+_ACT_B = (_N_ACT + 7) // 8
+_ITEM_B = (_N_ITEMS + 7) // 8
+_CELL_B = (GRID_CELLS + 7) // 8
+_FIXED = _ACT_B + _N_ACT * _ITEM_B + _N_ACT * _CELL_B
+
+
 def pack_masks(masks):
-    """
-    Compact copy of get_action_masks' output for the replay: bools instead of float32, and the per-building
-    rotation masks [4, 289] bit-packed (the learner only ever asks "does rotation r fit on cell c").
-    """
+    """Compact copy of get_action_masks' output for the replay (see the layout above)."""
     act_mask, item_mask, space_mask, *extra = masks
     item_spatial = extra[0] if extra else {}
     item_rotations = extra[1] if len(extra) > 1 else {}
-    return (
-        np.asarray(act_mask, dtype=np.bool_),
-        np.asarray(item_mask, dtype=np.bool_),
-        np.asarray(space_mask, dtype=np.bool_),
-        {(int(a), int(i)): np.asarray(v, dtype=np.bool_) for (a, i), v in item_spatial.items()},
-        {int(i): np.packbits(np.asarray(v, dtype=np.bool_), axis=1) for i, v in item_rotations.items()},
-    )
+    keys = sorted(item_spatial)
+    rot_items = sorted(item_rotations)
+    parts = [
+        np.packbits(np.asarray(act_mask, dtype=np.bool_)),
+        np.packbits(np.asarray(item_mask, dtype=np.bool_), axis=1).ravel(),
+        np.packbits(np.asarray(space_mask, dtype=np.bool_), axis=1).ravel(),
+        np.array([len(keys), len(rot_items)], dtype=np.uint8),
+        np.array(keys, dtype=np.uint8).ravel(),
+        np.array(rot_items, dtype=np.uint8),
+        *[np.packbits(np.asarray(item_spatial[k], dtype=np.bool_)) for k in keys],
+        *[np.packbits(np.asarray(item_rotations[i], dtype=np.bool_), axis=1).ravel() for i in rot_items],
+    ]
+    return np.concatenate(parts).astype(np.uint8, copy=False)
+
+
+def masks_fixed(packed_list):
+    """(actions [B, N_ACT], items [B, N_ACT, N_ITEMS]) as bools, for a list of pack_masks arrays at once."""
+    fixed = np.stack([m[:_FIXED] for m in packed_list])
+    acts = np.unpackbits(fixed[:, :_ACT_B], axis=1, count=_N_ACT).astype(np.bool_)
+    items = np.unpackbits(fixed[:, _ACT_B:_ACT_B + _N_ACT * _ITEM_B].reshape(len(fixed), _N_ACT, _ITEM_B),
+                          axis=2, count=_N_ITEMS).astype(np.bool_)
+    return acts, items
+
+
+def _variable(m):
+    K, Rr = int(m[_FIXED]), int(m[_FIXED + 1])
+    keys = m[_FIXED + 2:_FIXED + 2 + 2 * K].reshape(K, 2)
+    rot_items = m[_FIXED + 2 + 2 * K:_FIXED + 2 + 2 * K + Rr]
+    return K, keys, rot_items, _FIXED + 2 + 2 * K + Rr
+
+
+def masks_cells(m, action, item):
+    """Legal cells [289] for this action and item: the item's own mask if there is one, else the action's."""
+    K, keys, _, start = _variable(m)
+    hit = np.flatnonzero((keys[:, 0] == action) & (keys[:, 1] == item)) if K else ()
+    if len(hit):
+        o = start + int(hit[0]) * _CELL_B
+    else:
+        o = _ACT_B + _N_ACT * _ITEM_B + action * _CELL_B
+    return np.unpackbits(m[o:o + _CELL_B], count=GRID_CELLS).astype(np.bool_)
+
+
+def masks_rotations(m, item):
+    """This building's bit-packed rotation masks [4, 37] (for packed_rotations), or None."""
+    K, _, rot_items, start = _variable(m)
+    hit = np.flatnonzero(rot_items == item)
+    if not len(hit):
+        return None
+    o = start + K * _CELL_B + int(hit[0]) * 4 * _CELL_B
+    return m[o:o + 4 * _CELL_B].reshape(4, _CELL_B)
 
 
 def packed_rotations(packed, cell):
-    """Which of the 4 rotations fit on `cell` (from pack_masks' bit-packed [4, 289] array)."""
+    """Which of the 4 rotations fit on `cell` (from a bit-packed [4, 37] array, see masks_rotations)."""
     return ((packed[:, cell >> 3] >> (7 - (cell & 7))) & 1).astype(np.bool_)
 
 

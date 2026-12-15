@@ -2,7 +2,7 @@
 FactorioEnv: one actor's game as an RL environment. reset() -> observation, step(action) -> (observation, reward,
 done, info), plus the masks' inputs (mask_kwargs) and the unshaped task metrics of an episode (task_metrics).
 
-An observation is (node features [N, 172], incidence matrix [N, grid hyperedges + functional hyperedges]).
+An observation is (node features [N, 173], incidence matrix [N, grid hyperedges + functional hyperedges]).
 The reward is defined right below, in one place, with the reasoning behind every part of it.
 """
 import math
@@ -20,7 +20,9 @@ from GNNtoFactorio import translateGNNtoFactorio
 from OrePatchDetector import OrePatchDetector
 from features import transform_entities, map_items, compute_bounds, unnormalize_coord
 from parsers import parse_entity, Entity
-from mappings import ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVETO, MINE, CRAFT, WAIT
+from ActionMasking import RECIPE_MACHINES, FUEL_ITEMS, SMELTABLE, FURNACES, is_powered
+from mappings import (ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVETO, MINE, CRAFT, BUILD, INSERT_INTO,
+                      WAIT, CHANGE_RECIPE)
 
 
 # ============================================================================================================
@@ -63,6 +65,12 @@ from mappings import ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVET
 # actions, building 17% -> 4%) because it was the one action that could never cost anything. Since then a WAIT
 # in an idle factory costs a little (idle_wait), and unwalkable walk targets get moved next to where he can
 # stand (control.lua, WALKING) instead of failing 17-27% of the time.
+#
+# After run 20261214_234326_linux (80 actors, 1404 episodes, prioritized replay): automated products in 134
+# episodes (was 15-23), but most of the "automated" working reward went to drills that fed nothing, since every
+# drill counted as automated. Since then a drill is automated only while its output ends up in a machine that
+# has worked (hand_fed_factor below). Also no more recipes on assemblers without power (ActionMasking.is_powered),
+# which was the free filler action. Returns not comparable again.
 # ============================================================================================================
 REWARD = {
     # --------------------------------------------------------------------------------------------------------
@@ -143,11 +151,18 @@ REWARD = {
     # Intent: running a furnace by carrying ore to it is what the agent should grow OUT of. It's still worth
     # something (it's how every factory starts and it teaches what a furnace does), but a quarter of a machine
     # that gets its ingredients from the factory itself.
-    # A machine counts as AUTOMATED when (see FactorioEnv._automated_keys):
-    #   - it's a drill (it mines its own input; hand-fuelling it is fine, burner stuff needs fuel), or
+    # A machine counts as AUTOMATED when (see FactorioEnv._automated_keys / _productive_drills):
+    #   - it's a drill whose output ends up in a machine that has worked this episode: dropped straight into it,
+    #     or carried there by belts / inserters that have worked, or into another such drill (a coal drill
+    #     fuelling an iron drill). Hand-fuelling it is fine, burner stuff needs fuel. Or
     #   - something feeds it: a functional edge from a drill or an inserter that has worked this episode.
     # Fuel doesn't count as feeding: a furnace with coal from the hand and ore from a drill is automated, one
     # with ore from the hand isn't, whatever its fuel.
+    # Until Dec 2026 EVERY drill counted as automated. In run 20261214_234326_linux 57-61% of the full-rate
+    # working reward went to drills that fed no furnace, and the return correlated more with drill-only time
+    # (0.67) than with automated products (0.40). A drill on its own is a quarter now, like a hand-fed furnace.
+    # Watch for: drills dropping onto a belt to nowhere don't count (the belt has to reach a machine that worked),
+    # but two coal drills feeding each other still do, if that ever shows up (drill_linked_steps vs. products).
     # --------------------------------------------------------------------------------------------------------
     "hand_fed_factor": 0.25,
 
@@ -231,6 +246,15 @@ MOVE_TIMEOUT_STEPS = 20
 WALK_BLOCK_STEPS = 200    # 10000 ticks at TICKS_PER_STEP 50 (~2.8 min of game time)
 WALK_BLOCK_RADIUS = 1
 
+# An assembler whose recipe was just set can't get another one for a while (ActionMasking, locked_recipes).
+# Recipes can only be set on assemblers with power at all (ActionMasking.is_powered): before that, recipe
+# changes were the free filler action (8.7% of the mostly-greedy actors' steps in run 20261214_234326_linux,
+# 14-18% in runs B/C) on assemblers that never had power. The lock is for later, once power exists: every set
+# empties the machine (set_recipe takes its contents out), so flipping recipes back and forth on a working
+# assembler would undo what was fed into it. It starts with every successful set, the first one too, so a wrong
+# first pick sticks for RECIPE_LOCK_STEPS; an assembler that never had a recipe is always free.
+RECIPE_LOCK_STEPS = 200   # same ~2.8 min of game time, at most 10 changes per assembler per episode
+
 # Machines that are paid for working: they mine, smelt, craft or research something. Infrastructure
 # (offshore pump, boiler, steam engine) is left out so it can't be spammed for a steady income.
 PAID_WORKING = PRODUCTION_ENTITIES - {"offshore-pump", "boiler", "steam-engine"}
@@ -245,6 +269,17 @@ DRILLS = {"burner-mining-drill", "electric-mining-drill", "pumpjack"}
 FEEDERS = DRILLS | {"burner-inserter", "inserter", "long-handed-inserter", "fast-inserter", "stack-inserter",
                     "bulk-inserter"}
 NO_RECIPE = {"", "No Recipe", "None"}
+
+# ---- Telemetry only (task_metrics), none of this is paid. What the reward can't tell apart: WHY drills and
+# furnaces stand still, what gets built, what goes into machines.
+# Status ids checked live (Factorio 2.0.72): a drill whose output tile is taken reports 34, one off the ore 21,
+# a furnace without ore 18; full_output (27) is a furnace whose plates nobody takes.
+STATUS_BUCKETS = {STATUS_WORKING: "working", 53: "no_fuel", 34: "blocked", 27: "blocked",
+                  18: "no_input", 21: "no_input", 26: "no_input"}
+BUCKETS = ("working", "no_fuel", "blocked", "no_input", "other")
+# Buildings whose successful BUILDs are counted one by one (the starter kit + the power chain), the rest as "other"
+TRACKED_BUILDS = ("burner-mining-drill", "stone-furnace", "burner-inserter", "transport-belt", "splitter",
+                  "small-electric-pole", "assembling-machine-1", "offshore-pump", "boiler", "steam-engine")
 
 
 class PatchNode:
@@ -294,6 +329,7 @@ class FactorioEnv:
         # Its end comes from the game (/char_info "walk", see WALKING in control.lua); the timer is only a backstop
         self.move_state = {'active': False, 'target': (0.0, 0.0), 'timer': 0}
         self.failed_walks = {}        # (tile x, tile y) -> self.steps when a walk there came back no_path
+        self.recipe_changes = {}      # (assembler x, y as scan_entities reports it) -> self.steps of its last recipe set
 
         self._placeable_key = None    # cache key / result of the game's own placement check
         self._placeable = None
@@ -323,6 +359,15 @@ class FactorioEnv:
         self.actions_by_type = Counter()
         self.failures_by_type = Counter()
         self.failure_reasons = Counter()
+        # Telemetry (see STATUS_BUCKETS / TRACKED_BUILDS)
+        self.status_steps = Counter()      # ("drill" | "furnace", bucket) -> machine-steps
+        self.drill_linked_steps = 0        # working drill-steps where the drill drops into something (edge)
+        self.drill_unlinked_steps = 0      # ... and where it drops onto the ground / a full chest of nothing
+        self.builds = Counter()            # successful BUILDs per building
+        self.inserts = Counter()           # successful INSERT_INTOs: "fuel" / "ore" / "other"
+        self.assembler_powered_steps = 0   # steps with at least one powered assembler
+        self.generator_working_steps = 0   # steps with at least one working steam engine
+        self.first_auto_product_step = None
 
         # Game time per agent step
         self._last_tick = None
@@ -423,6 +468,7 @@ class FactorioEnv:
             patches=self.current_patches,
             move_state=self.move_state,
             blocked_walks=self._blocked_walks(),
+            locked_recipes=self._locked_recipes(),
             tree_tiles=self.tree_tiles,
             placeable=self._get_placeable(inventory),
         )
@@ -434,6 +480,25 @@ class FactorioEnv:
         r = WALK_BLOCK_RADIUS
         return {(x + dx, y + dy) for (x, y) in self.failed_walks
                 for dx in range(-r, r + 1) for dy in range(-r, r + 1)}
+
+    def _locked_recipes(self):
+        """Assembler positions whose recipe may not change right now (see RECIPE_LOCK_STEPS)."""
+        self.recipe_changes = {p: s for p, s in self.recipe_changes.items() if self.steps - s < RECIPE_LOCK_STEPS}
+        return set(self.recipe_changes)
+
+    def _recipe_target(self, tile_x, tile_y):
+        """
+        The assembler a /c_recipe on this tile hits (control.lua takes the one covering the whole tile), as its
+        (x, y) from scan_entities, so it matches what ActionMasking sees. None if there is none in the scan.
+        """
+        cx, cy = tile_x + 0.5, tile_y + 0.5
+        for e in self._last_raw_entities:
+            if e.get('machine_name', e.get('name', '')) not in RECIPE_MACHINES:
+                continue
+            # Assemblers are 3x3 around their centre: the tile centre lies inside if it's within 1.5 both ways
+            if abs(e['x'] - cx) <= 1.5 and abs(e['y'] - cy) <= 1.5:
+                return (e['x'], e['y'])
+        return None
 
     def _get_placeable(self, inventory):
         """
@@ -493,7 +558,7 @@ class FactorioEnv:
 
         # Grid hypergraph: 10x10-tile squares, player included
         p_pos = raw_player.get('pos', {'x': 0, 'y': 0})
-        player_ent = Entity('player', int(p_pos.get('x', 0)), int(p_pos.get('y', 0)))
+        player_ent = Entity('player', math.floor(p_pos.get('x', 0)), math.floor(p_pos.get('y', 0)))
 
         grid_entities = all_entities + [player_ent]
         H_grid = create_grid_hypergraph(grid_entities, grid_size=10)
@@ -581,8 +646,8 @@ class FactorioEnv:
     def _automated_keys(self):
         """
         (name, x, y) of machines that get their ingredients from the factory: something feeds them through a
-        functional edge, and that something is a drill or an inserter that has worked this episode. Drills
-        themselves count as automated in _automation_split. See REWARD["hand_fed_factor"].
+        functional edge, and that something is a drill or an inserter that has worked this episode. Plus the
+        drills whose output ends up somewhere useful (_productive_drills). See REWARD["hand_fed_factor"].
         """
         fed = set()
         for e in self._functional_edges:
@@ -591,11 +656,86 @@ class FactorioEnv:
             src = self._entity_key(e.get('from_name'), e.get('from_x'), e.get('from_y'))
             if src[0] in FEEDERS and src in self._worked:
                 fed.add(self._entity_key(e.get('to_name'), e.get('to_x'), e.get('to_y')))
-        return fed
+        return fed | self._productive_drills()
 
-    def _is_automated(self, e, automated):
-        name = e.get('machine_name', '')
-        return name in DRILLS or self._entity_key(name, e.get('x'), e.get('y')) in automated
+    def _productive_drills(self):
+        """
+        (name, x, y) of drills whose output ends up in a machine that has worked this episode (REWARD
+        hand_fed_factor): following the item edges out of the drill through everything that reports no status
+        (belts, splitters, undergrounds, chests) and through inserters that have worked, until a machine. A drill
+        reached that way counts if it is productive itself (a coal drill fuelling an iron drill -> furnace), so
+        that part is repeated until nothing changes.
+        """
+        out = {}
+        for e in self._functional_edges:
+            if e.get('relation_type'):  # power isn't an item
+                continue
+            src = self._entity_key(e.get('from_name'), e.get('from_x'), e.get('from_y'))
+            out.setdefault(src, []).append(self._entity_key(e.get('to_name'), e.get('to_x'), e.get('to_y')))
+
+        inserters = FEEDERS - DRILLS
+        reaches = {}  # drill -> the machines its output ends up in
+        for src in out:
+            if src[0] not in DRILLS:
+                continue
+            seen, stack, machines = {src}, list(out[src]), set()
+            while stack:
+                k = stack.pop()
+                if k in seen:
+                    continue
+                seen.add(k)
+                if k[0] in inserters:
+                    if k in self._worked:
+                        stack.extend(out.get(k, ()))
+                elif k in self._reports_status:   # a machine: the chain ends here
+                    machines.add(k)
+                else:                             # belts, chests, ...: carries on
+                    stack.extend(out.get(k, ()))
+            reaches[src] = machines
+
+        productive = set()
+        changed = True
+        while changed:
+            changed = False
+            for drill, machines in reaches.items():
+                if drill in productive:
+                    continue
+                if any((m[0] not in DRILLS and m in self._worked) or m in productive for m in machines):
+                    productive.add(drill)
+                    changed = True
+        return productive
+
+    def _linked_drills(self):
+        """(name, x, y) of drills that drop into something: a functional ingredient edge out of them."""
+        return {self._entity_key(e.get('from_name'), e.get('from_x'), e.get('from_y'))
+                for e in self._functional_edges
+                if not e.get('relation_type') and e.get('from_name') in DRILLS}
+
+    def _note_telemetry(self):
+        """One step of the telemetry counters (task_metrics), from the scan after this step's action."""
+        linked = self._linked_drills()
+        powered = generating = False
+        for e in self._last_raw_entities:
+            name = e.get('machine_name', '')
+            status = self._int(e.get('status'))
+            kind = "drill" if name in DRILLS else "furnace" if name in FURNACES else None
+            if kind:
+                self.status_steps[(kind, STATUS_BUCKETS.get(status, "other"))] += 1
+                if kind == "drill" and status == STATUS_WORKING:
+                    if self._entity_key(name, e.get('x'), e.get('y')) in linked:
+                        self.drill_linked_steps += 1
+                    else:
+                        self.drill_unlinked_steps += 1
+            elif name in RECIPE_MACHINES and is_powered(e):
+                powered = True
+            elif name == "steam-engine" and status == STATUS_WORKING:
+                generating = True
+        self.assembler_powered_steps += powered
+        self.generator_working_steps += generating
+
+    @staticmethod
+    def _is_automated(e, automated):
+        return FactorioEnv._entity_key(e.get('machine_name', ''), e.get('x'), e.get('y')) in automated
 
     def _record_tick(self):
         tick = self._last_raw_player.get('tick')
@@ -643,6 +783,17 @@ class FactorioEnv:
                 final_x, final_y, action_idx, item_idx, rotation_idx, self.receiver, verbose=self.cfg.VERBOSE
             )
         action_failed = "FAILED" in log_msg
+        if action_idx == CHANGE_RECIPE and not action_failed:
+            # Looked up in the scan from BEFORE this step (the one the mask used), so the key matches it
+            target = self._recipe_target(final_x, final_y)
+            if target is not None:
+                self.recipe_changes[target] = self.steps
+        if action_idx == BUILD and not action_failed:
+            name = ID_TO_ITEM.get(item_idx, "")
+            self.builds[name if name in TRACKED_BUILDS else "other"] += 1
+        if action_idx == INSERT_INTO and not action_failed:
+            name = ID_TO_ITEM.get(item_idx, "")
+            self.inserts["fuel" if name in FUEL_ITEMS else "ore" if name in SMELTABLE else "other"] += 1
         if action_idx == MINE and (not action_failed or "Nothing to mine" in log_msg):
             # A chopped tree is gone, and so is one that turned out not to be there
             self.tree_tiles.discard((int(final_x), int(final_y)))
@@ -782,6 +933,7 @@ class FactorioEnv:
                                 (paid_auto + REWARD["hand_fed_factor"] * paid_hand))
         elif idle_wait:  # waited, and nothing was running (not walking, no craft queued: see step)
             reward += self._add("idle_wait", REWARD["idle_wait"])
+        self._note_telemetry()
         self.working_sum += self._working_machines()
         self.producing_sum += paid_auto + paid_hand
         self.automated_sum += paid_auto
@@ -793,6 +945,8 @@ class FactorioEnv:
             self.production_total += value
             self.raw_products += count
             self.automated_products += auto_count
+            if auto_count and self.first_auto_product_step is None:
+                self.first_auto_product_step = self.steps
 
         for name in (self._working_types() & PRODUCTION_ENTITIES) - {"offshore-pump"} - self.first_working:
             reward += self._add("first_reward", REWARD["first_working"].get(name, REWARD["first_working_default"]))
@@ -851,6 +1005,18 @@ class FactorioEnv:
             # Where the (shaped) return came from
             **{f"reward_{k}": round(v["sum"], 4) for k, v in self.reward_breakdown.items()},
             "top_failure_reasons": "; ".join(f"{r} x{c}" for r, c in self.failure_reasons.most_common(5)),
+            # Telemetry: why drills/furnaces stood still (machine-steps per status bucket), whether working drills
+            # dropped into something, what was built and inserted, how far up the power chain he got
+            **{f"{k}_steps_{b}": self.status_steps[(k, b)] for k in ("drill", "furnace") for b in BUCKETS},
+            "drill_linked_steps": self.drill_linked_steps,
+            "drill_unlinked_steps": self.drill_unlinked_steps,
+            **{f"builds_{b}": self.builds[b] for b in TRACKED_BUILDS + ("other",)},
+            **{f"inserts_{k}": self.inserts[k] for k in ("fuel", "ore", "other")},
+            "assembler_powered_steps": self.assembler_powered_steps,
+            "generator_working_steps": self.generator_working_steps,
+            "offshore_pumps_final": sum(1 for e in self._last_raw_entities
+                                        if e.get('machine_name') == "offshore-pump"),
+            "first_auto_product_step": self.first_auto_product_step if self.first_auto_product_step is not None else "",
             "ticks_per_step_mean": float(ticks.mean()) if ticks.size else None,
             "ticks_per_step_std": float(ticks.std()) if ticks.size else None,
             "ticks_per_step_min": int(ticks.min()) if ticks.size else None,

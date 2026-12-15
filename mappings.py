@@ -50,7 +50,9 @@ STATUS_MAP: Dict[int, int] = {
     23: 13,  # low_input_fluid
     19: 14,  #no_recipe
     14: 15,  #low_power
-    5: 16    #not_plugged_in_electric_network
+    5: 16,   #not_plugged_in_electric_network
+    34: 17,  # waiting_for_space_in_destination: a drill whose output tile is taken (checked live, 2.0.72). Wasn't
+             # listed until Dec 2026, so a blocked drill looked "normal", in the one chain he can build >_<
     # a status that isn't listed here maps to 2 (normal), see features.map_status
 }
 

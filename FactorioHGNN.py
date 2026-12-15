@@ -4,7 +4,8 @@ Jimbo's network, and how a factory becomes its input.
     entities --preprocess_features_for_gnn--> node features [N, FEATURE_DIM]
     entities --create_*_hypergraph-->          incidence matrices [N, hyperedges] (grid + functional, stacked)
     FactorioHGNN: 2 hypergraph convolutions -> attention pooling -> LSTM cell -> four Q-heads, one after another:
-        action (8) -> item (52, conditioned on the action) -> rotation (4) + cell (289, both conditioned on both)
+        action (8) -> item (52, conditioned on the action) -> cell (289, per cell: see FactorioHGNN.get_map_q)
+        -> rotation (4, conditioned on the chosen cell)
 """
 import math
 from typing import List, Dict, Any, Optional
@@ -13,7 +14,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from mappings import MACHINE_NAME_MAP, STATUS_MAP, MINING_TARGET_MAP, RECIPE_MAP, ITEM_MAP, ACTION_MAP, GRID_CELLS
+from mappings import (MACHINE_NAME_MAP, STATUS_MAP, MINING_TARGET_MAP, RECIPE_MAP, ITEM_MAP, ACTION_MAP, GRID_CELLS,
+                      GRID, VIEW_RADIUS)
 
 # Size of each one-hot block (index 0 of each means "none / not reported", see mappings.py)
 N_MACHINE_TYPES = max(MACHINE_NAME_MAP.values()) + 1
@@ -24,7 +26,7 @@ N_ITEM_TYPES = max(ITEM_MAP.values()) + 1
 N_ACTIONS = max(ACTION_MAP.values()) + 1
 N_ROTATIONS = 4 + 1  # 0 = no rotation reported, 1..4 = the four directions
 
-# Per node: 8 continuous values, then the one-hot blocks in this order (172 in total). The player node uses the
+# Per node: 8 continuous values, then the one-hot blocks in this order (173 in total). The player node uses the
 # item block for its inventory; buildings leave it empty.
 # continuous: x, y, energy, is_crafting, log products_finished, log fuel, log input, log output
 N_CONTINUOUS_FEATURES = 8
@@ -50,8 +52,8 @@ def create_grid_hypergraph(entities: List[Any], grid_size: int = 4) -> torch.Ten
         x = e.x if hasattr(e, 'x') else e.get('x', 0)
         y = e.y if hasattr(e, 'y') else e.get('y', 0)
 
-        cell_x = int(x) // grid_size
-        cell_y = int(y) // grid_size
+        cell_x = math.floor(x) // grid_size  # floor, like everywhere else (int() rounds -10.5 to -10)
+        cell_y = math.floor(y) // grid_size
         cell_id = (cell_x, cell_y)
 
         if cell_id not in grid:
@@ -297,6 +299,18 @@ class FactorioHGNN(nn.Module):
     """
     Graph encoder + LSTM + autoregressive Q-heads. Each head after the first gets embeddings of the earlier
     choices (cond_dim each), so "which cell" can depend on "build an inserter" vs "build a drill".
+
+    The cell head is PER CELL (since Dec 2026): every node's embedding is put on the view cell it stands on, the
+    [h, action, item] vector is added to every cell, and two 3x3 convolutions score each cell from what is on it
+    and around it (5x5 tiles). It used to be an MLP from the pooled vector h alone to 289 outputs, so "the cell
+    next to that drill" had to be squeezed through one 256-d vector. Probed on run 20261214_234326_linux's weights:
+    the furnace cell landed on the same 2 tiles wherever the drill stood (heatmaps 0.97-0.99 alike as the drill
+    moved), and in a supervised test a per-cell head learned the placement after 32k examples where the old head
+    was at 30% after 320k.
+    RQ1: the convolutions mix space too, so the receptive field is kept small and the head is the SAME in every
+    representation variant: only the hypergraph(s) the encoder gets differ.
+    The rotation head comes last and sees the chosen cell's features, so the facing can depend on what's around it
+    (select_action picks the cell first anyway, to mask rotations that don't fit there).
     """
     def __init__(self,
                  in_features: int = FEATURE_DIM,
@@ -304,7 +318,8 @@ class FactorioHGNN(nn.Module):
                  lstm_hidden_dim: int = 256,
                  n_actions: int = N_ACTIONS,
                  n_items: int = N_ITEM_TYPES,
-                 cond_dim: int = 32):
+                 cond_dim: int = 32,
+                 cell_channels: int = 64):
         super().__init__()
 
         self.in_features = in_features
@@ -312,6 +327,7 @@ class FactorioHGNN(nn.Module):
         self.lstm_hidden_dim = lstm_hidden_dim
         self.n_actions = n_actions
         self.n_items = n_items
+        self.cell_channels = cell_channels
 
         self.hgc1 = HypergraphConv(in_features, hidden_dim)
         self.hgc2 = HypergraphConv(hidden_dim, hidden_dim)
@@ -332,17 +348,27 @@ class FactorioHGNN(nn.Module):
             nn.Linear(lstm_hidden_dim + cond_dim, lstm_hidden_dim // 2), nn.ReLU(),
             nn.Linear(lstm_hidden_dim // 2, n_items)
         )
-        self.rotation_head = nn.Sequential(
-            nn.Linear(lstm_hidden_dim + 2 * cond_dim, lstm_hidden_dim // 2), nn.ReLU(),
-            nn.Linear(lstm_hidden_dim // 2, 4)
+        # Per-cell head (get_map_q): nodes -> their cell, [h, action, item] -> every cell, + the cell's own
+        # position (2 channels, so cells at the view's edge can be told apart), then 2 convs (5x5 tiles in view)
+        self.node_to_cell = nn.Linear(hidden_dim, cell_channels)
+        self.cond_to_cell = nn.Linear(lstm_hidden_dim + 2 * cond_dim, cell_channels)
+        self.cell_conv = nn.Sequential(
+            nn.Conv2d(cell_channels + 2, cell_channels, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(cell_channels, cell_channels, 3, padding=1), nn.ReLU(),
         )
-        self.heatmap_head = nn.Sequential(
-            nn.Linear(lstm_hidden_dim + 2 * cond_dim, lstm_hidden_dim), nn.ReLU(),
-            nn.Linear(lstm_hidden_dim, GRID_CELLS)
+        self.cell_out = nn.Conv2d(cell_channels, 1, 1)
+        yy, xx = torch.meshgrid(torch.linspace(-1, 1, GRID), torch.linspace(-1, 1, GRID), indexing='ij')
+        self.register_buffer('cell_pos', torch.stack([xx, yy]), persistent=False)  # (2, GRID, GRID)
+        self.rotation_head = nn.Sequential(
+            nn.Linear(lstm_hidden_dim + 2 * cond_dim + cell_channels, lstm_hidden_dim // 2), nn.ReLU(),
+            nn.Linear(lstm_hidden_dim // 2, 4)
         )
 
     def encode(self, x, H, hidden_state=None, mask=None):
-        """One step: graph -> pooled vector -> LSTM. Returns (h, (h, c)); a missing hidden state starts at zero."""
+        """
+        One step: graph -> pooled vector -> LSTM, plus the graph's cell grid for the cell head.
+        Returns (h, (h, c), grid); a missing hidden state starts at zero.
+        """
         batch_size = x.shape[0] if x.dim() == 3 else 1
         device = x.device
 
@@ -354,17 +380,20 @@ class FactorioHGNN(nn.Module):
 
         if x.dim() == 2 and x.shape[0] == 0:
             g = torch.zeros(batch_size, self.hidden_dim, device=device)
+            grid = torch.zeros(batch_size, self.cell_channels, GRID, GRID, device=device)
         else:
-            g = self.embed_graphs(x, H, mask=mask)
+            g, grid = self.embed_graphs(x, H, mask=mask)
 
         h_n, c_n = self.lstm(g, hidden_state)
-        return h_n, (h_n, c_n)
+        return h_n, (h_n, c_n), grid
 
     def embed_graphs(self, x, H, mask=None, A=None):
         """
-        The non-recurrent part: node features + incidence matrix -> one pooled vector per graph.
+        The non-recurrent part: node features + incidence matrix -> one pooled vector per graph, and the
+        graph's nodes on the view grid (cells_of_nodes) for the cell head.
         x: (N, F) or (B, N, F), H: (N, E) or (B, N, E), mask: (B, N) for padded batches.
         A: hypergraph_adjacency(H), if the caller already has it (the learner computes it once for both nets).
+        Returns (g (B, hidden), grid (B, cell_channels, GRID, GRID)).
         The sequence learner embeds every graph of every sequence in ONE batched call with this,
         then runs only the LSTM over the sequences (dqn_update.unroll).
         """
@@ -375,7 +404,30 @@ class FactorioHGNN(nn.Module):
         g = self.attention_pool(x_emb, mask=mask)
         if g.dim() == 1:
             g = g.unsqueeze(0)
-        return g
+        return g, self.cells_of_nodes(x, x_emb, mask)
+
+    def cells_of_nodes(self, x, x_emb, mask=None):
+        """
+        Every node's embedding (projected to cell_channels) on the view cell it stands on, summed per cell:
+        (B, cell_channels, GRID, GRID). The cell comes from the node's own x/y features (features.normalize_coord:
+        -1 .. 1 across the view, 2 / (GRID - 1) per tile). Nodes outside the view (ore patch centres far away)
+        and padding are left out.
+        """
+        if x.dim() == 2:
+            x, x_emb = x.unsqueeze(0), x_emb.unsqueeze(0)
+            mask = None if mask is None else mask.unsqueeze(0)
+        B, N, _ = x.shape
+        gx = torch.round((x[..., 0].float() + 1.0) * VIEW_RADIUS).long()
+        gy = torch.round((x[..., 1].float() + 1.0) * VIEW_RADIUS).long()
+        inside = (gx >= 0) & (gx < GRID) & (gy >= 0) & (gy < GRID)
+        if mask is not None:
+            inside = inside & mask
+        v = self.node_to_cell(x_emb) * inside.unsqueeze(-1).to(x_emb.dtype)
+        idx = (torch.arange(B, device=x.device).unsqueeze(1) * GRID_CELLS
+               + gy.clamp(0, GRID - 1) * GRID + gx.clamp(0, GRID - 1))
+        grid = torch.zeros(B * GRID_CELLS, self.cell_channels, device=x.device, dtype=v.dtype)
+        grid = grid.index_add(0, idx.reshape(-1), v.reshape(B * N, -1))
+        return grid.view(B, GRID, GRID, -1).permute(0, 3, 1, 2)
 
     def get_action_q(self, h_n):
         return self.action_head(h_n)
@@ -384,17 +436,27 @@ class FactorioHGNN(nn.Module):
         a_emb = self.act_embed(act_idx)
         return self.item_head(torch.cat([h_n, a_emb], dim=-1))
 
-    def get_rot_and_map_q(self, h_n, act_idx, item_idx):
-        a_emb = self.act_embed(act_idx)
-        i_emb = self.item_embed(item_idx)
-        cond = torch.cat([h_n, a_emb, i_emb], dim=-1)
-        q_rot = self.rotation_head(cond)
-        q_map = self.heatmap_head(cond)  # (B, 289)
-        return q_rot, q_map
+    def get_map_q(self, h_n, act_idx, item_idx, grid):
+        """
+        Q of every cell for this action + item: (q_map (B, 289), cell features (B, cell_channels, 289)).
+        grid: embed_graphs' cell grid of the same states. The cell features go to get_rot_q.
+        """
+        cond = torch.cat([h_n, self.act_embed(act_idx), self.item_embed(item_idx)], dim=-1)
+        z = grid + self.cond_to_cell(cond)[:, :, None, None]
+        z = torch.cat([z, self.cell_pos.expand(z.shape[0], -1, -1, -1)], dim=1)
+        feats = self.cell_conv(z)
+        q_map = self.cell_out(feats).view(-1, GRID_CELLS)
+        return q_map, feats.view(feats.shape[0], self.cell_channels, GRID_CELLS)
+
+    def get_rot_q(self, h_n, act_idx, item_idx, cell_feats, cell_idx):
+        """Q of the 4 rotations on the chosen cell (cell_idx (B,), cell_feats from get_map_q)."""
+        at_cell = cell_feats[torch.arange(cell_feats.shape[0], device=cell_feats.device), :, cell_idx]
+        cond = torch.cat([h_n, self.act_embed(act_idx), self.item_embed(item_idx), at_cell], dim=-1)
+        return self.rotation_head(cond)
 
     def forward(self, x, H, hidden_state=None, mask=None, act_idx=None, item_idx=None):
         """All heads at once, greedy where act_idx / item_idx aren't given (no masking: see train_dqn.select_action)."""
-        h_n, next_hidden = self.encode(x, H, hidden_state, mask)
+        h_n, next_hidden, grid = self.encode(x, H, hidden_state, mask)
         q_act = self.get_action_q(h_n)
 
         if act_idx is None:
@@ -403,5 +465,6 @@ class FactorioHGNN(nn.Module):
 
         if item_idx is None:
             item_idx = q_item.argmax(dim=-1)
-        q_rot, q_map = self.get_rot_and_map_q(h_n, act_idx, item_idx)
+        q_map, feats = self.get_map_q(h_n, act_idx, item_idx, grid)
+        q_rot = self.get_rot_q(h_n, act_idx, item_idx, feats, q_map.argmax(dim=-1))
         return q_act, q_item, q_rot, q_map, next_hidden

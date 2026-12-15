@@ -112,7 +112,7 @@ prints when training starts) and update it after every restart.
 - **Learner notebook restarts:** the workers notice within 30 s, stop their actors and wait. Start the training
   in the dashboard again; it continues from the autosave and the workers join by themselves.
 - **Worker notebook disappears:** after 60 s without heartbeat the learner counts its actors as gone. Episodes
-  they were playing are lost (their replay data until then is kept). If it was the actor that plays the greedy
-  evaluations, the next actor that joins takes over.
+  they were playing are lost (their replay data until then is kept). If one of them was an eval-only actor
+  (`EVAL_ACTORS`), the next actor that joins takes over that role.
 - **Memory near the limit:** Kubernetes kills the whole notebook at the limit (everything stops, the autosave
   is the restart point). Keep 10–15% free.

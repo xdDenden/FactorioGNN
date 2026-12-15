@@ -25,6 +25,7 @@ import random
 import re
 import time
 import traceback
+from collections import Counter
 
 import numpy as np
 import torch
@@ -37,8 +38,8 @@ from ActionMasking import get_action_masks
 from FactorioHGNN import FactorioHGNN
 from RunConfig import Config
 from checkpoints import load_checkpoint, save_checkpoint
-from dqn_update import sequence_update
-from mappings import BUILD, cell_to_norm, get_available_items
+from dqn_update import sequence_update, UPDATE_STATS
+from mappings import BUILD, ID_TO_ACTION, cell_to_norm, get_available_items
 from replay import SequenceBuilder, SequenceReplay, pack_masks
 from run_metrics import (PodStats, append_episode_metrics, append_learner_metrics, container_cpu_limit,
                          run_metrics_dir, shareable_settings, write_actor_state, write_dashboard_state,
@@ -77,14 +78,14 @@ def select_action(model, node_feats, H, hidden_state, epsilon, device, masks):
     Epsilon-greedy with action masking, one head after the other: action -> item (legal for that action) ->
     cell (legal for that action AND item, e.g. where that building fits) -> rotation (fits on that cell).
     The LSTM state always advances, also on random steps, so it keeps tracking the episode.
-    Returns (action, item, rotation, cell, next hidden state).
+    Returns (action, item, rotation, cell, next hidden state, whether it was a random step).
     """
     act_mask, item_mask, space_mask, *extra = masks
     item_spatial = extra[0] if extra else {}  # {(action, item): cells legal for that item}
     item_rotations = extra[1] if len(extra) > 1 else {}  # {building: [4, 289] rotations that fit}
 
     with torch.no_grad():
-        h_n, h_next = model.encode(node_feats, H, hidden_state)
+        h_n, h_next, grid = model.encode(node_feats, H, hidden_state)
         q_act = model.get_action_q(h_n)
 
     if random.random() < epsilon:
@@ -103,7 +104,7 @@ def select_action(model, node_feats, H, hidden_state, epsilon, device, masks):
         if act == BUILD and item in item_rotations:
             valid_rots = np.nonzero(item_rotations[item][:, heatmap_idx])[0]
             rot = int(random.choice(valid_rots)) if len(valid_rots) > 0 else rot
-        return act, item, rot, heatmap_idx, h_next
+        return act, item, rot, heatmap_idx, h_next, True
 
     # Greedy: each head is conditioned on what the earlier heads picked
     act = apply_mask_to_logits(q_act.view(-1), act_mask).argmax().item()
@@ -113,16 +114,19 @@ def select_action(model, node_feats, H, hidden_state, epsilon, device, masks):
     item = apply_mask_to_logits(q_item.view(-1), item_mask[act]).argmax().item()
     item_t = torch.tensor([item], dtype=torch.long, device=device)
 
-    q_rot, q_map = model.get_rot_and_map_q(h_n, act_t, item_t)
-
+    with torch.no_grad():
+        q_map, cell_feats = model.get_map_q(h_n, act_t, item_t, grid)
     active_space_mask = item_spatial.get((act, item), space_mask[act])
     heatmap_idx = apply_mask_to_logits(q_map.view(-1), active_space_mask).argmax().item()
 
+    # Rotation last, knowing the cell: only rotations that fit there, scored with that cell's features
+    with torch.no_grad():
+        q_rot = model.get_rot_q(h_n, act_t, item_t, cell_feats, torch.tensor([heatmap_idx], device=device))
     if act == BUILD and item in item_rotations:
         q_rot = apply_mask_to_logits(q_rot.view(-1), item_rotations[item][:, heatmap_idx])
     rot = q_rot.view(-1).argmax().item()
 
-    return act, item, rot, heatmap_idx, h_next
+    return act, item, rot, heatmap_idx, h_next, False
 
 
 def dump_actor_state(link, actor_id, current_map, epsilon, step, episode_reward, total_actor_steps, steps_per_sec,
@@ -156,8 +160,11 @@ class LocalLink:
     def __init__(self, exp_queue, shared_policy):
         self.exp_queue, self.shared_policy = exp_queue, shared_policy
 
-    def is_evaluator(self, actor_id):
-        return actor_id == 0  # actor 0 plays the greedy evaluation episodes
+    def eval_role_of(self, actor_id):
+        return "interleaved" if actor_id == 0 else ""  # actor 0 plays the greedy evaluation episodes
+
+    def eval_status(self, actor_id):
+        return {"sweep": 0, "stop": False}  # no eval sweeps on one machine (cluster.Hub.eval_status)
 
     def send(self, blob):
         self.exp_queue.put(blob)
@@ -203,6 +210,18 @@ def _natural_key(name):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r'(\d+)', name)]
 
 
+def eval_enabled(cfg):
+    """
+    Is any greedy evaluation going to be played? One machine: only EVAL_EVERY_EPISODES (actor 0 interleaves them).
+    Cluster: eval-only actors or sweeps, or with EVAL_ACTORS 0 the one interleaving actor.
+    """
+    every = int(getattr(cfg, 'EVAL_EVERY_EPISODES', 0) or 0)
+    if not getattr(cfg, 'CLUSTER_MODE', False):
+        return every > 0
+    n_eval = int(getattr(cfg, 'EVAL_ACTORS', 0) or 0)
+    return n_eval > 0 or int(getattr(cfg, 'EVAL_SWEEP_EVERY', 0) or 0) > 0 or every > 0
+
+
 def split_maps(cfg):
     """
     (train_maps, eval_maps). When evaluation is on, the last EVAL_HOLDOUT_MAPS maps (natural sort order)
@@ -210,7 +229,7 @@ def split_maps(cfg):
     """
     maps = sorted((f for f in os.listdir(cfg.SAVES_POOL) if f.endswith('.zip')), key=_natural_key)
     k = int(getattr(cfg, 'EVAL_HOLDOUT_MAPS', 0))
-    if int(getattr(cfg, 'EVAL_EVERY_EPISODES', 0)) <= 0 or k <= 0 or k >= len(maps):
+    if not eval_enabled(cfg) or k <= 0 or k >= len(maps):
         return maps, []
     return maps[:-k], maps[-k:]
 
@@ -276,6 +295,9 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
     valid_items = []
     epsilon = epsilon_fn(0)
     t = 0
+    # What the net itself chose vs the random steps (episodes_actor_*.csv): the action mix of an epsilon-0.2
+    # actor is mostly epsilon, this is the part that's the policy
+    random_steps, greedy_actions = 0, Counter()
 
     for t in range(cfg.MAX_TIMESTEPS):
         if should_stop():
@@ -315,9 +337,13 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
             # Stored with the LSTM state BEFORE this observation (the sequence's starting state)
             builder.add_state(node_feats, H, pack_masks(masks), hidden_state)
 
-        act, item, rot, map_idx, next_hidden = select_action(
+        act, item, rot, map_idx, next_hidden, explored = select_action(
             local_policy, node_feats, H, hidden_state, epsilon, device, masks
         )
+        if explored:
+            random_steps += 1
+        else:
+            greedy_actions[act] += 1
         x_norm, y_norm = cell_to_norm(map_idx)
 
         # A transient RCON error costs this step (no action stored, see SequenceBuilder.add_state), not the episode
@@ -360,7 +386,10 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
                 print(f"[Actor {actor_id}] Could not add final state ({e}); last steps bootstrap one step earlier.")
         send(builder.pop_ready(final=True), force=True)
 
-    return t + 1, episode_reward, epsilon, env.task_metrics()
+    metrics = env.task_metrics()
+    metrics["random_steps"] = random_steps
+    metrics.update({f"greedy_actions_{name}": greedy_actions[a] for a, name in ID_TO_ACTION.items()})
+    return t + 1, episode_reward, epsilon, metrics
 
 
 def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None):
@@ -372,10 +401,13 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None):
     until the run's RUN_TOTAL_EPISODES are handed out.
     """
     remote = actor_id is None
+    train_maps, eval_maps = split_maps(cfg)  # before joining: an actor without held-out maps can't take an eval role
     if remote:
-        actor_id, initial_steps = link.join(slot)
-        print(f"[Worker] Slot {slot} is actor {actor_id}" + (" (plays the greedy evaluations)"
-                                                            if link.is_evaluator(actor_id) else "")
+        actor_id, initial_steps = link.join(slot, can_eval=bool(eval_maps))
+        role = link.eval_role_of(actor_id)
+        print(f"[Worker] Slot {slot} is actor {actor_id}"
+              + {"eval_only": " (plays only greedy evaluations)",
+                 "interleaved": " (plays the greedy evaluations)"}.get(role, "")
               + (f", continues at {initial_steps:,} steps of epsilon decay" if initial_steps else ""))
     print(f"[Actor {actor_id}] Booting up on {device}...")
     # One CPU thread per actor. PyTorch defaults to one thread per core in EVERY process, so N actors meant
@@ -383,18 +415,31 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None):
     # network on one small graph per step, which gains nothing from more threads.
     torch.set_num_threads(1)
 
-    train_maps, eval_maps = split_maps(cfg)
     map_scheduler = MapScheduler(cfg.SAVES_POOL, maps=train_maps)
     actor = Actor.ActorWorker(slot if remote else actor_id, cfg)  # ports and folders are per machine
     local_policy = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM).to(device)
     local_policy.eval()
 
-    # Greedy evaluation: only one actor (actor 0, or the cluster's evaluator), on the held-out maps
-    eval_every = int(getattr(cfg, 'EVAL_EVERY_EPISODES', 0)) if link.is_evaluator(actor_id) else 0
-    eval_scheduler = MapScheduler(cfg.SAVES_POOL, maps=eval_maps) if (eval_every > 0 and eval_maps) else None
-    if eval_every and eval_scheduler is not None:
+    # Greedy evaluation, always on the held-out maps. Roles (cluster.Hub.join_actor): "eval_only" plays nothing
+    # else, "interleaved" (actor 0 on one machine) one every EVAL_EVERY_EPISODES; and in the cluster every training
+    # actor plays one per eval sweep (cluster.Hub.eval_status)
+    role = link.eval_role_of(actor_id)
+    eval_every = int(getattr(cfg, 'EVAL_EVERY_EPISODES', 0)) if role == "interleaved" else 0
+    eval_scheduler = MapScheduler(cfg.SAVES_POOL, maps=eval_maps) if eval_maps else None
+    eval_only = role == "eval_only" and eval_scheduler is not None
+    if role == "eval_only" and not eval_only:
+        print(f"[Actor {actor_id}] Should only evaluate, but there are no held-out maps: training instead.")
+    if eval_only:
+        print(f"[Actor {actor_id}] Only greedy evals, on the held-out maps: {', '.join(eval_maps)}")
+    elif eval_every and eval_scheduler is not None:
         print(f"[Actor {actor_id}] Greedy eval every {eval_every} episodes on held-out maps: {', '.join(eval_maps)}")
     train_episodes_since_eval = 0
+    try:  # sweeps that were due before this actor joined don't count
+        last_sweep = link.eval_status(actor_id)["sweep"]
+    except Exception as e:  # noqa: BLE001 - a learner hiccup here shouldn't kill the actor before link.done
+        print(f"[Actor {actor_id}] eval_status failed ({e}), counting sweeps from 0.")
+        last_sweep = 0
+    evals_played = 0
 
     actor_steps = initial_steps
     episodes_completed = 0
@@ -402,9 +447,21 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None):
 
     try:
         while (remote or episodes_completed < max_episodes) and not should_stop():
-            is_eval = eval_scheduler is not None and train_episodes_since_eval >= eval_every
             counted = False  # this training episode was counted against the run's budget (cluster)
+            eval_kind = ""
             try:
+                status = link.eval_status(actor_id)
+                if eval_only:
+                    if status["stop"]:
+                        print(f"[Actor {actor_id}] The run is over. Done.")
+                        break
+                    eval_kind = "continuous"
+                elif eval_scheduler is not None and status["sweep"] > last_sweep:
+                    eval_kind = "sweep"
+                    last_sweep = status["sweep"]  # before playing it, so a crashing map doesn't repeat it forever
+                elif eval_scheduler is not None and eval_every and train_episodes_since_eval >= eval_every:
+                    eval_kind = "interleaved"
+                is_eval = bool(eval_kind)
                 if not is_eval:
                     if not link.start_episode(actor_id):
                         print(f"[Actor {actor_id}] All episodes of the run are handed out. Done.")
@@ -460,9 +517,13 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None):
                     "total_actor_steps": actor_steps,
                     "epsilon": round(epsilon, 4),
                     "episode_reward": round(episode_reward, 4),
+                    # eval rows only: which kind of eval, which sweep, and which weights played it
+                    **({"eval_kind": eval_kind, "eval_sweep": last_sweep if eval_kind == "sweep" else "",
+                        "eval_index": evals_played + 1, "weights_version": getattr(link, "version", "")}
+                       if is_eval else {}),
                     **metrics,
                 }, "eval" if is_eval else "episodes")
-                tag = "EVAL (greedy, held-out map)" if is_eval else f"Episode {episodes_completed + 1}"
+                tag = f"EVAL {eval_kind} (greedy, held-out map)" if is_eval else f"Episode {episodes_completed + 1}"
                 print(f"[Actor {actor_id}] {tag} done: reward={episode_reward:.2f}, "
                       f"working={metrics['working_machines_final']}, edges={metrics['functional_edges_final']}, "
                       f"production={metrics['production_weighted']}, failed={metrics['failed_action_rate']:.2%}, "
@@ -470,7 +531,9 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None):
                       f"max {metrics['ticks_per_step_max']})\n    top failures: {metrics['top_failure_reasons']}")
 
                 if is_eval:
-                    train_episodes_since_eval = 0
+                    evals_played += 1
+                    if eval_kind == "interleaved":
+                        train_episodes_since_eval = 0
                 else:
                     episodes_completed += 1
                     train_episodes_since_eval += 1
@@ -484,7 +547,7 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None):
                     link.episode_aborted(actor_id)  # give the episode back to the run's budget
                 if should_stop():
                     break
-                if is_eval:
+                if eval_kind == "interleaved":
                     train_episodes_since_eval = 0  # don't retry a crashing eval map forever
                 print(f"\n[Actor {actor_id}] CRASHED: {e}")
                 traceback.print_exc()
@@ -555,7 +618,8 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
     # learner.csv (append_learner_metrics): its own interval, longer than the dashboard's, so the rates are steady
     learner_log_sec = float(getattr(cfg, 'LEARNER_LOG_SEC', 30.0))
     log = {"t": time.time(), "steps": total_steps_ingested, "rows": 0, "updates": 0, "update_s": 0.0, "waited": 0.0,
-           "get_s": 0.0, "unpack_s": 0.0, "seqs": 0, "sampled": 0, "sampled_reward": 0.0, "weight_sum": 0.0}
+           "get_s": 0.0, "unpack_s": 0.0, "seqs": 0, "sampled": 0, "sampled_reward": 0.0, "weight_sum": 0.0,
+           "loss_sum": 0.0, "stats": dict.fromkeys(UPDATE_STATS, 0.0), "grad_max": 0.0, "clipped": 0, "age_sum": 0}
     pod = PodStats()
 
     # Replay ratio cap: trained steps per NEW step from the actors. Without it the learner trains as fast as the
@@ -601,11 +665,19 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
             if len(memory) >= min_seqs and not ahead_of_data:
                 t_update = time.perf_counter()
                 idx, seqs, is_weights = memory.sample(seqs_per_batch)
-                current_loss, rows_trained, priorities = sequence_update(
+                current_loss, rows_trained, priorities, stats = sequence_update(
                     policy_net, target_net, optimizer, seqs, cfg, device,
                     weights=is_weights if memory.alpha else None
                 )
                 memory.update_priorities(idx, priorities)
+                # learner.csv: the update's own numbers (means over the interval), and how old the sampled
+                # sequences were (in sequences pushed since, 0 = the newest one)
+                log["loss_sum"] += current_loss
+                for k, v in stats.items():
+                    log["stats"][k] += v
+                log["grad_max"] = max(log["grad_max"], stats["grad_norm"])
+                log["clipped"] += stats["grad_norm"] > 1.0
+                log["age_sum"] += sum((memory.next - 1 - i) % memory.capacity for i in idx)
                 # learner.csv: do the sequences that get trained on pay more than the buffer's average one?
                 log["sampled"] += len(idx)
                 log["sampled_reward"] += float(memory.reward_sums[idx].sum())
@@ -721,10 +793,26 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                     "sampled_seq_reward": round(log["sampled_reward"] / log["sampled"], 4) if log["sampled"] else "",
                     "buffer_seq_reward": round(float(memory.reward_sums[:len(memory)].mean()), 4) if len(memory) else "",
                     "is_weight_mean": round(log["weight_sum"] / log["sampled"], 3) if log["sampled"] else "",
+                    # What the updates did (means over the interval; "loss" above is only the last update's).
+                    # See dqn_update.UPDATE_STATS for what each one tells you
+                    "loss_mean": round(log["loss_sum"] / log["updates"], 5) if log["updates"] else "",
+                    **{k: (round(v / log["updates"], 5) if log["updates"] else "") for k, v in log["stats"].items()},
+                    "grad_norm_max": round(log["grad_max"], 4) if log["updates"] else "",
+                    "grad_clipped_share": round(log["clipped"] / log["updates"], 3) if log["updates"] else "",
+                    # Priorities over the whole buffer (raw, before ** alpha): how unequal the replay is
+                    **_priority_percentiles(memory),
+                    # Mean age of a trained-on sequence, in sequences pushed since (and as minutes at this ingestion
+                    # rate), next to how many minutes of play the whole buffer holds
+                    "sample_age_seqs": round(log["age_sum"] / log["sampled"], 1) if log["sampled"] else "",
+                    "sample_age_min": (round(log["age_sum"] / log["sampled"] * cfg.SEQ_LEN / (new_steps / span) / 60, 2)
+                                       if log["sampled"] and new_steps > 0 else ""),
+                    "buffer_span_min": (round(len(memory) * cfg.SEQ_LEN / (new_steps / span) / 60, 1)
+                                        if new_steps > 0 else ""),
                     **pod.sample(),  # CPU in use / limit / throttling and memory of the whole pod
                 })
                 log.update(t=current_time, steps=total_steps_ingested, rows=0, updates=0, update_s=0.0, waited=0.0,
-                           get_s=0.0, unpack_s=0.0, seqs=0, sampled=0, sampled_reward=0.0, weight_sum=0.0)
+                           get_s=0.0, unpack_s=0.0, seqs=0, sampled=0, sampled_reward=0.0, weight_sum=0.0,
+                           loss_sum=0.0, stats=dict.fromkeys(UPDATE_STATS, 0.0), grad_max=0.0, clipped=0, age_sum=0)
 
             if updates_done > 0 and time.time() - last_autosave_time >= cfg.AUTOSAVE_INTERVAL_SEC:
                 save_checkpoint(
@@ -740,6 +828,15 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                 cfg.AUTOSAVE_PATH, policy_net, target_net, optimizer,
                 memory, total_steps_ingested, updates_done, cfg
             )
+
+
+def _priority_percentiles(memory):
+    """learner.csv: median, 99th percentile and max of the replay's priorities ("" when it's empty)."""
+    if not len(memory):
+        return {"priority_p50": "", "priority_p99": "", "priority_max": ""}
+    p50, p99, pmax = np.percentile(memory.priorities[:len(memory)], [50, 99, 100])
+    return {"priority_p50": round(float(p50), 5), "priority_p99": round(float(p99), 5),
+            "priority_max": round(float(pmax), 5)}
 
 
 # ================================================================ start-up

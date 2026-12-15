@@ -66,7 +66,7 @@ a small starter kit, and plays `MAX_TIMESTEPS` agent steps. With `TICKS_PER_STEP
 `environment.py` (`FactorioEnv`) turns each game state into a graph:
 
 - **Nodes**: every building, every ore patch centre (found by DBSCAN + convex hulls in `OrePatchDetector.py`)
-  and the player. Each node has 172 features: position, energy, crafting state, machine contents
+  and the player. Each node has 173 features: position, energy, crafting state, machine contents
   and one- ot type, status, mining target, recipe and rotation. The player node carries the inventory.
 - **Two hypergraphs**, concatenated into one incidence matrix `H`:
   - `H_grid`: spatial neighbourhoods (everything in the same 10×10 tile cell),
@@ -82,7 +82,10 @@ pick an action **autoregressively**:
 
 1. **action** (8): `moveto, mine, craft, build, insert_into, take, change_recipe, wait`
 2. **item** (52), conditioned on the action
-3. **rotation** (4) and 4. **map cell** (17×17), conditioned on action and item
+3. **map cell** (17×17), scored per cell: every node's embedding is placed on the view cell it stands on, the
+   [LSTM state, action, item] vector is added to every cell, and two 3×3 convolutions score each cell from what
+   is on it and around it
+4. **rotation** (4), conditioned on action, item and the chosen cell
 
 `ActionMasking.py` removes everything the game would reject before the network chooses: only craftable
 recipes, only items a machine accepts, only cells where the building really fits (from `/placeable`), only
@@ -94,8 +97,9 @@ rotations that fit on the chosen cell, and so on. The same masks are applied to 
 `replay.py`):
 
 - **Actors** (CPU, one process each) play episodes with epsilon-greedy exploration. Every actor has its own
-  exploration floor (Ape-X), so some keep exploring while others mostly exploit. Actor 0 regularly plays a
-  greedy evaluation episode on held out maps.
+  exploration floor (Ape-X), so some keep exploring while others mostly exploit. Greedy evaluation episodes
+  run on held out maps: on one machine actor 0 plays one every `EVAL_EVERY_EPISODES`; in the cluster
+  `EVAL_ACTORS` actors play nothing else, and every `EVAL_SWEEP_EVERY` episodes of the run every actor plays one.
 - Episodes are cut into overlapping **sequences** (burn-in + `SEQ_LEN` trained steps + `N_STEP` look-ahead) and
   sent to the learner as compact sparse tensors.
 - The **learner** (GPU if there is one: CUDA or Apple MPS) samples sequences, replays the LSTM through time and
@@ -536,6 +540,7 @@ The ones you'll touch most:
 | `EPSILON_*`, `PER_ACTOR_EPSILON` | exploration schedule and per-actor floors |
 | `MAX_REPLAY_RATIO` | max trained steps per new actor step (0 = no cap) |
 | `EVAL_EVERY_EPISODES`, `EVAL_HOLDOUT_MAPS` | greedy evaluation cadence and held-out maps |
+| `EVAL_ACTORS`, `EVAL_SWEEP_EVERY` | cluster: eval-only actors, and every how many run episodes all actors play one greedy episode |
 | `AUTOSAVE_INTERVAL_SEC`, `NUM_AUTOSAVES` | how often the learner saves, and how many rolling checkpoints are kept |
 | `CLUSTER_MODE`, `RUN_TOTAL_EPISODES`, `LEARNER_ADDRESS`, `WORKER_ACTORS` | cluster mode |
 

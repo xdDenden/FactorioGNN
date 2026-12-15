@@ -31,10 +31,18 @@ class Config:
     GAMMA: float = 0.99  # discount factor for future rewards
     LR: float = 1e-4  # Adam learning rate
     BATCH_SIZE: int = 128  # trained steps per update (= BATCH_SIZE // SEQ_LEN sequences per batch)
-    BUFFER_SIZE: int = 50000  # replay capacity in trained steps (= BUFFER_SIZE // SEQ_LEN sequences)
+    # Replay capacity in trained steps (= BUFFER_SIZE // SEQ_LEN sequences). Since the compact replay format
+    # (replay.py, Dec 2026) a sequence takes ~150 KiB in the learner's memory on a small factory (was ~600 KiB;
+    # run 20261214_234326_linux needed 20 GiB for 300k steps). 1M steps on the cluster is ~45 min of play at
+    # 80 actors, where 300k held ~13 min
+    BUFFER_SIZE: int = 50000
     EPSILON_START: float = 1.0  # epsilon at the start of the decay
     EPSILON_END: float = 0.05  # final epsilon (only used when PER_ACTOR_EPSILON is False)
-    EPSILON_DECAY: int = 50000  # steps (per actor) to decay from EPSILON_START down to the actor's floor
+    # Steps (per actor) to decay from EPSILON_START down to the actor's floor. Short on purpose: at 20000 (run
+    # 20261214_234326_linux) 51% of all episodes were played before the actors reached their floor, so half the run
+    # was in a schedule nobody chose and the low-epsilon actors only started playing after ~1 h. At 4000 (2 episodes
+    # at MAX_TIMESTEPS 2000) ~90% of a 1500-episode run is played at each actor's floor
+    EPSILON_DECAY: int = 4000
 
     # Per-actor exploration (Ape-X): actor i's floor is EPSILON_BASE ** (1 + EPSILON_ALPHA * i / (N - 1)),
     # e.g. 6 actors -> 0.40, 0.11, 0.03, 0.009, 0.002, 0.0007. Some actors always explore, others exploit.
@@ -51,9 +59,18 @@ class Config:
     PRIORITY_BETA: float = 0.6  # importance-weight correction of the bias that comes with it (0 = none, 1 = full)
     PRIORITY_ETA: float = 0.9  # a sequence's priority: ETA * max + (1 - ETA) * mean of its TD errors
 
-    # Greedy evaluation (a clean learning curve without exploration noise)
-    EVAL_EVERY_EPISODES: int = 10  # actor 0 plays one epsilon=0 episode every N training episodes (0 = off)
+    # Greedy evaluation (a clean learning curve without exploration noise), always on the held-out maps.
+    # Run 20261214_234326_linux had 4 eval episodes in total: 0 of 4 is still compatible with a true success rate
+    # of up to 60%, so they couldn't tell anything apart. Hence (cluster mode) dedicated eval actors for the trend and
+    # sweeps where every actor plays one greedy episode for a sharp snapshot (~80 episodes in ~7 min with 80 actors).
+    # One machine (and the cluster with EVAL_ACTORS 0): actor 0 plays one epsilon=0 episode every N training
+    # episodes (0 = off)
+    EVAL_EVERY_EPISODES: int = 10
     EVAL_HOLDOUT_MAPS: int = 3  # maps from SAVES_POOL reserved for evaluation only (when evaluation is on)
+    EVAL_ACTORS: int = 3  # cluster: actors that play nothing but greedy episodes and collect no replay
+    # Cluster: every N training episodes of the run, every training actor plays one greedy episode before its next
+    # training episode (0 = off). The last sweep is at RUN_TOTAL_EPISODES, so every run ends with one
+    EVAL_SWEEP_EVERY: int = 250
     TARGET_UPDATE: int = 200  # gradient steps between target-net updates (also when the actors get new weights)
     MAX_REPLAY_RATIO: float = 8.0  # max trained steps per new actor step; the learner waits beyond it (0 = no cap)
     EMPTY_CACHE_EVERY: int = 100  # release PyTorch's cached-but-unused GPU memory every N updates (0 = never)

@@ -5,6 +5,7 @@ The view window ("bounds") is the player's tile +-VIEW_RADIUS. Positions inside 
 (normalize_coord), and the network's cell choice goes back the same way (unnormalize_coord), so both
 directions have to stay exact inverses of each other on the 17x17 grid.
 """
+import math
 from typing import Dict, List, Optional, Tuple, Any
 
 from mappings import STATUS_MAP, MACHINE_NAME_MAP, MINING_TARGET_MAP, RECIPE_MAP, ITEM_MAP, VIEW_RADIUS
@@ -86,8 +87,9 @@ def compute_bounds(entities: List[Entity], char_info: Optional[CharInfo] = None,
     """(min_x, max_x, min_y, max_y): the player's tile +-radius (0, 0 without char_info). `entities` is unused."""
     pos = char_info.get("pos", {"x": 0, "y": 0}) if char_info else {"x": 0, "y": 0}
 
-    center_x = int(pos.get("x", 0))
-    center_y = int(pos.get("y", 0))
+    # The player's tile (floor: int() rounds -3.4 to -3, but the player stands on tile -4)
+    center_x = math.floor(pos.get("x", 0))
+    center_y = math.floor(pos.get("y", 0))
 
     min_x = center_x - radius
     max_x = center_x + radius
@@ -97,9 +99,9 @@ def compute_bounds(entities: List[Entity], char_info: Optional[CharInfo] = None,
     return (min_x, max_x, min_y, max_y)
 
 
-def normalize_coord(v: int, min_v: int, max_v: int) -> float:
-    """World tile -> [-1, 1] inside the window (outside the window it goes past +-1)."""
-    v_i = int(v)
+def normalize_coord(v: float, min_v: int, max_v: int) -> float:
+    """World position -> its tile -> [-1, 1] inside the window (outside the window it goes past +-1)."""
+    v_i = math.floor(v)
     return -1.0 + 2.0 * ((v_i - min_v) / (max_v - min_v))
 
 

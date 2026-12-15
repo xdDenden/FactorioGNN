@@ -6,7 +6,7 @@ One gradient step of the learner: n-step double DQN on a batch of replay sequenc
       unroll(...)                 graph encoder on every graph at once, then the LSTM over the whole sequence
       masked_greedy_value(...)    the bootstrap value: policy net picks a LEGAL action, target net scores it
 
-The action is chosen by four heads one after another (action -> item -> rotation + cell), so a "Q-value" here
+The action is chosen by four heads one after another (action -> item -> cell -> rotation), so a "Q-value" here
 is the mean over the heads an action actually uses (branching-DQN style), and each head is trained only on
 the rows that use it.
 With prioritized replay (replay.SequenceReplay) every row's loss is scaled by its sequence's importance weight,
@@ -21,7 +21,7 @@ from torch.nn.utils.rnn import pack_padded_sequence
 
 from FactorioHGNN import hypergraph_adjacency, hypergraph_adjacency_sparse
 from mappings import BUILD, WAIT, ITEM_ACTIONS, NO_MAP_ACTIONS, ACTION_MAP
-from replay import packed_rotations
+from replay import packed_rotations, sparse_values, masks_fixed, masks_cells, masks_rotations
 
 # Which heads each action uses, one row per action id: (uses_item, uses_rot, uses_map), as 0/1 floats
 _HEAD_USAGE = torch.tensor([[float(a in ITEM_ACTIONS), float(a == BUILD), float(a not in NO_MAP_ACTIONS)]
@@ -69,18 +69,18 @@ def build_sequence_batch(seqs, cfg, device):
     max_n = max(n_nodes)
     max_e = max(H[1] for H in Hs)
     feat = nodes[0][1]
-    xi = torch.cat([nd[2] for nd in nodes]).long()
-    hi = torch.cat([H[2] for H in Hs]).long()
+    xi = torch.from_numpy(np.concatenate([nd[3] for nd in nodes]).astype(np.int64))
+    hi = torch.from_numpy(np.concatenate([H[3] for H in Hs]).astype(np.int64))
     graph_ids = torch.arange(G)
-    xg = graph_ids.repeat_interleave(torch.tensor([len(nd[2]) for nd in nodes]))
-    hg = graph_ids.repeat_interleave(torch.tensor([len(H[2]) for H in Hs]))
+    xg = graph_ids.repeat_interleave(torch.tensor([len(nd[3]) for nd in nodes]))
+    hg = graph_ids.repeat_interleave(torch.tensor([len(H[3]) for H in Hs]))
     flat_ip = torch.tensor([(i, p) for i, _, p in order])
     parts = [xg, xi[:, 0], xi[:, 1], hg, hi[:, 0], hi[:, 1], torch.tensor(n_nodes), flat_ip[:, 0], flat_ip[:, 1]]
     xg, xi0, xi1, hg, hi0, hi1, n_nodes_d, flat_i, flat_p = \
         torch.cat(parts).to(device).split([len(t) for t in parts])
 
     X = torch.zeros(G, max_n, feat, device=device)
-    X[xg, xi0, xi1] = torch.cat([nd[3] for nd in nodes]).to(device).float()
+    X[xg, xi0, xi1] = torch.from_numpy(np.concatenate([sparse_values(nd) for nd in nodes])).to(device).float()
     node_mask = torch.arange(max_n, device=device).unsqueeze(0) < n_nodes_d.unsqueeze(1)
     # The conv layers only need the adjacency, the same for both nets, so it's built once here. Straight from the
     # incidence list where possible (the dense (graphs, nodes, hyperedges) H is never built). Not on MPS: it
@@ -135,23 +135,29 @@ def unroll(net, batch, burn_in):
     Graph encoder on every graph at once, then the LSTM from each sequence's stored state.
     Burn-in steps run without gradient: they only warm up the recurrent state, so the stored (stale) start
     state matters less.
-    Returns h for positions burn_in .. T-1 of every sequence: (S, T - burn_in, lstm_hidden), so position p is at
-    index p - burn_in (the burn-in outputs were never used, so they aren't kept).
+    Returns (h, grid) for positions burn_in .. T-1 of every sequence: h (S, T - burn_in, lstm_hidden) and the cell
+    grids (S, T - burn_in, cell_channels, GRID, GRID), so position p is at index p - burn_in (the burn-in outputs
+    were never used, so they aren't kept).
     """
     X, A, mask, k = batch["X"], batch["A"], batch["node_mask"], batch["n_grad"]
     if torch.is_grad_enabled() and k < X.shape[0]:
         # Burn-in and look-ahead graphs never get a gradient (the first run without one, the second are only
         # bootstrapped from, detached), so they skip the backward: build_sequence_batch put the others first
         part = lambda t, sl: None if t is None else t[sl]
-        g_grad = net.embed_graphs(X[:k], None, mask=mask[:k], A=part(A, slice(None, k)))
+        g_grad, grid_grad = net.embed_graphs(X[:k], None, mask=mask[:k], A=part(A, slice(None, k)))
         with torch.no_grad():
-            g_rest = net.embed_graphs(X[k:], None, mask=mask[k:], A=part(A, slice(k, None)))
-        g_flat = torch.cat([g_grad, g_rest])
+            g_rest, grid_rest = net.embed_graphs(X[k:], None, mask=mask[k:], A=part(A, slice(k, None)))
+        g_flat, grid_flat = torch.cat([g_grad, g_rest]), torch.cat([grid_grad, grid_rest])
     else:
-        g_flat = net.embed_graphs(X, None, mask=mask, A=A)
+        g_flat, grid_flat = net.embed_graphs(X, None, mask=mask, A=A)
     S, T = batch["S"], batch["T"]
     g = torch.zeros(S, T, g_flat.shape[-1], device=g_flat.device, dtype=g_flat.dtype)
     g = g.index_put((batch["flat_i"], batch["flat_p"]), g_flat)
+    # The cell grids (FactorioHGNN.get_map_q) the same way, but only from burn_in on: the heads never look at
+    # burn-in states
+    keep = batch["flat_p"] >= burn_in
+    grid = torch.zeros(S, T - burn_in, *grid_flat.shape[1:], device=grid_flat.device, dtype=grid_flat.dtype)
+    grid = grid.index_put((batch["flat_i"][keep], batch["flat_p"][keep] - burn_in), grid_flat[keep])
 
     h, c = batch["h0"], batch["c0"]
     with torch.no_grad():
@@ -177,20 +183,22 @@ def unroll(net, batch, burn_in):
     # state at every position from burn_in up to its last one. A short sequence (episode end) keeps running on
     # zero input after that, but those positions are never read (sequence_update never looks past `last`).
     out, _, _ = _lstm(net.lstm, g[:, burn_in:], h.detach(), c.detach())
-    return out
+    return out, grid
 
 
 @torch.no_grad()
-def masked_greedy_value(policy_net, target_net, p_h, t_h, masks, device):
+def masked_greedy_value(policy_net, target_net, p_h, t_h, p_grid, t_grid, masks, device):
     """
     Masked double-DQN value of a batch of states: the policy net picks the (legal) action head by head, exactly
     like train_dqn.select_action does when playing, and the target net evaluates that choice.
+    p_grid / t_grid: each net's cell grids of the same states (FactorioHGNN.get_map_q).
     Value = mean over the heads that action uses.
     """
     R = p_h.shape[0]
     ar = torch.arange(R, device=device)
-    act_m = torch.as_tensor(np.stack([m[0] for m in masks]), dtype=torch.bool, device=device)
-    item_m_all = torch.as_tensor(np.stack([m[1] for m in masks]), dtype=torch.bool, device=device)
+    acts, items = masks_fixed(masks)  # replay.pack_masks arrays
+    act_m = torch.as_tensor(acts, device=device)
+    item_m_all = torch.as_tensor(items, device=device)
 
     # Guard against all-False rows so argmax always lands on a legal index
     act_m[~act_m.any(dim=1), WAIT] = True  # wait is always legal
@@ -203,17 +211,17 @@ def masked_greedy_value(policy_net, target_net, p_h, t_h, masks, device):
     # Cells: per-action default, overridden by the item-specific mask (build placement, insert targets)
     # (built on the CPU and copied once: a copy per row was ~120 tiny transfers per update)
     na, ni = next_act.tolist(), next_item.tolist()
-    space_m = torch.as_tensor(np.stack([masks[r][3].get((na[r], ni[r]), masks[r][2][na[r]]) for r in range(R)]),
-                              dtype=torch.bool, device=device)
+    space_m = torch.as_tensor(np.stack([masks_cells(masks[r], na[r], ni[r]) for r in range(R)]), device=device)
     space_m[~space_m.any(dim=1), 0] = True
 
-    p_rot, p_map = policy_net.get_rot_and_map_q(p_h, next_act, next_item)
+    p_map, p_feats = policy_net.get_map_q(p_h, next_act, next_item, p_grid)
     next_map = p_map.view(R, -1).masked_fill(~space_m, -1e9).argmax(dim=1)
+    p_rot = policy_net.get_rot_q(p_h, next_act, next_item, p_feats, next_map)
 
     # Rotation last, like select_action: only rotations that fit on the chosen cell
     rot_m = np.ones((R, 4), dtype=np.bool_)
     for r, cell in enumerate(next_map.tolist()):
-        packed = masks[r][4].get(ni[r]) if na[r] == BUILD else None
+        packed = masks_rotations(masks[r], ni[r]) if na[r] == BUILD else None
         if packed is not None:
             allowed = packed_rotations(packed, cell)
             if allowed.any():
@@ -222,7 +230,8 @@ def masked_greedy_value(policy_net, target_net, p_h, t_h, masks, device):
 
     t_act = target_net.get_action_q(t_h)
     t_item = target_net.get_item_q(t_h, next_act)
-    t_rot, t_map = target_net.get_rot_and_map_q(t_h, next_act, next_item)
+    t_map, t_feats = target_net.get_map_q(t_h, next_act, next_item, t_grid)
+    t_rot = target_net.get_rot_q(t_h, next_act, next_item, t_feats, next_map)
 
     uses_item, uses_rot, uses_map = head_usage(next_act)
     q = (t_act[ar, next_act]
@@ -236,7 +245,8 @@ def sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weight
     """
     One gradient step on a batch of sequences with n-step double-DQN targets.
     weights: importance weight per sequence (prioritized replay), None = all 1.
-    Returns (loss, number of trained rows, new priority per sequence as a numpy array).
+    Returns (loss, number of trained rows, new priority per sequence as a numpy array, stats), stats being a dict
+    of floats for learner.csv (UPDATE_STATS).
     """
     # cuDNN (the fused LSTM in unroll) is allowed to use TF32 by default, i.e. ~3 significant digits on an A100.
     # The step-by-step LSTMCell it replaced ran in full fp32 (plain matmuls don't use TF32 by default), so it's
@@ -253,9 +263,9 @@ def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weigh
     B, n, gamma = cfg.BURN_IN, cfg.N_STEP, cfg.GAMMA
     batch = build_sequence_batch(seqs, cfg, device)
 
-    h_online = unroll(policy_net, batch, B)          # with gradient on the trained window
+    h_online, grid_online = unroll(policy_net, batch, B)  # with gradient on the trained window
     with torch.no_grad():
-        h_target = unroll(target_net, batch, B)
+        h_target, grid_target = unroll(target_net, batch, B)
 
     # Trained rows: positions B .. B+train_len-1 of every sequence. For each one: the discounted reward of the
     # next n steps, and where to bootstrap from (fewer than n steps left at the end of an episode)
@@ -286,7 +296,8 @@ def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weigh
     # Target: n-step return + discounted masked double-DQN value of the state n steps later
     with torch.no_grad():
         boot_value = masked_greedy_value(policy_net, target_net,
-                                         h_online[ri, bp].detach(), h_target[ri, bp], boot_masks, device)
+                                         h_online[ri, bp].detach(), h_target[ri, bp],
+                                         grid_online[ri, bp].detach(), grid_target[ri, bp], boot_masks, device)
         target_vals = ret_t + disc_t * boot_value
 
     actions_t = torch.cat(actions).to(device)
@@ -296,7 +307,8 @@ def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weigh
     h = h_online[ri, rp]
     q_act = policy_net.get_action_q(h)
     q_item = policy_net.get_item_q(h, act_idx)
-    q_rot, q_map = policy_net.get_rot_and_map_q(h, act_idx, item_idx)
+    q_map, cell_feats = policy_net.get_map_q(h, act_idx, item_idx, grid_online[ri, rp])
+    q_rot = policy_net.get_rot_q(h, act_idx, item_idx, cell_feats, map_idx)
 
     uses_item, uses_rot, uses_map = head_usage(act_idx)
     sel_act = q_act[ar, act_idx]
@@ -324,7 +336,7 @@ def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weigh
 
     optimizer.zero_grad()
     loss.backward()
-    torch.nn.utils.clip_grad_norm_(policy_net.parameters(), max_norm=1.0)
+    grad_norm = torch.nn.utils.clip_grad_norm_(policy_net.parameters(), max_norm=1.0)  # the norm BEFORE clipping
     optimizer.step()
 
     # New priorities (R2D2): eta * max + (1 - eta) * mean of |TD error| over each sequence's trained rows. The TD
@@ -337,5 +349,20 @@ def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weigh
         td_mean = torch.zeros(S, device=device).index_add_(0, ri, td) / \
                   torch.zeros(S, device=device).index_add_(0, ri, torch.ones_like(td)).clamp(min=1.0)
         eta = float(getattr(cfg, "PRIORITY_ETA", 0.9))
-        priorities = (eta * td_max + (1.0 - eta) * td_mean).cpu().numpy()
-    return loss.item(), R, priorities
+        priorities = eta * td_max + (1.0 - eta) * td_mean
+        # Everything for learner.csv in the same single copy as the priorities (every .item() waits for the GPU)
+        stats = torch.stack([loss.detach(), loss_act.detach(), loss_item.detach(), loss_rot.detach(),
+                             loss_map.detach(), grad_norm.detach().float(), q_taken.mean(), target_vals.mean(),
+                             boot_value.mean(), td.mean(), torch.quantile(td, 0.95)])
+        out = torch.cat([stats, priorities]).cpu().numpy()
+    k = len(UPDATE_STATS) + 1
+    return float(out[0]), R, out[k:], dict(zip(UPDATE_STATS, out[1:k].tolist()))
+
+
+# What sequence_update reports per update besides the loss (in this order), averaged per learner.csv row:
+# the four heads' losses, the gradient norm before clipping (1.0 = clipped), the mean Q of the actions taken, of
+# their n-step targets and of the bootstrap value, and the mean / 95th percentile |TD error|. A Q that keeps
+# climbing while the return doesn't is overestimation; a grad norm that is always clipped is a learning rate
+# that's too high; a p95 far above the mean is what prioritized replay chases.
+UPDATE_STATS = ("loss_act", "loss_item", "loss_rot", "loss_map", "grad_norm", "q_taken", "q_target", "q_boot",
+                "td_abs_mean", "td_abs_p95")

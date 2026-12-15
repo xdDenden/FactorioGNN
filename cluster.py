@@ -20,8 +20,10 @@ What changes for a run when actors can come and go (compared with one machine):
   - Exploration floors: actor k gets the fraction (k * 0.618...) mod 1 instead of k / (N - 1) in the Ape-X
     formula, so ANY number of actors spreads evenly over EPSILON_BASE ... EPSILON_BASE ** (1 + EPSILON_ALPHA).
   - Late joiners start their epsilon decay at the run's current average actor steps, not at 1.0.
-  - Greedy evaluation: one actor at a time is the evaluator; if its worker disappears, the next actor to join
-    takes over.
+  - Greedy evaluation: EVAL_ACTORS actors play nothing but greedy episodes on the held-out maps; if one's worker
+    disappears, the next actor to join takes over its role (EVAL_ACTORS 0: one actor interleaves them every
+    EVAL_EVERY_EPISODES, like on one machine). On top of that, every EVAL_SWEEP_EVERY training episodes of the run
+    every training actor plays one greedy episode (an eval sweep), see Hub.eval_status.
   - Code check: a worker whose training code differs from the learner's is refused (git pull on both).
     Comments and docstrings don't count, only the code itself (see code_fingerprint).
 """
@@ -43,6 +45,7 @@ GOLDEN = 0.6180339887498949  # (sqrt(5) - 1) / 2, see train_dqn.actor_epsilon
 HEARTBEAT_SEC = 5.0
 WORKER_TIMEOUT_SEC = 60.0   # a worker without heartbeat for this long counts as gone (its actors too)
 CHUNK_QUEUE_MAX = 500       # replay chunks waiting for the learner (~1-3 MB each); actors block beyond this
+EVAL_TRAINERS_PER_EVAL = 2  # live training actors needed per eval-only actor (Hub.join_actor)
 
 # Settings that belong to the machine the worker runs on, not to the run: the worker keeps its own
 LOCAL_FIELDS = {
@@ -55,7 +58,7 @@ LOCAL_FIELDS = {
 # (dashboard/ and tools/ aren't hashed at all, only the repo's top level is)
 NOT_TRAINING_CODE = {"launcher.py", "worker.py"}
 WORKER_API = ["hello", "join_actor", "heartbeat", "put_chunk", "get_weights", "start_episode", "episode_aborted",
-              "report_episode", "report_state", "actor_done", "bye"]
+              "eval_status", "report_episode", "report_state", "actor_done", "bye"]
 
 
 # ---------------------------------------------------------------- key, code, weights
@@ -188,8 +191,9 @@ class Hub:
         self.episodes_done = 0
         self.next_actor = 0
         self.workers = {}         # worker_id -> {"host", "actors", "joined", "last_seen", "slots": {actor_id}}
-        self.actors = {}          # actor_id -> {"worker", "steps", "running"}
-        self.evaluator = None
+        self.actors = {}          # actor_id -> {"worker", "steps", "running", "eval_role"}
+        self.n_eval_actors = int(getattr(cfg, "EVAL_ACTORS", 0) or 0)
+        self.sweep_every = int(getattr(cfg, "EVAL_SWEEP_EVERY", 0) or 0)
         self.settings = {k: v for k, v in vars(cfg).items()
                          if not k.startswith("_") and not k.startswith("RCON") and k not in LOCAL_FIELDS}
 
@@ -231,7 +235,8 @@ class Hub:
             running = [aid for aid, a in self.actors.items() if a["running"] and self._alive(a["worker"], now)]
         return {"budget": self.budget, "started": self.started, "episodes_done": self.episodes_done,
                 "actors_running": len(running), "actor_ids": sorted(running), "workers": workers,
-                "evaluator": self.evaluator, "stopping": self.stop}
+                "evaluators": sorted(aid for aid in running if self.actors[aid]["eval_role"]),
+                "eval_sweep": self._sweep(), "stopping": self.stop}
 
     # ---- workers (WORKER_API)
     def hello(self, info):
@@ -250,20 +255,34 @@ class Hub:
         print(f"[Hub] Worker {info['worker']} joined with {info.get('actors')} actors.")
         return {"run_id": self.run_id, "settings": self.settings}
 
-    def join_actor(self, worker_id, slot):
-        """An actor process of a worker starts: its global id, start of its epsilon decay, evaluator role."""
+    def join_actor(self, worker_id, slot, can_eval=True):
+        """
+        An actor process of a worker starts: its global id, start of its epsilon decay and its eval role:
+        "eval_only" (plays nothing but greedy episodes), "interleaved" (a greedy one every EVAL_EVERY_EPISODES) or
+        "" (training only, plus the eval sweeps). Roles of actors whose worker is gone go to the next ones to join.
+        can_eval: the actor's worker has held-out maps (SAVES_POOL is per worker).
+        An eval-only actor needs EVAL_TRAINERS_PER_EVAL live training actors per eval actor (itself included), so
+        a small test cluster never ends up with nobody training (and a run that never starts its budget).
+        """
         now = time.time()
         with self.lock:
             actor_id = self.next_actor
             self.next_actor += 1
             # Late joiners continue at the run's current exploration level instead of starting at epsilon 1.0
-            steps = [a["steps"] for a in self.actors.values() if a["steps"] > 0]
+            # (eval actors don't count: their steps never move)
+            steps = [a["steps"] for a in self.actors.values() if a["steps"] > 0 and not a["eval_role"]]
             initial = int(sum(steps) / len(steps)) if steps else 0
-            ev = self.actors.get(self.evaluator)
-            if self.evaluator is None or ev is None or not ev["running"] or not self._alive(ev["worker"], now):
-                self.evaluator = actor_id
-            self.actors[actor_id] = {"worker": worker_id, "steps": initial, "running": True}
-            return actor_id, initial, self.evaluator == actor_id
+            live = [a for a in self.actors.values() if a["running"] and self._alive(a["worker"], now)]
+            live_evaluators = sum(1 for a in live if a["eval_role"])
+            live_trainers = len(live) - live_evaluators
+            role = ""
+            if can_eval and live_evaluators < max(1, self.n_eval_actors):
+                if self.n_eval_actors <= 0:
+                    role = "interleaved"
+                elif live_trainers >= EVAL_TRAINERS_PER_EVAL * (live_evaluators + 1):
+                    role = "eval_only"
+            self.actors[actor_id] = {"worker": worker_id, "steps": initial, "running": True, "eval_role": role}
+            return actor_id, initial, role
 
     def heartbeat(self, worker_id):
         """Every HEARTBEAT_SEC from each worker. A worker this learner doesn't know belongs to an earlier run."""
@@ -299,6 +318,25 @@ class Hub:
         """A training episode that could not be played (map/server failure): give it back to the budget."""
         with self.lock:
             self.started = max(0, self.started - 1)
+
+    def _sweep(self):
+        """
+        Eval sweeps due so far: one every EVAL_SWEEP_EVERY training episodes handed out (0 = off), plus one when
+        the budget is used up, so every run ends with a sweep even if RUN_TOTAL_EPISODES isn't a multiple.
+        """
+        if self.sweep_every <= 0:
+            return 0
+        n = self.started // self.sweep_every
+        return n + 1 if self.budget_reached() and self.started % self.sweep_every else n
+
+    def eval_status(self, actor_id):
+        """
+        Asked before every episode. sweep: how many eval sweeps are due; a training actor that has played fewer
+        plays one greedy episode first (so ~every actor plays one per sweep, spread over one episode's time).
+        stop: the run is over, eval-only actors stop too (they never ask start_episode).
+        """
+        with self.lock:
+            return {"sweep": self._sweep(), "stop": self.stop or self.budget_reached()}
 
     def report_episode(self, actor_id, row, kind):
         with self.lock:
@@ -367,7 +405,7 @@ class RemoteLink:
         self.address, self.key, self.worker_id, self.default_port = address, key, worker_id, default_port
         self._hub = None
         self.version = 0
-        self.evaluator = False
+        self.eval_role = ""
 
     def __getstate__(self):
         state = dict(self.__dict__)
@@ -380,12 +418,15 @@ class RemoteLink:
             self._hub = connect(self.address, self.key, self.default_port)
         return self._hub
 
-    def join(self, slot):
-        actor_id, initial_steps, self.evaluator = self.hub.join_actor(self.worker_id, slot)
+    def join(self, slot, can_eval=True):
+        actor_id, initial_steps, self.eval_role = self.hub.join_actor(self.worker_id, slot, can_eval)
         return actor_id, initial_steps
 
-    def is_evaluator(self, actor_id):
-        return self.evaluator
+    def eval_role_of(self, actor_id):
+        return self.eval_role
+
+    def eval_status(self, actor_id):
+        return self.hub.eval_status(actor_id)
 
     def send(self, blob):
         self.hub.put_chunk(blob)

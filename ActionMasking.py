@@ -122,10 +122,25 @@ def _count(e: Dict, key: str) -> int:
         return 0
 
 
+def is_powered(e: Dict) -> bool:
+    """
+    Does this electric machine have power right now? control.lua sends energy "True" while its energy buffer isn't
+    empty. Checked live (Factorio 2.0.72): an assembler with power but no recipe reads True (status no_recipe),
+    one without a pole or without a generator behind its pole reads False (status no_power), and it goes back to
+    False within ~10 steps once the generator is gone. Machines that don't report energy at all (assembling-
+    machine-2, see control.lua's scan) count as powered, i.e. they aren't gated.
+    """
+    if 'energy' not in e:  # control.lua only reports it for assembling-machine-1: no field, no gate
+        return True
+    return str(e.get('energy')).lower() in ("true", "1")
+
+
 def machine_accepts(e: Dict, item_name: str, steel_unlocked: bool = False) -> bool:
     """
     Would `/insert_into` of one `item_name` into this machine succeed?
     Uses the contents reported by control.lua (fuel_count/fuel_item/input_count/input_item, recipe_name).
+    Assemblers additionally need power (see is_powered and CHANGE_RECIPE in get_action_masks): the game would
+    take the item, but it would just sit there.
     """
     name = e.get('machine_name', e.get('name', ''))
 
@@ -143,8 +158,8 @@ def machine_accepts(e: Dict, item_name: str, steel_unlocked: bool = False) -> bo
             if inp == 0 or (e.get('input_item') == item_name and inp < FURNACE_INPUT_STACK):
                 return True
 
-    # Assembler: only ingredients of the recipe that is set
-    if name in RECIPE_MACHINES:
+    # Assembler: only ingredients of the recipe that is set, and only while it has power
+    if name in RECIPE_MACHINES and is_powered(e):
         recipe = e.get('recipe_name')
         if recipe and item_name in RECIPES.get(recipe, {}):
             return True
@@ -195,6 +210,7 @@ def get_action_masks(
         patches: Optional[List[Dict]] = None,
         move_state: Optional[Dict] = None,
         blocked_walks: Optional[Set[Tuple[int, int]]] = None,
+        locked_recipes: Optional[Set[Tuple[float, float]]] = None,
         tree_tiles: Optional[Set[Tuple[int, int]]] = None,
         placeable: Optional[Dict[int, np.ndarray]] = None
 ):
@@ -206,6 +222,9 @@ def get_action_masks(
     move_state:      FactorioEnv.move_state (no new MOVETO while one is running)
     blocked_walks:   world tiles a MOVETO may not target (walks there just came back no_path, see
                      environment.WALK_BLOCK_STEPS)
+    locked_recipes:  assembler (x, y) positions as scan_entities reports them whose recipe was just set, so
+                     CHANGE_RECIPE skips them (see environment.RECIPE_LOCK_STEPS). Assemblers without power are
+                     skipped anyway (is_powered)
     tree_tiles:      exact tiles with a tree on them
     placeable:       {item_id: [rotations, 289]} from the game's own placement check (None = centre-tile fallback)
 
@@ -249,7 +268,10 @@ def get_action_masks(
         name = e.get('machine_name', e.get('name', ''))
         if name in INSERT_MAP:
             insertable_cells[gy * grid_steps + gx] = e
-        if name in RECIPE_MACHINES:
+        # Recipes only on assemblers with power (an unpowered one can't make anything, whatever its recipe), and
+        # not on one whose recipe was just set
+        if (name in RECIPE_MACHINES and is_powered(e)
+                and not (locked_recipes and (e['x'], e['y']) in locked_recipes)):
             recipe_grid[gy, gx] = True
 
     flat_empty_mask = ~entity_grid.flatten()
@@ -414,8 +436,11 @@ def get_action_masks(
     # TAKE takes no item: force "none"
     item_mask[TAKE, 0] = 1.0
 
-    # CHANGE_RECIPE: on assemblers only (furnaces/drills/boilers have no recipe you can set), and never to the
-    # recipe the machine already runs
+    # CHANGE_RECIPE: on powered assemblers only (furnaces/drills/boilers have no recipe you can set), and never to
+    # the recipe the machine already runs. Without the power check this was the free filler action: no assembler
+    # ever ran in ~14.5k logged episodes (no generator was ever finished), yet the mostly-greedy actors changed
+    # recipes on 5-18% of all steps (runs 20261212-20261214). It costs nothing and never fails, so once WAIT cost
+    # something it took WAIT's place
     valid_recipe_targets = flat_recipe_mask
     if np.any(valid_recipe_targets):
         for name in RECIPES:
