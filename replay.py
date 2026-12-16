@@ -24,7 +24,9 @@ from mappings import ACTION_MAP, ITEM_MAP, GRID_CELLS
 # 5: node features have a real "not reported" slot (index 0) for status / mining target / recipe
 # 4: sparse H + working-edge reward
 # 3: rotation masks + new reward
-SEQ_FORMAT_VERSION = 6
+# 7: kit curriculum (Dec 2026): milestones on gain, fuel isn't feeding, craft masks with intermediates, belts craftable,
+#    player slot 3 = crafting queue; sequences may carry "kit". Older buffers paid other rewards, so they're dropped
+SEQ_FORMAT_VERSION = 7
 
 
 # ---------------------------------------------------------------- sparse tensors
@@ -185,6 +187,7 @@ soon (the highest EVER seen would let one early outlier put every later sequence
         self.data = [None] * self.capacity
         self.priorities = np.zeros(self.capacity, dtype=np.float64)   # raw priorities (before ** alpha)
         self.reward_sums = np.zeros(self.capacity, dtype=np.float64)  # telemetry: what a sequence paid
+        self.kits = np.full(self.capacity, -1, dtype=np.int8)         # telemetry: its kit level (-1 = unknown)
         self._leaves = 1
         while self._leaves < self.capacity:
             self._leaves *= 2
@@ -222,6 +225,7 @@ soon (the highest EVER seen would let one early outlier put every later sequence
         self.data[i] = seq
         self.priorities[i] = p
         self.reward_sums[i] = float(seq["rewards"].sum()) if "rewards" in seq else 0.0
+        self.kits[i] = int(seq.get("kit", -1))
         self._set(i, p ** self.alpha)
         self.next = (i + 1) % self.capacity
         self.size = min(self.size + 1, self.capacity)
@@ -274,8 +278,9 @@ class SequenceBuilder:
     A state is stored once even when two windows overlap on it, as sparse float16 node features and a sparse
     incidence matrix.
     """
-    def __init__(self, burn_in, seq_len, n_step):
+    def __init__(self, burn_in, seq_len, n_step, kit=None):
         self.B, self.L, self.n = int(burn_in), int(seq_len), int(n_step)
+        self.kit = kit    # the episode's starting kit level (rcon_bridge.KIT_LEVEL), learner telemetry only
         self.states = []  # per state: nodes, H, masks, h, c (LSTM state BEFORE this state), action, reward
         self.base = 0     # episode index of self.states[0]
         self.k = 0        # next window to emit
@@ -320,6 +325,8 @@ class SequenceBuilder:
             "c0": sl[0]["c"],
             "burn_in": win_start - start,
             "train_len": win_end - win_start,
+            # optional (older sequences don't have it): the episode's kit level, for learner.csv's per-kit shares
+            **({"kit": int(self.kit)} if self.kit is not None else {}),
         }
 
     def pop_ready(self, final=False):

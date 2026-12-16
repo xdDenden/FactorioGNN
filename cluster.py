@@ -336,7 +336,9 @@ class Hub:
         stop: the run is over, eval-only actors stop too (they never ask start_episode).
         """
         with self.lock:
-            return {"sweep": self._sweep(), "stop": self.stop or self.budget_reached()}
+            # progress: share of the run's training episodes handed out (the kit schedule, curriculum.py)
+            progress = self.started / self.budget if self.budget > 0 else 0.0
+            return {"sweep": self._sweep(), "stop": self.stop or self.budget_reached(), "progress": progress}
 
     def report_episode(self, actor_id, row, kind):
         with self.lock:

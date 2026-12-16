@@ -18,19 +18,32 @@ from mappings import GRID, ITEM_MAP
 
 logger = logging.getLogger(__name__)
 
-# Starting kit after every /reset: a bit more than vanilla, to make up for jimbo's "inefficiencies" :3
-STARTING_ITEMS = {
-    "burner-mining-drill": 50,
-    "stone-furnace": 50,
-    "wood": 250,
-    "iron-plate": 100,
-    "transport-belt": 250,
-    "splitter": 50,
-    "burner-inserter": 100,
-    "coal": 500,
-    "small-electric-pole": 100,
-    "assembling-machine-1": 50,
+# Starting kits after every /reset, from the solved task down to nothing (the from-scratch curriculum, see
+# KIT_SCHEDULE in RunConfig.py). Each level takes away one link of the chain the level above already has:
+#   full       the milestone run's kit (run 20261215_212044: drill -> furnace learned), minus the poles, splitters
+#              and assemblers that were only ever filler (no power without pump/boiler/engine anyway)
+#   vanilla    Factorio 2.0's freeplay start without pistol + ammo: fuel has to be mined (1 wood ~ 16 drill steps)
+#   materials  crafting furnaces/gears/drills: exactly 2 drill+furnace pairs (4 furnaces, 18 plates), coal mined
+#   stone      mining iron ore, smelting it by hand and taking the plates out
+#   empty      mining the stone too
+# Order matters: KIT_LEVEL is the index (full = 4 ... empty = 0), the CSVs and the dashboard use both.
+KITS = {
+    "empty": {},
+    "stone": {"stone": 20},
+    "materials": {"stone": 20, "iron-plate": 20},
+    "vanilla": {"burner-mining-drill": 1, "stone-furnace": 1, "iron-plate": 8, "wood": 1},
+    "full": {
+        "burner-mining-drill": 50,
+        "stone-furnace": 50,
+        "wood": 250,
+        "iron-plate": 100,
+        "transport-belt": 250,
+        "burner-inserter": 100,
+        "coal": 500,
+    },
 }
+KIT_LEVEL = {name: i for i, name in enumerate(KITS)}
+STARTING_ITEMS = KITS["full"]  # old name, still the default kit
 
 
 # Shapes of the JSON replies (for type hints only)
@@ -247,11 +260,11 @@ class Rcon_reciever:
     def rotate(self, x: float, y: float, direction: int) -> None:
         self._send_command_with_retry(f"/rotate {x} {y} {direction} ")
 
-    def reset(self) -> None:
-        """Fresh character on the loaded map, with STARTING_ITEMS in the inventory."""
+    def reset(self, kit: str = "full") -> None:
+        """Fresh character on the loaded map, with KITS[kit] in the inventory."""
         self._send_command_with_retry("/reset")
         time.sleep(1.0)
-        for name, amount in STARTING_ITEMS.items():
+        for name, amount in KITS[kit].items():
             self.give(ITEM_MAP[name], amount)
 
     def scan_ore(self) -> List[Dict[str, Any]]:

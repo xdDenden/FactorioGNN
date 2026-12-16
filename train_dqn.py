@@ -38,8 +38,10 @@ from ActionMasking import get_action_masks
 from FactorioHGNN import FactorioHGNN
 from RunConfig import Config
 from checkpoints import load_checkpoint, save_checkpoint
+from curriculum import KitScheduler, eval_kit, parse_schedule
 from dqn_update import sequence_update, UPDATE_STATS
 from mappings import BUILD, ID_TO_ACTION, cell_to_norm, get_available_items
+from rcon_bridge.rcon_bridge import KIT_LEVEL
 from replay import SequenceBuilder, SequenceReplay, pack_masks
 from run_metrics import (PodStats, append_episode_metrics, append_learner_metrics, container_cpu_limit,
                          run_metrics_dir, shareable_settings, write_actor_state, write_dashboard_state,
@@ -255,11 +257,11 @@ def actor_epsilon(cfg, actor_id, actor_steps):
 
 
 def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
-                epsilon_fn, collect=True, on_step=None):
+                epsilon_fn, collect=True, on_step=None, kit="full"):
     """
-    Plays one episode on `target_save`.
+    Plays one episode on `target_save`, starting with the kit rcon_bridge.KITS[kit].
     collect=True : training episode, steps are cut into replay sequences and sent to the learner.
-    collect=False: evaluation episode, nothing is sent (pass epsilon_fn=lambda t: 0.0).
+    collect=False: evaluation episode, nothing is sent (pass epsilon_fn=lambda t: EVAL_EPSILON).
     Returns (steps, episode_reward, last_epsilon, task_metrics) or None if the episode could not start.
     """
     actor.load_map(os.path.join(cfg.SAVES_POOL, target_save))
@@ -267,13 +269,13 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
         return None
 
     env = actor.env
-    obs = env.reset()
+    obs = env.reset(kit)
     if obs is None:
         return None
 
     hidden_state = (torch.zeros(1, cfg.LSTM_HIDDEN_DIM, device=device),
                     torch.zeros(1, cfg.LSTM_HIDDEN_DIM, device=device))
-    builder = SequenceBuilder(cfg.BURN_IN, cfg.SEQ_LEN, cfg.N_STEP) if collect else None
+    builder = SequenceBuilder(cfg.BURN_IN, cfg.SEQ_LEN, cfg.N_STEP, kit=KIT_LEVEL.get(kit)) if collect else None
     pending, pending_steps = [], 0
 
     def send(seqs, force=False):
@@ -434,6 +436,10 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None):
     elif eval_every and eval_scheduler is not None:
         print(f"[Actor {actor_id}] Greedy eval every {eval_every} episodes on held-out maps: {', '.join(eval_maps)}")
     train_episodes_since_eval = 0
+    # Starting kit per episode (curriculum.py): training episodes follow KIT_SCHEDULE over the run's progress,
+    # greedy evals play every kit in turn
+    kit_scheduler = KitScheduler(getattr(cfg, "KIT_SCHEDULE", "0:full=1"), actor_id)
+    eval_epsilon = float(getattr(cfg, "EVAL_EPSILON", 0.0) or 0.0)
     try:  # sweeps that were due before this actor joined don't count
         last_sweep = link.eval_status(actor_id)["sweep"]
     except Exception as e:  # noqa: BLE001 - a learner hiccup here shouldn't kill the actor before link.done
@@ -468,6 +474,14 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None):
                         break
                     counted = True
                 target_save = (eval_scheduler if is_eval else map_scheduler).get_next_map()
+                if is_eval:
+                    # each sweep: actor i plays kit (i + sweep) % 5, so every sweep has every kit ~equally often
+                    kit = eval_kit(actor_id, last_sweep if eval_kind == "sweep" else evals_played)
+                else:
+                    # cluster: share of the run's episodes handed out (Hub); one machine: this actor's own share
+                    progress = (status.get("progress", 0.0) if remote
+                                else episodes_completed / max(1, max_episodes))
+                    kit = kit_scheduler.training_kit(progress)
                 if should_stop():
                     break
 
@@ -489,12 +503,13 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None):
 
                 if is_eval:
                     result = run_episode(actor_id, actor, local_policy, link, device, cfg,
-                                         target_save, epsilon_fn=lambda t: 0.0, collect=False, on_step=on_step)
+                                         target_save, epsilon_fn=lambda t: eval_epsilon, collect=False,
+                                         on_step=on_step, kit=kit)
                 else:
                     result = run_episode(actor_id, actor, local_policy, link, device, cfg,
                                          target_save,
                                          epsilon_fn=lambda t: actor_epsilon(cfg, actor_id, steps_at_start + t),
-                                         collect=True, on_step=on_step)
+                                         collect=True, on_step=on_step, kit=kit)
                 if result is None:
                     if counted:
                         link.episode_aborted(actor_id)
@@ -523,7 +538,8 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None):
                        if is_eval else {}),
                     **metrics,
                 }, "eval" if is_eval else "episodes")
-                tag = f"EVAL {eval_kind} (greedy, held-out map)" if is_eval else f"Episode {episodes_completed + 1}"
+                tag = (f"EVAL {eval_kind} (greedy, held-out map, kit {kit})" if is_eval
+                       else f"Episode {episodes_completed + 1} (kit {kit})")
                 print(f"[Actor {actor_id}] {tag} done: reward={episode_reward:.2f}, "
                       f"working={metrics['working_machines_final']}, edges={metrics['functional_edges_final']}, "
                       f"production={metrics['production_weighted']}, failed={metrics['failed_action_rate']:.2%}, "
@@ -619,7 +635,8 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
     learner_log_sec = float(getattr(cfg, 'LEARNER_LOG_SEC', 30.0))
     log = {"t": time.time(), "steps": total_steps_ingested, "rows": 0, "updates": 0, "update_s": 0.0, "waited": 0.0,
            "get_s": 0.0, "unpack_s": 0.0, "seqs": 0, "sampled": 0, "sampled_reward": 0.0, "weight_sum": 0.0,
-           "loss_sum": 0.0, "stats": dict.fromkeys(UPDATE_STATS, 0.0), "grad_max": 0.0, "clipped": 0, "age_sum": 0}
+           "loss_sum": 0.0, "stats": dict.fromkeys(UPDATE_STATS, 0.0), "grad_max": 0.0, "clipped": 0, "age_sum": 0,
+           "kit_sampled": np.zeros(len(KIT_LEVEL), dtype=np.int64)}
     pod = PodStats()
 
     # Replay ratio cap: trained steps per NEW step from the actors. Without it the learner trains as fast as the
@@ -681,6 +698,8 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                 # learner.csv: do the sequences that get trained on pay more than the buffer's average one?
                 log["sampled"] += len(idx)
                 log["sampled_reward"] += float(memory.reward_sums[idx].sum())
+                kits = memory.kits[idx]
+                log["kit_sampled"] += np.bincount(kits[kits >= 0], minlength=len(KIT_LEVEL))[:len(KIT_LEVEL)]
                 log["weight_sum"] += float(is_weights.sum())
                 # loss.item() at the end of sequence_update waits for the GPU, so this includes the GPU's work
                 log["update_s"] += time.perf_counter() - t_update
@@ -804,6 +823,9 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                     # Mean age of a trained-on sequence, in sequences pushed since (and as minutes at this ingestion
                     # rate), next to how many minutes of play the whole buffer holds
                     "sample_age_seqs": round(log["age_sum"] / log["sampled"], 1) if log["sampled"] else "",
+                    # Kit curriculum: each kit's share of the trained-on sequences vs of the buffer (prioritized
+                    # replay can favour one kit's TD errors; a big gap for long = one level crowds out the others)
+                    **_kit_shares(memory, log["kit_sampled"]),
                     "sample_age_min": (round(log["age_sum"] / log["sampled"] * cfg.SEQ_LEN / (new_steps / span) / 60, 2)
                                        if log["sampled"] and new_steps > 0 else ""),
                     "buffer_span_min": (round(len(memory) * cfg.SEQ_LEN / (new_steps / span) / 60, 1)
@@ -812,7 +834,8 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                 })
                 log.update(t=current_time, steps=total_steps_ingested, rows=0, updates=0, update_s=0.0, waited=0.0,
                            get_s=0.0, unpack_s=0.0, seqs=0, sampled=0, sampled_reward=0.0, weight_sum=0.0,
-                           loss_sum=0.0, stats=dict.fromkeys(UPDATE_STATS, 0.0), grad_max=0.0, clipped=0, age_sum=0)
+                           loss_sum=0.0, stats=dict.fromkeys(UPDATE_STATS, 0.0), grad_max=0.0, clipped=0, age_sum=0,
+                           kit_sampled=np.zeros(len(KIT_LEVEL), dtype=np.int64))
 
             if updates_done > 0 and time.time() - last_autosave_time >= cfg.AUTOSAVE_INTERVAL_SEC:
                 save_checkpoint(
@@ -828,6 +851,18 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                 cfg.AUTOSAVE_PATH, policy_net, target_net, optimizer,
                 memory, total_steps_ingested, updates_done, cfg
             )
+
+
+def _kit_shares(memory, sampled):
+    """learner.csv: sampled_share_<kit> and buffer_share_<kit> (fixed columns, "" while unknown)."""
+    in_buffer = memory.kits[:len(memory)]
+    known = in_buffer[in_buffer >= 0]
+    buffered = np.bincount(known, minlength=len(KIT_LEVEL))[:len(KIT_LEVEL)] if known.size else None
+    out = {}
+    for kit, level in KIT_LEVEL.items():
+        out[f"sampled_share_{kit}"] = round(sampled[level] / sampled.sum(), 3) if sampled.sum() else ""
+        out[f"buffer_share_{kit}"] = round(buffered[level] / known.size, 3) if buffered is not None else ""
+    return out
 
 
 def _priority_percentiles(memory):
@@ -895,6 +930,7 @@ def main():
     # spawn, not fork: every actor gets a clean interpreter (fork + CUDA/MPS + threads = pain)
     mp.set_start_method('spawn', force=True)
     cfg = Config()  # user_config.json + FGNN_* as they are right now
+    parse_schedule(getattr(cfg, "KIT_SCHEDULE", "0:full=1"))  # a typo fails here once, not in every actor
 
     if os.path.exists(STOP_TRAIN_FILE):  # left over from the last Stop
         try:

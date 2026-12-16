@@ -523,6 +523,18 @@ with main_tabs[1]:
                                          help="Actor 0 plays one greedy episode on a held-out map every N episodes (0 = off).")
             eval_holdout = st.number_input("EVAL_HOLDOUT_MAPS", min_value=0, value=int(cfg.EVAL_HOLDOUT_MAPS), step=1,
                                            help="Maps kept out of training for evaluation.")
+            eval_actors = st.number_input("EVAL_ACTORS (cluster)", min_value=0, value=int(cfg.EVAL_ACTORS), step=1,
+                                          help="Actors that play nothing but greedy episodes on the held-out maps.")
+            eval_sweep = st.number_input("EVAL_SWEEP_EVERY (cluster)", min_value=0, value=int(cfg.EVAL_SWEEP_EVERY),
+                                         step=50, help="Every N training episodes of the run, every training actor "
+                                                       "plays one greedy episode (0 = off).")
+            eval_eps = st.number_input("EVAL_EPSILON", min_value=0.0, max_value=1.0, value=float(cfg.EVAL_EPSILON),
+                                       format="%.3f", help="Random actions during greedy evals, so a WAIT loop can't "
+                                                           "last the whole episode (0 = fully greedy).")
+            kit_schedule = st.text_input("KIT_SCHEDULE", value=cfg.KIT_SCHEDULE,
+                                         help="Starting kit per training episode over the run's progress: "
+                                              "'<progress>:<kit>=<weight>,...;...' with kits empty, stone, materials, "
+                                              "vanilla, full. '0:full=1' = always the full kit. See curriculum.py.")
 
         with c_paths:
             st.subheader("Paths")
@@ -570,6 +582,10 @@ with main_tabs[1]:
             cfg.PRIORITY_BETA = float(prio_beta)
             cfg.EVAL_EVERY_EPISODES = int(eval_every)
             cfg.EVAL_HOLDOUT_MAPS = int(eval_holdout)
+            cfg.EVAL_ACTORS = int(eval_actors)
+            cfg.EVAL_SWEEP_EVERY = int(eval_sweep)
+            cfg.EVAL_EPSILON = float(eval_eps)
+            cfg.KIT_SCHEDULE = kit_schedule.strip()
             cfg.TARGET_UPDATE = int(target_update)
             cfg.NUM_AUTOSAVES = int(num_autosaves)
             cfg.NUM_WEIGHTAUTOSAVE = int(num_weightautosave)
@@ -583,8 +599,14 @@ with main_tabs[1]:
             cfg.UPDATE_INTERVAL_SEC = float(update_interval)
             cfg.VERBOSE = bool(verbose)
 
-            cfg.save()
-            st.success(" Parameters saved to `user_config.json`! The next training run starts with these settings.")
+            try:  # a typo here would crash every actor at its first episode
+                from curriculum import parse_schedule
+                parse_schedule(cfg.KIT_SCHEDULE)
+            except ValueError as e:
+                st.error(f"Not saved: KIT_SCHEDULE is invalid ({e}).")
+            else:
+                cfg.save()
+                st.success(" Parameters saved to `user_config.json`! The next training run starts with these settings.")
 
 
 # ------------------------------------------

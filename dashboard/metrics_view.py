@@ -110,7 +110,13 @@ PRESETS = {
     "Health": ["utd_ratio", "learner_update_ms", "learner_update_share", "learner_unpack_share",
                "learner_receive_share", "learner_waiting_share", "pod_cpu_throttled_share", "pod_mem_gib"],
     "Replay & actors": ["replay_sampled_reward", "replay_buffer_reward", "replay_is_weight",
-                        "ticks_per_step_mean", "steps", "epsilon", "placeable_fallbacks"],
+                        "ticks_per_step_mean", "steps", "epsilon", "placeable_fallbacks",
+                        "sampled_share_empty", "buffer_share_empty", "sampled_share_full", "buffer_share_full"],
+    # The kit curriculum (Dec 2026): how far up the chain he gets from a small kit. Best with "Split by kit"
+    "From scratch": ["automated_products", "auto_products_iron-plate", "gained_stone", "gained_coal",
+                     "gained_iron-plate", "crafts_stone-furnace", "crafts_burner-mining-drill",
+                     "builds_burner-mining-drill", "drill_linked_steps", "fuel_drill_linked_steps",
+                     "first_gain_step_burner-mining-drill", "first_auto_product_step"],
     "Learning": ["learner_loss", "learner_loss_act", "learner_loss_item", "learner_loss_map", "learner_loss_rot",
                  "learner_grad_norm", "learner_grad_clipped_share", "learner_q_taken", "learner_td_abs_p95",
                  "learner_priority_p99", "learner_sample_age_min", "learner_buffer_span_min"],
@@ -146,8 +152,14 @@ LEARNER_COLUMNS = {"utd_ratio": "utd_ratio", "update_ms": "learner_update_ms", "
                    **{c: f"learner_{c}" for c in ("loss_act", "loss_item", "loss_map", "loss_rot", "grad_norm",
                                                   "grad_clipped_share", "q_taken", "td_abs_p95", "priority_p99",
                                                   "sample_age_min", "buffer_span_min")},
-                   "loss_mean": "learner_loss"}
-NOT_METRICS = {"actor_id", "episode", "total_actor_steps", "global_steps", "run_id"}
+                   "loss_mean": "learner_loss",
+                   # kit curriculum (Dec 2026): each kit's share of the buffer and of what the learner trained on
+                   **{f"{w}_share_{k}": f"{w}_share_{k}" for w in ("sampled", "buffer")
+                      for k in ("empty", "stone", "materials", "vanilla", "full")}}
+NOT_METRICS = {"actor_id", "episode", "total_actor_steps", "global_steps", "run_id", "kit_level"}
+# Starting kits (rcon_bridge.KITS), deepest first. Runs before Dec 16 2026 have no kit column: always the full kit
+# (then with poles, splitters and assemblers)
+KITS = ["empty", "stone", "materials", "vanilla", "full"]
 X_AXES = {"Training steps (all actors)": "global_steps", "Time": "timestamp", "Episodes finished": "episode_no"}
 
 
@@ -155,7 +167,11 @@ def label(col):
     if col in LABELS:
         return LABELS[col][0]
     for prefix, text in (("share_", "Action share"), ("fail_rate_", "Failure rate"),
-                         ("actions_", "Action count"), ("reward_", "Reward")):
+                         ("actions_", "Action count"), ("reward_", "Reward"), ("gained_", "Gained"),
+                         ("crafts_", "Crafted"), ("first_gain_step_", "First gained at step"),
+                         ("auto_products_", "Automated products"), ("builds_", "Built"),
+                         ("inserts_", "Inserted"), ("greedy_actions_", "Greedy choices"),
+                         ("sampled_share_", "Trained-on share, kit"), ("buffer_share_", "Buffer share, kit")):
         if col.startswith(prefix):
             return f"{text}: {col[len(prefix):].replace('_', ' ')}"
     return col.replace("_", " ").capitalize()
@@ -182,7 +198,8 @@ def _read_csv(path, mtime, size):
     if not {"timestamp", "actor_id", "steps"}.issubset(df.columns):
         return pd.DataFrame()
     df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", format="ISO8601")
-    for c in df.columns.difference(["timestamp", "run_id", "experiment", "map", "top_failure_reasons"]):
+    for c in df.columns.difference(["timestamp", "run_id", "experiment", "map", "top_failure_reasons", "kit",
+                                    "eval_kind"]):
         df[c] = pd.to_numeric(df[c], errors="coerce")
     return df.dropna(subset=["timestamp", "actor_id", "steps"])
 
@@ -586,6 +603,11 @@ def render_metrics(metrics_dir=METRICS_DIR):
         eps = m2.slider("Epsilon of the episode", 0.0, 1.0, (0.0, 1.0), 0.01, key="mv_eps",
                         help="Each actor explores differently. Lower the top end to see only the actors that mostly exploit.")
         maps = m3.multiselect("Maps", map_options, placeholder="All maps", key="mv_maps")
+        k1, k2 = st.columns([3, 2])
+        kits = k1.pills("Starting kits", KITS, selection_mode="multi", key="mv_kits",
+                        help="Kit curriculum (Dec 2026). None picked = all. Older runs always had the full kit.")
+        split_kits = k2.toggle("Split by kit", False, key="mv_split_kits",
+                               help="Trends: one line per kit of each run instead of one per run.")
         o1, o2 = st.columns(2)
         band = o1.toggle("Show spread (25–75%)", True, key="mv_band")
         points = o2.toggle("Show single episodes", False, key="mv_points")
@@ -606,6 +628,11 @@ def render_metrics(metrics_dir=METRICS_DIR):
         data = data[data["epsilon"].isna() | data["epsilon"].between(*eps)]
     if maps:
         data = data[data["map"].astype(str).isin(maps)]
+    if "kit" not in data:
+        data = data.assign(kit=pd.NA)
+    data = data.assign(kit=data["kit"].fillna("full"))  # runs before the kit curriculum: full kit
+    if kits:
+        data = data[data["kit"].isin(kits)]
     if span != "Everything":
         n = int(re.search(r"\d+", span).group()) if re.search(r"\d+", span) else 1
         parts = []
@@ -664,7 +691,15 @@ def render_metrics(metrics_dir=METRICS_DIR):
         if not metrics:
             st.info("Pick at least one metric.")
         elif view == "Trends":
-            st.plotly_chart(trend_panels(data, runs, names, metrics, x, window, band, points, mode),
+            t_data, t_runs, t_names = data, runs, names
+            if split_kits:  # one pseudo-run per (run, kit); deepest kit first, at most 8 lines (the palette)
+                t_data = data.assign(run=data["run"].astype(str) + "|" + data["kit"].astype(str))
+                present = set(t_data["run"])
+                t_runs = [f"{r}|{k}" for r in runs for k in KITS if f"{r}|{k}" in present][:len(PALETTE[mode])]
+                # " – ", not " · ": trend_panels cuts names at the first " · "
+                t_names = {r: (f"{names[r.split('|')[0]].split(' · ')[0]} – kit {r.split('|')[1]}"
+                               if len(runs) > 1 else f"kit {r.split('|')[1]}") for r in t_runs}
+            st.plotly_chart(trend_panels(t_data, t_runs, t_names, metrics, x, window, band, points, mode),
                             width="stretch", key="mv_trends", config={"displaylogo": False})
             st.caption("Drag to zoom all panels together, double-click to reset, click a legend entry to hide it. "
                        "Failure rates count all failures over all attempts in the smoothing window.")

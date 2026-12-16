@@ -71,6 +71,14 @@ from mappings import (ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVE
 # drill counted as automated. Since then a drill is automated only while its output ends up in a machine that
 # has worked (hand_fed_factor below). Also no more recipes on assemblers without power (ActionMasking.is_powered),
 # which was the free filler action. Returns not comparable again.
+#
+# After run 20261215_212044_linux (77 actors, 1926 episodes): THE first run that learned automation (burner drills
+# dropping into furnaces, ~1250 automated plates per greedy held-out episode), with a 50-drill starter kit. Since
+# then the kit is drawn per episode from KITS (full ... empty, see KIT_SCHEDULE) so he learns to get there from
+# nothing, and two things that depended on the kit got fixed: milestones pay for the first GAIN of an item (they
+# skipped everything in the kit, so "first coal mined" paid with an empty kit and nothing with the full one), and
+# a coal drill dropping into a furnace no longer makes that furnace "automated" (fuel isn't feeding, as below
+# always said; with 500 coal in the kit nobody built one). Returns not comparable again.
 # ============================================================================================================
 REWARD = {
     # --------------------------------------------------------------------------------------------------------
@@ -153,11 +161,12 @@ REWARD = {
     # that gets its ingredients from the factory itself.
     # A machine counts as AUTOMATED when (see FactorioEnv._automated_keys / _productive_drills):
     #   - it's a drill whose output ends up in a machine that has worked this episode: dropped straight into it,
-    #     or carried there by belts / inserters that have worked, or into another such drill (a coal drill
-    #     fuelling an iron drill). Hand-fuelling it is fine, burner stuff needs fuel. Or
+    #     or carried there by belts / inserters that have worked. Hand-fuelling it is fine, burner stuff needs
+    #     fuel. (Edging has no drill -> drill edges, so a coal drill fuelling another drill isn't seen.) Or
     #   - something feeds it: a functional edge from a drill or an inserter that has worked this episode.
     # Fuel doesn't count as feeding: a furnace with coal from the hand and ore from a drill is automated, one
-    # with ore from the hand isn't, whatever its fuel.
+    # with ore from the hand isn't, whatever its fuel. That includes fuel from a drill: a coal drill dropping into
+    # a hand-fed furnace keeps it hand-fed (the coal drill itself counts, its output reached a working machine).
     # Until Dec 2026 EVERY drill counted as automated. In run 20261214_234326_linux 57-61% of the full-rate
     # working reward went to drills that fed no furnace, and the return correlated more with drill-only time
     # (0.67) than with automated products (0.40). A drill on its own is a quarter now, like a hand-fed furnace.
@@ -198,11 +207,13 @@ REWARD = {
     "production_default": 0.05,  # plates, bricks, everything else
 
     # --------------------------------------------------------------------------------------------------------
-    # MILESTONES  (once per episode: first time an item shows up in the agent's inventory)
+    # MILESTONES  (once per episode: first time the agent GAINS an item, i.e. its count in the inventory goes up)
     # Intent: a curriculum through the material chain (ore -> plate -> gear/cable -> circuit). Whether the agent
     # mined, crafted or took the item from a machine doesn't matter; it learned how to get it.
     # Why small and one-time: everything here can be reached by hand, so it must not compete with automation.
-    # Items in the starting inventory are part of the baseline and pay nothing.
+    # Why "gained" and not "has": the kit differs per episode (KITS). "Has" paid nothing for items the kit
+    # brought, so the same first coal mined was worth 0.25 with one kit and 0 with another, and the network can't
+    # see which. Gaining is the same with every kit (the kit's own items were there before the first step).
     # --------------------------------------------------------------------------------------------------------
     "milestones": {
         "iron-ore": 0.25, "copper-ore": 0.25, "coal": 0.25, "stone": 0.25,
@@ -277,6 +288,14 @@ NO_RECIPE = {"", "No Recipe", "None"}
 STATUS_BUCKETS = {STATUS_WORKING: "working", 53: "no_fuel", 34: "blocked", 27: "blocked",
                   18: "no_input", 21: "no_input", 26: "no_input"}
 BUCKETS = ("working", "no_fuel", "blocked", "no_input", "other")
+# The from-scratch chain, per episode: how much of each item he GAINED (mined, crafted, taken), at which step he
+# first gained it, what he crafted, and which automated products came out (iron is the goal, bricks and copper
+# are side roads). Fixed column sets so the CSV header stays the same every episode.
+GAIN_TRACKED = ("wood", "coal", "stone", "iron-ore", "copper-ore", "iron-plate", "copper-plate", "stone-brick",
+                "iron-gear-wheel", "stone-furnace", "burner-mining-drill", "boiler", "electronic-circuit")
+FIRST_GAIN_TRACKED = ("stone", "coal", "iron-ore", "iron-plate", "stone-furnace", "burner-mining-drill")
+CRAFT_TRACKED = ("stone-furnace", "iron-gear-wheel", "burner-mining-drill", "boiler", "electronic-circuit")
+AUTO_PRODUCT_TRACKED = ("iron-plate", "copper-plate", "stone-brick")
 # Buildings whose successful BUILDs are counted one by one (the starter kit + the power chain), the rest as "other"
 TRACKED_BUILDS = ("burner-mining-drill", "stone-furnace", "burner-inserter", "transport-belt", "splitter",
                   "small-electric-pole", "assembling-machine-1", "offshore-pump", "boiler", "steam-engine")
@@ -315,9 +334,16 @@ class FactorioEnv:
 
     # ------------------------------------------------------------------ episode bookkeeping
     def _reset_episode_state(self):
-        self.milestones = set()
+        self.milestones = set()       # items gained at least once this episode (MILESTONES)
+        self._inv_prev = Counter()    # inventory after the last step (summed over stacks)
+        self.gained = Counter()       # items gained this episode (see GAIN_TRACKED)
+        self.first_gain_step = {}     # item -> step of its first gain
+        self.crafts = Counter()       # successful CRAFTs per item
+        self.auto_products_by_recipe = Counter()  # automated products per recipe
+        self.fuel_drill_linked_steps = 0          # working drill-steps of linked drills mining fuel (coal, wood)
         self.production_total = 0.0   # weighted value of everything machines finished this episode
         self._finished = {}           # (machine, x, y) -> last seen products_finished
+        self._last_recipe = {}        # (machine, x, y) -> last real recipe seen (an idle furnace reports none)
         self.first_working = set()
         self.first_products = set()
         self.max_edges = 0
@@ -392,18 +418,19 @@ class FactorioEnv:
         return value
 
     # ------------------------------------------------------------------ reset
-    def reset(self):
+    def reset(self, kit="full"):
         """
-        Fresh character on the loaded map, patches detected once, first observation. Everything that already
-        exists at the start (machines working, items in the inventory) becomes the baseline, so only NEW progress
-        is paid. Returns the observation, or None if the server didn't answer.
+        Fresh character on the loaded map with starting kit KITS[kit], patches detected once, first observation.
+        Everything that already exists at the start (machines working, items in the inventory) becomes the
+        baseline, so only NEW progress is paid. Returns the observation, or None if the server didn't answer.
         """
+        self.kit = kit
         self._reset_episode_state()
 
         try:
             self.receiver.connect()
             print("RCON Connected.")
-            self.receiver.reset()
+            self.receiver.reset(kit)
             time.sleep(5.0)  # give the world a moment after /reset
             self.receiver.set_tick_mode(self.ticks_per_step)
 
@@ -440,9 +467,8 @@ class FactorioEnv:
             self.first_products = {e.get('recipe_name') for e in self._last_raw_entities
                                    if self._int(e.get('products_finished')) > 0}
             self.max_edges = self._working_edge_count()
-            for item in self._last_raw_player.get("inventory", []):
-                if item.get("count", 0) > 0:
-                    self.milestones.add(item.get("name", "unknown"))
+            # the kit: only gains after this are milestones (None = no real reply yet, the next one is the baseline)
+            self._inv_prev = self._inventory_counts() if "tick" in self._last_raw_player else None
 
             return obs
         except Exception as e:
@@ -610,6 +636,13 @@ class FactorioEnv:
     def _entity_key(name, x, y):
         return (name or '', x, y)
 
+    def _inventory_counts(self):
+        """{item: count} of the player's inventory (char_info lists one entry per STACK, so they're summed)."""
+        counts = Counter()
+        for i in self._last_raw_player.get("inventory", []):
+            counts[i.get("name", "unknown")] += i.get("count", 0)
+        return counts
+
     def _note_working(self, raw_entities):
         """Remembers every entity seen working in this episode (called after each entity scan)."""
         self._reports_status = set()
@@ -649,14 +682,55 @@ class FactorioEnv:
         functional edge, and that something is a drill or an inserter that has worked this episode. Plus the
         drills whose output ends up somewhere useful (_productive_drills). See REWARD["hand_fed_factor"].
         """
-        fed = set()
+        fuel_drills = self._fuel_drills()
+        edges = []
+        incoming = {}  # key -> keys with an edge into it
         for e in self._functional_edges:
             if e.get('relation_type'):  # power edges: power isn't an ingredient
                 continue
             src = self._entity_key(e.get('from_name'), e.get('from_x'), e.get('from_y'))
-            if src[0] in FEEDERS and src in self._worked:
-                fed.add(self._entity_key(e.get('to_name'), e.get('to_x'), e.get('to_y')))
+            dst = self._entity_key(e.get('to_name'), e.get('to_x'), e.get('to_y'))
+            edges.append((src, dst))
+            incoming.setdefault(dst, []).append(src)
+        fuel_only = {}
+        fed = set()
+        for src, dst in edges:
+            if src[0] not in FEEDERS or src not in self._worked or src in fuel_drills:  # fuel isn't feeding
+                continue
+            if src[0] not in DRILLS:
+                if src not in fuel_only:
+                    fuel_only[src] = self._carries_only_fuel(src, incoming, fuel_drills)
+                if fuel_only[src]:  # an inserter at the end of a coal drill's belt: still just fuel
+                    continue
+            fed.add(dst)
         return fed | self._productive_drills()
+
+    @staticmethod
+    def _carries_only_fuel(feeder, incoming, fuel_drills):
+        """
+        Does everything that reaches this inserter (back through belts, chests, other inserters) start at a fuel
+        drill? Origins are machines (drills, furnaces, ...) and anything with nothing feeding it (a chest, a belt
+        filled by hand): one origin that isn't a fuel drill, or no origin at all, and it counts as feeding.
+        """
+        seen, stack, any_fuel = {feeder}, [feeder], False
+        while stack:
+            node = stack.pop()
+            sources = incoming.get(node, [])
+            if node != feeder and (node[0] in PRODUCTION_ENTITIES or not sources):
+                if node not in fuel_drills:
+                    return False
+                any_fuel = True
+                continue
+            for s in sources:
+                if s not in seen:
+                    seen.add(s)
+                    stack.append(s)
+        return any_fuel
+
+    def _fuel_drills(self):
+        """(name, x, y) of drills in the last scan that mine fuel (coal; the scan reports the resource's name)."""
+        return {self._entity_key(e.get('machine_name'), e.get('x'), e.get('y')) for e in self._last_raw_entities
+                if e.get('machine_name') in DRILLS and e.get('mining_target') in FUEL_ITEMS}
 
     def _productive_drills(self):
         """
@@ -724,6 +798,7 @@ class FactorioEnv:
                 if kind == "drill" and status == STATUS_WORKING:
                     if self._entity_key(name, e.get('x'), e.get('y')) in linked:
                         self.drill_linked_steps += 1
+                        self.fuel_drill_linked_steps += e.get('mining_target') in FUEL_ITEMS
                     else:
                         self.drill_unlinked_steps += 1
             elif name in RECIPE_MACHINES and is_powered(e):
@@ -794,6 +869,9 @@ class FactorioEnv:
         if action_idx == INSERT_INTO and not action_failed:
             name = ID_TO_ITEM.get(item_idx, "")
             self.inserts["fuel" if name in FUEL_ITEMS else "ore" if name in SMELTABLE else "other"] += 1
+        if action_idx == CRAFT and not action_failed:
+            name = ID_TO_ITEM.get(item_idx, "")
+            self.crafts[name if name in CRAFT_TRACKED else "other"] += 1
         if action_idx == MINE and (not action_failed or "Nothing to mine" in log_msg):
             # A chopped tree is gone, and so is one that turned out not to be there
             self.tree_tiles.discard((int(final_x), int(final_y)))
@@ -882,11 +960,22 @@ class FactorioEnv:
             last = self._finished.get(key, 0)
             new = finished - last if finished >= last else finished
             self._finished[key] = finished
+            if finished < last:  # rebuilt on the same tile: whatever it smelted before doesn't count
+                self._last_recipe.pop(key, None)
+            recipe = e.get('recipe_name') or ''
+            if recipe in NO_RECIPE:
+                # A furnace only has a recipe WHILE it smelts, and one fed by a burner drill is idle between ores,
+                # so its plates often show up at a scan that says "No Recipe" (Dec 2026: before, those plates
+                # missed the first_product bonus until a scan caught one mid-smelt)
+                recipe = self._last_recipe.get(key, recipe)
+            else:
+                self._last_recipe[key] = recipe
             if new > 0:
-                recipe = e.get('recipe_name') or ''
                 worth = REWARD["production"].get(recipe, REWARD["production_default"])
                 if automated is None or self._is_automated(e, automated):
                     auto_count += new
+                    if automated is not None:
+                        self.auto_products_by_recipe[recipe if recipe in AUTO_PRODUCT_TRACKED else "other"] += new
                 else:
                     worth *= REWARD["hand_fed_factor"]
                 value += new * worth
@@ -955,13 +1044,23 @@ class FactorioEnv:
             reward += self._add("first_reward", REWARD["first_product"].get(recipe, REWARD["first_product_default"]))
             self.first_products.add(recipe)
 
-        # 5. One-time inventory milestones
-        for item in self._last_raw_player.get("inventory", []):
-            name = item.get("name", "unknown")
-            if item.get("count", 0) > 0 and name not in self.milestones:
-                r = REWARD["milestones"].get(name, REWARD["milestone_default"])
-                reward += self._add("milestone_reward", r)
-                self.milestones.add(name)
+        # 5. One-time milestones: first GAIN of an item this episode (see MILESTONES). Only on a real char_info
+        # reply (it has a tick): a failed one has an empty inventory, and the next good one would "gain" the kit
+        inventory = self._inventory_counts() if "tick" in self._last_raw_player else None
+        if inventory is not None and self._inv_prev is None:
+            self._inv_prev = inventory  # no baseline yet (reset's char_info failed): this read is the baseline
+        elif inventory is not None:
+            for name, count in inventory.items():
+                gain = count - self._inv_prev.get(name, 0)
+                if gain <= 0:
+                    continue
+                self.gained[name] += gain
+                self.first_gain_step.setdefault(name, self.steps)
+                if name not in self.milestones:
+                    r = REWARD["milestones"].get(name, REWARD["milestone_default"])
+                    reward += self._add("milestone_reward", r)
+                    self.milestones.add(name)
+            self._inv_prev = inventory
 
         return reward
 
@@ -973,6 +1072,9 @@ class FactorioEnv:
         """
         ticks = np.asarray(self.tick_deltas, dtype=np.float64)
         return {
+            # Starting kit of this episode (rcon_bridge.KITS), as name and level (full 4 ... empty 0)
+            "kit": getattr(self, "kit", "full"),
+            "kit_level": bridge.KIT_LEVEL.get(getattr(self, "kit", "full")),
             "working_machines_final": self._working_machines(),
             "working_machines_mean": self.working_sum / max(self.steps, 1),
             # Without pumps/boilers/engines: a lone offshore pump always reports "working"
@@ -1017,6 +1119,12 @@ class FactorioEnv:
             "offshore_pumps_final": sum(1 for e in self._last_raw_entities
                                         if e.get('machine_name') == "offshore-pump"),
             "first_auto_product_step": self.first_auto_product_step if self.first_auto_product_step is not None else "",
+            # The from-scratch chain (GAIN_TRACKED etc.): what he got, when first, what he crafted, what came out
+            **{f"gained_{k}": self.gained[k] for k in GAIN_TRACKED},
+            **{f"first_gain_step_{k}": self.first_gain_step.get(k, "") for k in FIRST_GAIN_TRACKED},
+            **{f"crafts_{k}": self.crafts[k] for k in CRAFT_TRACKED + ("other",)},
+            **{f"auto_products_{k}": self.auto_products_by_recipe[k] for k in AUTO_PRODUCT_TRACKED + ("other",)},
+            "fuel_drill_linked_steps": self.fuel_drill_linked_steps,
             "ticks_per_step_mean": float(ticks.mean()) if ticks.size else None,
             "ticks_per_step_std": float(ticks.std()) if ticks.size else None,
             "ticks_per_step_min": int(ticks.min()) if ticks.size else None,

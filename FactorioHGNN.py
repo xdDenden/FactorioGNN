@@ -29,6 +29,7 @@ N_ROTATIONS = 4 + 1  # 0 = no rotation reported, 1..4 = the four directions
 # Per node: 8 continuous values, then the one-hot blocks in this order (173 in total). The player node uses the
 # item block for its inventory; buildings leave it empty.
 # continuous: x, y, energy, is_crafting, log products_finished, log fuel, log input, log output
+# (player node: x, y, -, log10(1 + hand crafts queued), the rest 0)
 N_CONTINUOUS_FEATURES = 8
 FEATURE_DIM = (
         N_CONTINUOUS_FEATURES +
@@ -155,11 +156,14 @@ def preprocess_features_for_gnn(feature_list: List[Dict[str, Any]],
         rot_idx = (rotation_val + 1) if rotation_val is not None else 0
         output_tensor[i, current_idx + rot_idx] = 1.0
 
-    # The player is the last node: position + inventory (log counts in the item block), nothing else
+    # The player is the last node: position, hand crafting queue, inventory (log counts in the item block)
     if player_info:
         p_idx = num_entities
         output_tensor[p_idx, 0] = player_info.get('x', 0.0)
         output_tensor[p_idx, 1] = player_info.get('y', 0.0)
+        # The machines' is_crafting slot: is the player crafting, and how much (log so a queue of 5 drills
+        # with their gears doesn't dwarf the rest)
+        output_tensor[p_idx, 3] = math.log10(1.0 + float(player_info.get('crafting', 0) or 0))
 
         item_start_idx = (N_CONTINUOUS_FEATURES +
                           N_MACHINE_TYPES +

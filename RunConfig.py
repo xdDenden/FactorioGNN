@@ -71,6 +71,15 @@ class Config:
     # Cluster: every N training episodes of the run, every training actor plays one greedy episode before its next
     # training episode (0 = off). The last sweep is at RUN_TOTAL_EPISODES, so every run ends with one
     EVAL_SWEEP_EVERY: int = 250
+    # Exploration during greedy evals. A fully greedy agent that picks WAIT in a state WAIT doesn't change, waits
+    # forever: 17 of 77 greedy episodes of sweep 6 (run 20261215_212044_linux) waited >1500 steps, 12 produced
+    # nothing; training never shows it (epsilon breaks the loop). With an empty kit, spawn offers little but
+    # moveto/wait, so it would hit the from-scratch evals hardest. 0.01 = ~20 random steps per episode, 0 = greedy
+    EVAL_EPSILON: float = 0.01
+    # Starting kit per training episode (rcon_bridge.KITS, curriculum.py): "<run progress>:<kit>=<weight>,...;..."
+    # interpolated linearly between anchors. Default: full-kit heavy at the start (the skill he has), uniform from
+    # half of the run on. "0:full=1" = the old fixed kit. Greedy evals play every kit in turn.
+    KIT_SCHEDULE: str = "0:full=40,vanilla=30,materials=15,stone=10,empty=5;0.5:full=1,vanilla=1,materials=1,stone=1,empty=1"
     TARGET_UPDATE: int = 200  # gradient steps between target-net updates (also when the actors get new weights)
     MAX_REPLAY_RATIO: float = 8.0  # max trained steps per new actor step; the learner waits beyond it (0 = no cap)
     EMPTY_CACHE_EVERY: int = 100  # release PyTorch's cached-but-unused GPU memory every N updates (0 = never)

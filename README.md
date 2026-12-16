@@ -58,7 +58,8 @@ without Docker). Both use the same files, flags and mods. Each actor gets its ow
 `27015 + id` and `34197 + id`).
 
 Each episode loads a random map from `SAVES_POOL/` (50 prepared "AiPlayground" maps), resets the character with
-a small starter kit, and plays `MAX_TIMESTEPS` agent steps. With `TICKS_PER_STEP = 50`, every step is exactly
+one of five starting kits (`KITS` in `rcon_bridge/rcon_bridge.py`, from `full` = 50 drills, 50 furnaces, coal, belts
+and burner inserters down to `empty`; see *Starting kits* below), and plays `MAX_TIMESTEPS` agent steps. With `TICKS_PER_STEP = 50`, every step is exactly
 50 game ticks, so game time per step is the same on fast and slow machines. This can be adjusted up or down but with caution. Lower values mean each step gets learned on faster and batching is less effective but this will reduce speed significantly. Higher values will increase the gap between a tick ingame and the learner, learning on that data. The discount function we have accounts for this but we havent done research on what the perfect middleground is. We have decided on a default of 50 for now.
 
 ### 2. What the agent sees
@@ -88,7 +89,7 @@ pick an action **autoregressively**:
 4. **rotation** (4), conditioned on action, item and the chosen cell
 
 `ActionMasking.py` removes everything the game would reject before the network chooses: only craftable
-recipes, only items a machine accepts, only cells where the building really fits (from `/placeable`), only
+recipes (intermediates included: 9 plates + 5 stone can craft a burner drill, the game makes the gears itself), only items a machine accepts, only cells where the building really fits (from `/placeable`), only
 rotations that fit on the chosen cell, and so on. The same masks are applied to the learning targets.
 
 ### 4. Training
@@ -107,13 +108,36 @@ rotations that fit on the chosen cell, and so on. The same masks are applied to 
   to a small buffer when it is faster than the actors.
 - Weights flow back to the actors every `SYNC_INTERVAL` steps.
 
+#### Starting kits (a reverse curriculum)
+
+Run 20261215_212044 (tagged) learned burner drill → furnace automation, but with a starter kit of 50 drills,
+50 furnaces and 500 coal. To get there from an empty inventory, every training episode starts with one of five
+kits, each one step further back down the chain:
+
+| Kit | Inventory | What is left to do |
+|---|---|---|
+| `full` | 50 drills, 50 furnaces, 500 coal, 100 plates, 250 wood, 250 belts, 100 burner inserters | place, fuel, connect |
+| `vanilla` | 1 drill, 1 furnace, 8 plates, 1 wood (what a new Factorio game gives you) | find fuel, place, connect |
+| `materials` | 20 stone, 20 iron plates | craft drill + furnace, then as above |
+| `stone` | 20 stone | craft a furnace, mine ore, smelt the plates for a drill |
+| `empty` | nothing | mine stone, coal and ore by hand first |
+
+`KIT_SCHEDULE` (`curriculum.py`) sets the mix over the run's progress: by default 40/30/15/10/5 % (full → empty)
+at the start, sliding to an even split at half the run. The mix depends only on progress, never on how the agent
+is doing, so every representation variant gets the same schedule. Greedy evals play every kit in turn (actor i
+plays kit `(i + sweep) % 5`), so each sweep measures the whole staircase. The headline number is the **empty
+kit**: greedy episodes with automation, automated products, and the step of the first one.
+`learner.csv` logs each kit's share of the buffer and of the trained-on sequences.
+`RUN_TOTAL_EPISODES = 0` (run until Stop) has no progress, so the schedule stays at its first mix.
+
 ### 5. Reward
 
 The reward is defined in one place, the `REWARD` table at the top of `environment.py`, with the reasoning for
 every number next to it. The guiding rule: **pay for what the factory does, not for what it looks like.** Every
 term is tied to something the game itself reports (a machine *working*, a product *finished*, an item obtained):
 working machines per step, new records of *working* connections (log scale), first time bonuses per machine type
-and recipe, finished products valued by how far up the chain they are, small *one time* inventory milestones,
+and recipe, finished products valued by how far up the chain they are, small *one time* milestones (the first time an item is *gained* in an episode, so a kit item still pays when he
+mines or crafts more of it),
 early hand-crafting, and a tiny penalty for failed actions. The comments there also document what the agent
 exploited before (unpowered assembler spam, recipe switching, ...) and how each loophole was closed.
 
@@ -143,6 +167,7 @@ copied to another machine as a whole.
 | Path | What it is |
 |---|---|
 | `train_dqn.py` | Entry point for training: the actor loop, the learner loop, start-up |
+| `curriculum.py` | Starting kit schedule (`KIT_SCHEDULE`) for training episodes, kit rotation for evals |
 | `replay.py` | What a replay sequence looks like: sparse packing, `SequenceBuilder`, `SequenceReplay` |
 | `dqn_update.py` | One learner step: batching, LSTM unroll, masked n-step double DQN |
 | `checkpoints.py` | Autosaves and resuming |
@@ -541,6 +566,8 @@ The ones you'll touch most:
 | `MAX_REPLAY_RATIO` | max trained steps per new actor step (0 = no cap) |
 | `EVAL_EVERY_EPISODES`, `EVAL_HOLDOUT_MAPS` | greedy evaluation cadence and held-out maps |
 | `EVAL_ACTORS`, `EVAL_SWEEP_EVERY` | cluster: eval-only actors, and every how many run episodes all actors play one greedy episode |
+| `EVAL_EPSILON` | random actions in greedy evals (default 0.01, so one WAIT loop can't eat a whole eval episode) |
+| `KIT_SCHEDULE` | starting kit mix over the run's progress, e.g. `0:full=1` = always the full kit (see *Starting kits*) |
 | `AUTOSAVE_INTERVAL_SEC`, `NUM_AUTOSAVES` | how often the learner saves, and how many rolling checkpoints are kept |
 | `CLUSTER_MODE`, `RUN_TOTAL_EPISODES`, `LEARNER_ADDRESS`, `WORKER_ACTORS` | cluster mode |
 

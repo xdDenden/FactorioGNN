@@ -274,7 +274,8 @@ RESEARCH_MAP: Dict[str, int] = {
     "landfill": 26,
     "circuit-network": 27,
     "toolbelt": 28,
-    "steel-axe": 29
+    "steel-axe": 29,
+    "electric-mining-drill": 30,  # its own tech in 2.0
 }
 
 # Technology id -> the items/buildings it unlocks. Our scope (red circuits) only ever needs the first few ^^
@@ -286,16 +287,18 @@ RESEARCH_UNLOCKS: Dict[int, List[str]] = {
         "burner-inserter", "inserter",
         "small-electric-pole", "pipe", "pipe-to-ground",
         "boiler", "steam-engine", "offshore-pump",
-        "burner-mining-drill", "electric-mining-drill",
-        "stone-furnace",
-        "lab", "automation-science-pack",
+        "burner-mining-drill",  # electric-mining-drill is a tech of its own in 2.0 (id 30, not researched here)
+        "stone-furnace", "transport-belt",  # belts are enabled from the start in 2.0 (were under Logistics until
+        "lab", "automation-science-pack",   # Dec 2026, so he could never craft one: didn't matter with 250 in the kit)
         "pistol", "firearm-magazine", "light-armor",
         "repair-pack", "radar"
     ],
     # Automation
     1: ["assembling-machine-1", "long-handed-inserter"],
     # Logistics
-    2: ["transport-belt", "underground-belt", "splitter"],
+    2: ["underground-belt", "splitter"],
+    # Electric mining drill (was a base item until Dec 2026: a CRAFT the game always refused)
+    30: ["electric-mining-drill"],
     # Gun Turret
     3: ["gun-turret"],
     # Optics

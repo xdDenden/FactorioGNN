@@ -77,7 +77,10 @@ def map_items(char_info: CharInfo, bounds: Tuple[int, int, int, int]) -> Dict[st
     return {
         "x": norm_x,
         "y": norm_y,
-        "inventory": inventory_map
+        "inventory": inventory_map,
+        # Hand crafts still queued (control.lua char_info "crafting"): a drill crafted from plates + stone takes
+        # ~5 steps with its gears and furnace, and the inventory doesn't show it until it's done
+        "crafting": int(char_info.get("crafting") or 0),
     }
 
 

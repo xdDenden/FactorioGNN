@@ -94,6 +94,43 @@ RECIPES = {
     "solid-fuel": {"light-oil": 10}, # Simplified
 }
 
+# Items one craft makes when it isn't 1 (Factorio 2.0). Only matters for intermediates (can_hand_craft)
+RECIPE_YIELD = {"copper-cable": 2, "iron-stick": 2, "transport-belt": 2, "underground-belt": 2,
+                "fast-underground-belt": 2, "pipe-to-ground": 2}
+
+
+# Recipes the character can't make by hand (checked live against the character's crafting categories, Dec 2026):
+# assembler/chemical plant only, or not a recipe of that name in 2.0 (barrel, solid-fuel-from-*)
+NOT_HAND_CRAFTABLE = {"engine-unit", "sulfur", "plastic-bar", "empty-barrel", "solid-fuel"}
+
+
+def can_hand_craft(item, inventory, unlocked, count=1, _depth=0):
+    """
+    Can the character hand craft `count` x `item` from this inventory, crafting missing intermediates on the way?
+    That's what /craft does (LuaControl.begin_crafting queues the gears and the furnace for a burner drill by
+    itself, checked live: 9 plates + 5 stone -> a drill after ~5 steps), so the mask has to allow the same.
+    Before Dec 2026 the mask wanted the direct ingredients, i.e. 3 gears + a furnace + 3 plates in the inventory at
+    once, which an agent starting from nothing has to line up first. `inventory` is consumed (pass a copy).
+    """
+    if item in NOT_HAND_CRAFTABLE:
+        return False
+    recipe = RECIPES.get(item)
+    if recipe is None or item not in unlocked or _depth > 4:
+        return False
+    for ing, qty in recipe.items():
+        need = qty * count
+        have = inventory.get(ing, 0)
+        use = min(have, need)
+        inventory[ing] = have - use
+        short = need - use
+        if short > 0:
+            crafts = -(-short // RECIPE_YIELD.get(ing, 1))  # ceil
+            if not can_hand_craft(ing, inventory, unlocked, crafts, _depth + 1):
+                return False
+            inventory[ing] = inventory.get(ing, 0) + crafts * RECIPE_YIELD.get(ing, 1) - short  # leftovers
+    return True
+
+
 # Entities that accept a recipe via /c_recipe (control.lua filters type = "assembling-machine")
 RECIPE_MACHINES = {"assembling-machine-1", "assembling-machine-2"}
 
@@ -321,12 +358,12 @@ def get_action_masks(
     # MINE takes no item: force "none" so a random item never leaks into the item embedding / buffer
     item_mask[MINE, 0] = 1.0
 
-    # CRAFT: every unlocked recipe whose ingredients are in the inventory (no target cell)
+    # CRAFT: every unlocked recipe the inventory can make, intermediates included (can_hand_craft; no target cell)
     can_craft_any = False
     for item_name, recipe_data in RECIPES.items():
         if item_name not in unlocked_set:
             continue
-        if all(inventory.get(ing, 0) >= qty for ing, qty in recipe_data.items()):
+        if can_hand_craft(item_name, dict(inventory), unlocked_set):
             item_id = ITEM_MAP.get(item_name, 0)
             if item_id > 0:
                 item_mask[CRAFT, item_id] = 1.0
