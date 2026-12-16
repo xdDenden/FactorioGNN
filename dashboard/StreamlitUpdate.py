@@ -516,6 +516,9 @@ with main_tabs[1]:
             prio_beta = st.number_input("PRIORITY_BETA", min_value=0.0, max_value=1.0, value=float(cfg.PRIORITY_BETA),
                                         step=0.1, format="%.2f",
                                         help="How much the importance weights correct for the prioritized sampling.")
+            prio_per_kit = st.checkbox("PRIORITY_PER_KIT", value=bool(getattr(cfg, "PRIORITY_PER_KIT", True)),
+                                       help="Priorities only compete within a kit and every kit gets its buffer share "
+                                            "of each batch. Off = one pool, where the full kit's bigger rewards win.")
             replay_cap = st.number_input("MAX_REPLAY_RATIO", min_value=0.0, value=float(cfg.MAX_REPLAY_RATIO), step=1.0,
                                          help="Max trained steps per new actor step. The learner waits for actor data "
                                               "beyond it, so updates/s follows the actors. 0 = no cap.")
@@ -580,6 +583,7 @@ with main_tabs[1]:
             cfg.MAX_REPLAY_RATIO = float(replay_cap)
             cfg.PRIORITY_ALPHA = float(prio_alpha)
             cfg.PRIORITY_BETA = float(prio_beta)
+            cfg.PRIORITY_PER_KIT = bool(prio_per_kit)
             cfg.EVAL_EVERY_EPISODES = int(eval_every)
             cfg.EVAL_HOLDOUT_MAPS = int(eval_holdout)
             cfg.EVAL_ACTORS = int(eval_actors)

@@ -93,7 +93,9 @@ def _save_buffer(memory, base_path):
         if part:
             torch.save(part, os.path.join(tmp, f"part_{n // BUFFER_PART_SEQS:05d}.pth"))
             n += len(part)
-        torch.save(torch.from_numpy(np.asarray(prios, dtype=np.float64)), os.path.join(tmp, "priorities.pth"))
+        # NaN = never trained on yet (items() gives None), so it loads as a new sequence again
+        torch.save(torch.from_numpy(np.asarray([np.nan if p is None else p for p in prios], dtype=np.float64)),
+                   os.path.join(tmp, "priorities.pth"))
         with open(os.path.join(tmp, "complete"), "w") as f:  # load_checkpoint ignores a folder without this
             f.write(str(n))
         # Swap: two renames, the old buffer is only deleted once the new one is in place
@@ -233,7 +235,7 @@ def load_checkpoint(base_path, policy_net, target_net, optimizer, memory):
             # Oldest first, so a buffer bigger than the replay keeps its newest sequences (as the deque did)
             for seq, prio in zip(old_buf, prios):
                 if isinstance(seq, dict) and seq.get("v") == SEQ_FORMAT_VERSION:
-                    memory.push(seq, prio)
+                    memory.push(seq, None if prio is None or prio != prio else prio)  # NaN: not trained on yet
             if len(memory) < min(len(old_buf), memory.capacity):
                 print(f"Dropped {min(len(old_buf), memory.capacity) - len(memory)} replay entries in an old format.")
             print(f"Successfully loaded checkpoint: {path}")

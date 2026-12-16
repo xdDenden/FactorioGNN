@@ -487,12 +487,16 @@ local insert_exclude = {
 }
 
 
--- Pick the building on a tile, skipping ore, trees, rocks, items on the ground and characters
-local NON_MACHINE_TYPES = {["resource"]=true, ["tree"]=true, ["simple-entity"]=true,
+-- Pick HIS building on a tile, skipping ore, trees, rocks, stumps, items on the ground and characters.
+-- Only force "AI" counts: everything he builds is his, the map's own stuff is neutral. Before Dec 2026 a tree stump
+-- (type "corpse", left behind when he chops a tree) on the same tile as a furnace could win, and /take or
+-- /insert_into hit the stump instead. Nothing changes after such a failure, so a greedy policy sent the same action
+-- again: 1056 failed takes ("No items found in tree-stump") in one eval of run 20261216_024615_linux >_<
+local NON_MACHINE_TYPES = {["resource"]=true, ["tree"]=true, ["simple-entity"]=true, ["corpse"]=true,
                            ["item-entity"]=true, ["character"]=true, ["character-corpse"]=true}
 local function pick_machine(entities)
     for _, e in pairs(entities) do
-        if e.valid and not NON_MACHINE_TYPES[e.type] then return e end
+        if e.valid and not NON_MACHINE_TYPES[e.type] and e.force and e.force.name == "AI" then return e end
     end
     return nil
 end
@@ -715,9 +719,12 @@ commands.add_command("mine", "", function(event)
         end
         if entity then break end
     end
+    -- Anything else on the tile, but never one of his buildings: picking those up is /deconstruct's job (Dec 2026),
+    -- so a MINE stays a MINE and the two show up apart in the action stats
     if not entity then
         for _, e in pairs(candidates) do
-            if e.valid and e.type ~= "character" and e.type ~= "character-corpse" then entity = e break end
+            if e.valid and e.type ~= "character" and e.type ~= "character-corpse"
+                    and not (e.force and e.force.name == "AI") then entity = e break end
         end
     end
 
@@ -1232,6 +1239,46 @@ commands.add_command("c_recipe", "Set recipe in machine: /c_recipe <x> <y> <reci
         rcon.print("OK: Recipe " .. recipe_name .. " set in " .. machine.name .. " at (" .. x .. ", " .. y .. ")")
     else
         rcon.print("ERROR: Recipe '" .. recipe_name .. "' is incompatible with " .. machine.name)
+    end
+end)
+
+-- Pick one of his buildings back up: /deconstruct x y
+-- Like a player mining a building: the building and whatever is inside it (fuel, ore, plates) go into his
+-- inventory, and what doesn't fit is dropped next to him (mine_entity with force = true). Only his own buildings
+-- (pick_machine), never ore, trees or the map's stuff: that's still /mine. Before Dec 2026 nothing he placed could
+-- ever be moved again, so one drill put down facing nowhere was a lost episode with the vanilla kit.
+commands.add_command("deconstruct", "Pick up the AI's building on a tile: /deconstruct <x> <y>", function(event)
+    local params = {}
+    for word in (event.parameter or ""):gmatch("%S+") do
+        table.insert(params, tonumber(word))
+    end
+    local x, y = params[1], params[2]
+    if not x or not y then
+        rcon.print("ERROR: Invalid syntax. Use: /deconstruct <x> <y>")
+        return
+    end
+
+    local surface = game.surfaces[1]
+    local character = surface.find_entities_filtered{name = "character", force = "AI"}[1]
+    if not character then
+        rcon.print("ERROR: No AI character found")
+        return
+    end
+
+    local machine = pick_machine(surface.find_entities_filtered{area = {{x, y}, {x + 1, y + 1}}, force = "AI"})
+    if not machine then
+        rcon.print("ERROR: No building of his at (" .. x .. ", " .. y .. ")")
+        return
+    end
+
+    -- Its position as /scan_entities reports it, so the env can forget that this machine ever worked
+    local name, px, py = machine.name, machine.position.x, machine.position.y
+    local ok, mined = pcall(function() return character.mine_entity(machine, true) end)
+    if ok and mined then
+        rcon.print("OK: picked up " .. name .. " at " .. px .. " " .. py)
+    else
+        rcon.print("ERROR: Could not pick up " .. name .. " at (" .. x .. ", " .. y .. ")"
+            .. (ok and "" or (": " .. tostring(mined))))
     end
 end)
 

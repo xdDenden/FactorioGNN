@@ -7,7 +7,7 @@ Id tables shared by everything: Python, the network and the Lua mod all have to 
     RECIPE_MAP         recipe name -> one-hot index
     ITEM_MAP           item name -> id. Also the id the RCON commands use (/give, /craft, /build, ...), so it
                        must match item_list in rcon_bridge/control.lua (ids 0..50 do, see the note at "pump")
-    ACTION_MAP         the 8 actions of the action head
+    ACTION_MAP         the 9 actions of the action head
     RESEARCH_*         what each technology unlocks (for the craft masks)
 
 Index 0 of STATUS/MINING_TARGET/RECIPE doubles as "not reported / none / unknown". FactorioHGNN puts nodes
@@ -230,12 +230,17 @@ ACTION_MAP = {
     "change_recipe": 6,
     # Explicit no-op: lets game time pass without touching anything. Always legal, zero reward.
     # (Without it the only always-safe action was moveto, so the agent learned to keep walking.)
-    "wait": 7
+    "wait": 7,
+    # Picks one of his own buildings back up, contents and all (Dec 2026). Until then nothing he built could ever
+    # be moved: in run 20261216_024615_linux the vanilla kit's only drill got placed with nothing in front of it,
+    # worked 9 steps and stood blocked for the rest of the episode. Appended last so the old ids stay the same
+    "deconstruct": 8,
 }
 
 # Action ids by name, so code reads `if act == BUILD` instead of `if act == 3`
-MOVETO, MINE, CRAFT, BUILD, INSERT_INTO, TAKE, CHANGE_RECIPE, WAIT = (
-    ACTION_MAP[a] for a in ("moveto", "mine", "craft", "build", "insert_into", "take", "change_recipe", "wait"))
+MOVETO, MINE, CRAFT, BUILD, INSERT_INTO, TAKE, CHANGE_RECIPE, WAIT, DECONSTRUCT = (
+    ACTION_MAP[a] for a in ("moveto", "mine", "craft", "build", "insert_into", "take", "change_recipe", "wait",
+                            "deconstruct"))
 
 # Which Q-heads an action uses: the item head only for actions that take an item, the rotation head only for
 # build, the map head for everything with a target cell (craft and wait have none)

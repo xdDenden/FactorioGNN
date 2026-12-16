@@ -1,7 +1,8 @@
 """
 The last step from the network's choice to the game: one (action, item, rotation, x, y) -> one RCON command.
 """
-from mappings import (ID_TO_ACTION, ID_TO_ITEM, MOVETO, MINE, CRAFT, BUILD, INSERT_INTO, TAKE, CHANGE_RECIPE)
+from mappings import (ID_TO_ACTION, ID_TO_ITEM, MOVETO, MINE, CRAFT, BUILD, INSERT_INTO, TAKE, CHANGE_RECIPE,
+                      DECONSTRUCT)
 
 
 def generate_jimbo_thought(action_idx, item_idx, rotation_idx):
@@ -35,9 +36,13 @@ def translateGNNtoFactorio(x, y, action, item, rotation, receiver, verbose) -> s
             reply = receiver.take(x, y)
         elif action == CHANGE_RECIPE:
             reply = receiver.change_recipe(x, y, item) if item else "ERROR: no recipe specified"
+        elif action == DECONSTRUCT:
+            reply = receiver.deconstruct(x, y)
 
         if reply and "ERROR" in reply:
             full_log += f" [FAILED: {reply.strip()}]"
+        elif action == DECONSTRUCT and reply:
+            full_log += f" [{reply.strip()}]"  # what got picked up (the env counts it per building)
 
     except Exception as e:
         full_log += f" [FAILED: {e}]"

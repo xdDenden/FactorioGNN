@@ -34,15 +34,16 @@ MAX_POINTS = 1500  # per line, keeps the browser responsive on long runs
 MAX_RUNS = 4
 MAX_PANELS = 12
 
-# Categorical palette in fixed order (colour-blind validated as a sequence), selected per theme
+# Categorical palette in fixed order (colour-blind validated as a sequence), selected per theme. The 9th (neutral
+# grey, Dec 2026) is there for the 9th action, deconstruct: the action mix stacks one colour per action
 PALETTE = {
-    "light": ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"],
-    "dark": ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#0ca30c", "#9085e9", "#e66767"],
+    "light": ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948", "#7a7a7a"],
+    "dark": ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#0ca30c", "#9085e9", "#e66767", "#a3a3a3"],
 }
 SURFACE = {"light": "#ffffff", "dark": "#0e1117"}
 GRID = {"light": "rgba(0,0,0,0.08)", "dark": "rgba(255,255,255,0.10)"}
 
-ACTIONS = ["moveto", "mine", "craft", "build", "insert_into", "take", "change_recipe", "wait"]
+ACTIONS = ["moveto", "mine", "craft", "build", "insert_into", "take", "change_recipe", "wait", "deconstruct"]
 
 # column -> (label, plotly tick format)
 LABELS = {
@@ -103,9 +104,11 @@ PRESETS = {
     "Actions": [f"share_{a}" for a in ACTIONS],
     # moveto can fail since the pathfinding walk (no_path / stuck), before Dec 2026 it never reported anything
     "Failures": ["failed_action_rate"] + [f"fail_rate_{a}" for a in ACTIONS if a != "wait"],
-    "Rewards": ["episode_reward", "reward_core", "reward_failed_action", "reward_idle_wait", "reward_crafting_reward",
-                "reward_milestone_reward", "reward_production_reward", "reward_edge_record", "reward_working_reward",
-                "reward_first_reward", "reward_edge_shaping", "reward_working_shaping"],
+    # (the shaping of runs before 1 Dec, reward_edge_shaping / reward_working_shaping, can still be picked by hand;
+    # reward_deconstruct too, its count is in the Actions preset)
+    "Rewards": ["episode_reward", "reward_core", "reward_failed_action", "reward_idle_wait", "reward_surplus_mine",
+                "reward_crafting_reward", "reward_milestone_reward", "reward_production_reward", "reward_edge_record",
+                "reward_working_reward", "reward_first_reward", "reward_chain_bonus"],
     # Presets hold at most MAX_PANELS metrics (the multiselect raises past that), so health is split in two
     "Health": ["utd_ratio", "learner_update_ms", "learner_update_share", "learner_unpack_share",
                "learner_receive_share", "learner_waiting_share", "pod_cpu_throttled_share", "pod_mem_gib"],
@@ -125,7 +128,8 @@ PRESETS = {
 # what is left is failures, crafting, milestones and production.
 SHAPING = ["reward_edge_shaping", "reward_working_shaping",                          # runs up to 1 Dec
            "reward_edge_record", "reward_working_reward", "reward_first_reward",     # current reward
-           "reward_idle_wait"]                                                       # from mid Dec 2026
+           "reward_idle_wait",                                                       # from mid Dec 2026
+           "reward_surplus_mine", "reward_deconstruct", "reward_chain_bonus"]        # from 16 Dec 2026
 KPIS = [("reward_core", "normal"), ("automated_machines_mean", "normal"), ("working_edges_final", "normal"),
         ("production_weighted", "normal"), ("products_per_machine", "normal"), ("failed_action_rate", "inverse")]
 # Failure rates are pooled (all failures / all attempts): {rate column: attempts column}
@@ -141,7 +145,11 @@ HELP = {"reward_core": "Failures, crafting, milestones and production only, so r
         "replay_sampled_reward": "Prioritized replay: what a sequence the learner trains on paid. Above the "
                                  "buffer's average = the surprising (often good) sequences get replayed more.",
         "reward_idle_wait": "Cost of WAITs while nothing was running (no paid machine working, not walking, no "
-                            "hand craft queued). Should go towards 0; from mid Dec 2026, older runs show –."}
+                            "hand craft queued). Should go towards 0; from mid Dec 2026, older runs show –.",
+        "reward_surplus_mine": "Cost of MINEs of something jimbo already had a stack (50) of. Should go towards 0: "
+                               "mining what he then uses is free. From 16 Dec 2026, older runs show –.",
+        "reward_chain_bonus": "Once per episode: 2 for the first burner drill he crafts, 3 for the first automated "
+                              "product. From 16 Dec 2026, older runs show –."}
 # learner.csv column -> episode column. Each episode gets the learner's values from when it finished.
 LEARNER_COLUMNS = {"utd_ratio": "utd_ratio", "update_ms": "learner_update_ms", "waiting_share": "learner_waiting_share",
                    "update_share": "learner_update_share", "receive_share": "learner_receive_share",
@@ -154,7 +162,7 @@ LEARNER_COLUMNS = {"utd_ratio": "utd_ratio", "update_ms": "learner_update_ms", "
                                                   "sample_age_min", "buffer_span_min")},
                    "loss_mean": "learner_loss",
                    # kit curriculum (Dec 2026): each kit's share of the buffer and of what the learner trained on
-                   **{f"{w}_share_{k}": f"{w}_share_{k}" for w in ("sampled", "buffer")
+                   **{f"{w}_{k}": f"{w}_{k}" for w in ("sampled_share", "buffer_share", "priority_mean")
                       for k in ("empty", "stone", "materials", "vanilla", "full")}}
 NOT_METRICS = {"actor_id", "episode", "total_actor_steps", "global_steps", "run_id", "kit_level"}
 # Starting kits (rcon_bridge.KITS), deepest first. Runs before Dec 16 2026 have no kit column: always the full kit
@@ -171,7 +179,8 @@ def label(col):
                          ("crafts_", "Crafted"), ("first_gain_step_", "First gained at step"),
                          ("auto_products_", "Automated products"), ("builds_", "Built"),
                          ("inserts_", "Inserted"), ("greedy_actions_", "Greedy choices"),
-                         ("sampled_share_", "Trained-on share, kit"), ("buffer_share_", "Buffer share, kit")):
+                         ("sampled_share_", "Trained-on share, kit"), ("buffer_share_", "Buffer share, kit"),
+                         ("priority_mean_", "Mean replay priority, kit"), ("deconstructs_", "Picked up")):
         if col.startswith(prefix):
             return f"{text}: {col[len(prefix):].replace('_', ' ')}"
     return col.replace("_", " ").capitalize()

@@ -49,6 +49,10 @@ class Config:
     PER_ACTOR_EPSILON: bool = True
     EPSILON_BASE: float = 0.4
     EPSILON_ALPHA: float = 7.0
+    # How likely a RANDOM step picks DECONSTRUCT next to any other legal action (1 = like all others). Drawn evenly,
+    # a fully random actor picked up 74% of what it had just built (2-actor smoke run, Dec 2026), so the lucky
+    # drill -> furnace setups that exploration stumbles into got torn down again. Greedy steps aren't affected
+    EXPLORE_DECONSTRUCT_WEIGHT: float = 0.2
 
     # Sequence replay (R2D2-style): the LSTM is trained through time instead of one step from a stored state
     SEQ_LEN: int = 20  # trained steps per stored sequence
@@ -58,6 +62,9 @@ class Config:
     PRIORITY_ALPHA: float = 0.9  # how much the priority counts: 0 = uniform replay, 1 = fully by priority
     PRIORITY_BETA: float = 0.6  # importance-weight correction of the bias that comes with it (0 = none, 1 = full)
     PRIORITY_ETA: float = 0.9  # a sequence's priority: ETA * max + (1 - ETA) * mean of its TD errors
+    # Priorities only compete within a kit, every kit gets its buffer share of each batch (rewards and so TD errors
+    # aren't comparable between kits: the full kit took 52% of the samples with 19% of the buffer, replay.py)
+    PRIORITY_PER_KIT: bool = True
 
     # Greedy evaluation (a clean learning curve without exploration noise), always on the held-out maps.
     # Run 20261214_234326_linux had 4 eval episodes in total: 0 of 4 is still compatible with a true success rate

@@ -45,7 +45,7 @@ def synthetic_seqs(count, nodes, edges, cfg, rng):
             H[torch.arange(n), torch.randint(0, e, (n,))] = True            # grid cell
             for _ in range(3):
                 H[torch.randint(0, n, (n,)), torch.randint(0, e, (n,))] = True  # functional edges
-            am = np.ones(8, bool); im = rng.random((8, N_ITEMS)) < 0.3; sm = rng.random((8, 289)) < 0.5
+            am = np.ones(R._N_ACT, bool); im = rng.random((R._N_ACT, N_ITEMS)) < 0.3; sm = rng.random((R._N_ACT, 289)) < 0.5
             isp = {(3, int(i)): rng.random(289) < 0.2 for i in rng.choice(N_ITEMS, 12, replace=False)}
             isp.update({(4, int(i)): rng.random(289) < 0.05 for i in rng.choice(N_ITEMS, 8, replace=False)})
             irot = {int(i): rng.random((4, 289)) < 0.2 for i in list(k[1] for k in isp if k[0] == 3)[:4]}
@@ -54,7 +54,7 @@ def synthetic_seqs(count, nodes, edges, cfg, rng):
             st_masks.append(R.pack_masks((am, im, sm, isp, irot)))
         acts = []
         for _ in range(L):
-            a = int(rng.integers(0, 8))
+            a = int(rng.integers(0, R._N_ACT))
             acts.append((a, int(rng.integers(0, N_ITEMS)), int(rng.integers(0, 4)), int(rng.integers(0, 289))))
         out.append({"v": R.SEQ_FORMAT_VERSION, "nodes": st_nodes, "H": st_H, "masks": st_masks,
                     "actions": torch.tensor(acts), "rewards": torch.rand(L) * 0.1,

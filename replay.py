@@ -26,7 +26,9 @@ from mappings import ACTION_MAP, ITEM_MAP, GRID_CELLS
 # 3: rotation masks + new reward
 # 7: kit curriculum (Dec 2026): milestones on gain, fuel isn't feeding, craft masks with intermediates, belts craftable,
 #    player slot 3 = crafting queue; sequences may carry "kit". Older buffers paid other rewards, so they're dropped
-SEQ_FORMAT_VERSION = 7
+# 8: DECONSTRUCT (9 actions, so the packed masks got longer), surplus_mine / deconstruct costs, chain bonuses,
+#    no craft reward for power items
+SEQ_FORMAT_VERSION = 8
 
 
 # ---------------------------------------------------------------- sparse tensors
@@ -87,7 +89,7 @@ def pack_H(H):
 # ---------------------------------------------------------------- masks
 # pack_masks turns get_action_masks' output into ONE uint8 array per state (it used to be ~15 numpy arrays and two
 # dicts: 6 KB of a 9.5 KB state, 65% of the replay). Fixed part first, so a batch's can be unpacked in one go:
-#   [actions: 1 byte][items: N_ACT x 7 bytes][cells per action: N_ACT x 37 bytes]
+#   [actions: ceil(N_ACT / 8) bytes, 2 since DECONSTRUCT][items: N_ACT x 7 bytes][cells per action: N_ACT x 37 bytes]
 # then the variable part:
 #   [K][Rr][K x (action, item)][Rr x item][K x 37 bytes: cells of that (action, item)][Rr x 4 x 37: rotations]
 # Every row of bits is packed on its own (np.packbits, 289 cells -> 37 bytes), so packed_rotations still works.
@@ -169,46 +171,72 @@ class SequenceReplay:
 
     PRIORITIZED (R2D2 / Ape-X): a sequence is sampled with probability priority ** alpha, where its priority is
     eta * max|TD error| + (1 - eta) * mean|TD error| over its trained steps (dqn_update returns them after
-    every update). New sequences get the highest priority in the buffer right now, so each one is trained on
-soon (the highest EVER seen would let one early outlier put every later sequence above everything else).
-    The bias that comes with it is corrected by importance weights (N * P(i)) ** -beta, scaled to max 1.
-    alpha = 0 is the old uniform replay (all weights 1).
+    every update). The bias that comes with it is corrected by importance weights (N * P(i)) ** -beta, scaled to
+    max 1. alpha = 0 is the old uniform replay (all weights 1).
     Why: run 20261214_184036_linux had 22 automated episodes in 1380. A furnace fed by a drill pays ~40 per
     episode against ~6 for the rest, but uniform sampling replayed those sequences as often as any idle walk.
     What gets a high priority is what the net predicted badly: a first working machine, a new edge record, a
     sudden stream of production. Not "anything with a big reward": once the net predicts it, it's ordinary.
 
-    Storage is a ring (the oldest sequence is overwritten, like the deque before) plus a sum tree over the
-    priorities, so sampling and updating are O(log N).
+    PER KIT (stratify, Dec 2026): TD errors come in reward units, and those aren't comparable between kits. In run
+    20261216_024615_linux the full kit earned 0.13 reward per step, the others 0.0005-0.0025, so its TD errors and
+    priorities were bigger across the board: it got 52% of the samples with 19% of the buffer (and the share kept
+    growing), every other kit ~0.6x its share. Since then each kit (the sequence's "kit" level) has its own sum
+    tree: a batch is split over the kits by their share of the buffer (what uniform replay would do), and only
+    WITHIN a kit the priorities decide. So a surprise counts against the same kit's sequences, never against
+    another kit's reward scale. P(i) = (n_kit / N) * p_i ** alpha / sum over the kit, which is what the importance
+    weights correct. Sequences without a kit are one more group of their own.
+
+    NEW sequences get the highest priority among the sequences of their kit that have been TRAINED on, so each
+    one comes up soon. Until Dec 2026 it was the highest in the whole buffer, newcomers included: one that hadn't
+    been sampled yet always held that max and handed it on to the next one, so it never went down (run
+    20261216_024615_linux: priority_max rose to 30.65 and never dropped in 774 learner.csv rows, against a p99
+    of ~5), i.e. it was the all-time max after all. A kit with nothing trained yet starts at 1.0.
+
+    Storage is a ring (the oldest sequence is overwritten, like the deque before) plus a sum tree per kit over
+    the priorities, so sampling and updating are O(log N).
     """
-    def __init__(self, capacity_seqs, alpha=0.0, beta=0.0, eta=0.9):
+    def __init__(self, capacity_seqs, alpha=0.0, beta=0.0, eta=0.9, stratify=True):
         self.capacity = max(1, int(capacity_seqs))
         self.alpha, self.beta, self.eta = float(alpha), float(beta), float(eta)
+        self.stratify = bool(stratify)
         self.data = [None] * self.capacity
         self.priorities = np.zeros(self.capacity, dtype=np.float64)   # raw priorities (before ** alpha)
+        self.trained = np.zeros(self.capacity, dtype=np.bool_)        # sampled at least once (or loaded with one)
         self.reward_sums = np.zeros(self.capacity, dtype=np.float64)  # telemetry: what a sequence paid
-        self.kits = np.full(self.capacity, -1, dtype=np.int8)         # telemetry: its kit level (-1 = unknown)
+        self.kits = np.full(self.capacity, -1, dtype=np.int8)         # its kit level (-1 = unknown)
         self._leaves = 1
         while self._leaves < self.capacity:
             self._leaves *= 2
-        self._tree = np.zeros(2 * self._leaves, dtype=np.float64)    # node i = tree[2i] + tree[2i+1], root 1
+        self._trees = {}     # group -> sum tree [2 * leaves]: node i = tree[2i] + tree[2i+1], root 1
+        self._group_n = {}   # group -> sequences of it in the buffer
         self.next = 0   # where the next sequence goes
         self.size = 0
 
-    # -------------------------------------------------- sum tree
-    def _set(self, i, p):
+    # -------------------------------------------------- sum trees, one per group
+    def _group(self, i):
+        """Which tree slot i belongs to: its kit, or one tree for everything when not stratified."""
+        return int(self.kits[i]) if self.stratify else 0
+
+    def _tree(self, g):
+        if g not in self._trees:
+            self._trees[g] = np.zeros(2 * self._leaves, dtype=np.float64)
+        return self._trees[g]
+
+    def _set(self, g, i, p):
+        tree = self._tree(g)
         j = i + self._leaves
-        self._tree[j] = p
+        tree[j] = p
         j //= 2
         while j:
-            self._tree[j] = self._tree[2 * j] + self._tree[2 * j + 1]
+            tree[j] = tree[2 * j] + tree[2 * j + 1]
             j //= 2
 
-    def _find(self, u):
+    def _find(self, tree, u):
         """The leaf whose cumulative range holds u (0 <= u < total)."""
         j = 1
         while j < self._leaves:
-            left = self._tree[2 * j]
+            left = tree[2 * j]
             if u < left:
                 j = 2 * j
             else:
@@ -218,50 +246,86 @@ soon (the highest EVER seen would let one early outlier put every later sequence
 
     # -------------------------------------------------- the replay
     def push(self, seq, priority=None):
+        """priority=None: a new sequence (see NEW above). A given one (a loaded buffer) counts as trained on."""
         i = self.next
+        if i < self.size:  # overwriting the oldest: take it out of its kit's tree (and out of the max below)
+            g_old = self._group(i)
+            self._set(g_old, i, 0.0)
+            self._group_n[g_old] -= 1
+            self.trained[i] = False
+        self.kits[i] = int(seq.get("kit", -1))
+        g = self._group(i)
+        trained = priority is not None
         if priority is None:
-            priority = self.priorities[:self.size].max() if self.size else 1.0
+            n = self.size
+            known = self.priorities[:n][self.trained[:n] & ((self.kits[:n] == self.kits[i]) if self.stratify else True)]
+            priority = known.max() if known.size else 1.0
         p = max(float(priority), 1e-6)
         self.data[i] = seq
         self.priorities[i] = p
+        self.trained[i] = trained
         self.reward_sums[i] = float(seq["rewards"].sum()) if "rewards" in seq else 0.0
-        self.kits[i] = int(seq.get("kit", -1))
-        self._set(i, p ** self.alpha)
+        self._set(g, i, p ** self.alpha)
+        self._group_n[g] = self._group_n.get(g, 0) + 1
         self.next = (i + 1) % self.capacity
         self.size = min(self.size + 1, self.capacity)
 
     def sample(self, k):
         """(indices, sequences, importance weights [k] float32). The same sequence can come up twice."""
-        if self.alpha == 0.0:
+        if self.alpha == 0.0:  # uniform: per kit by buffer share would be the same thing
             idx = random.sample(range(self.size), k)
             return idx, [self.data[i] for i in idx], np.ones(k, dtype=np.float32)
-        total = self._tree[1]
-        seg = total / k
-        idx = []
-        for j in range(k):  # stratified: one draw per slice of the total, so a batch is spread over the buffer
-            i = self._find(random.uniform(j * seg, (j + 1) * seg))
-            if i >= self.size or self._tree[i + self._leaves] <= 0.0:  # float rounding ran off the end
-                i = random.randrange(self.size)
-            idx.append(i)
-        probs = self._tree[np.asarray(idx) + self._leaves] / total
-        w = (self.size * probs) ** -self.beta
+        groups = [g for g, n in self._group_n.items() if n > 0]
+        counts = np.array([self._group_n[g] for g in groups], dtype=np.float64)
+        bounds = np.cumsum(counts) / counts.sum()
+        # How many of the k each kit gets: stratified over the buffer shares, so a kit with 20% of the buffer gets
+        # ~20% of every batch (not just on average)
+        picks = np.minimum(np.searchsorted(bounds, (np.arange(k) + np.random.random(k)) / k, side="right"),
+                           len(groups) - 1)
+        idx, scaled = [], []
+        for gi, m in zip(*np.unique(picks, return_counts=True)):
+            g = groups[gi]
+            tree = self._trees[g]
+            total = tree[1]
+            seg = total / m
+            for j in range(m):  # stratified within the kit too: one draw per slice of its total
+                i = self._find(tree, random.uniform(j * seg, (j + 1) * seg)) if total > 0 else -1
+                if not (0 <= i < self.size) or tree[i + self._leaves] <= 0.0:  # float rounding ran off the end
+                    i = random.randrange(self.size)
+                g_i = self._group(i)
+                t_i = self._trees[g_i]
+                idx.append(i)
+                # N * P(i) = N * (n_kit / N) * p_i^alpha / total_kit
+                scaled.append(self._group_n[g_i] * t_i[i + self._leaves] / t_i[1])
+        w = np.asarray(scaled) ** -self.beta
         return idx, [self.data[i] for i in idx], (w / w.max()).astype(np.float32)
 
     def update_priorities(self, idx, priorities):
         for i, p in zip(idx, priorities):
             p = max(float(p), 1e-6)
             self.priorities[i] = p
-            self._set(i, p ** self.alpha)
+            self.trained[i] = True
+            self._set(self._group(i), i, p ** self.alpha)
+
+    def kit_priority_means(self):
+        """{kit level: mean raw priority of its trained-on sequences} (learner.csv: how far apart the kits are)."""
+        n = self.size
+        kits, pr, tr = self.kits[:n], self.priorities[:n], self.trained[:n]
+        return {int(g): float(pr[(kits == g) & tr].mean()) for g in np.unique(kits[tr])}
 
     def items(self):
-        """(sequence, priority) pairs, oldest first (the order push() would restore them in)."""
+        """
+        (sequence, priority) pairs, oldest first (the order push() would restore them in). Priority None = never
+        trained on yet: push(seq, None) then treats it as new again, instead of a loaded buffer counting the max
+        it inherited as a trained priority (and handing that on to every newcomer after a restart).
+        """
         start = (self.next - self.size) % self.capacity
         for k in range(self.size):
             i = (start + k) % self.capacity
-            yield self.data[i], self.priorities[i]
+            yield self.data[i], (self.priorities[i] if self.trained[i] else None)
 
     def clear(self):
-        self.__init__(self.capacity, self.alpha, self.beta, self.eta)
+        self.__init__(self.capacity, self.alpha, self.beta, self.eta, self.stratify)
 
     def __len__(self):
         return self.size
@@ -280,7 +344,7 @@ class SequenceBuilder:
     """
     def __init__(self, burn_in, seq_len, n_step, kit=None):
         self.B, self.L, self.n = int(burn_in), int(seq_len), int(n_step)
-        self.kit = kit    # the episode's starting kit level (rcon_bridge.KIT_LEVEL), learner telemetry only
+        self.kit = kit    # the episode's starting kit level (rcon_bridge.KIT_LEVEL): its PER group + learner telemetry
         self.states = []  # per state: nodes, H, masks, h, c (LSTM state BEFORE this state), action, reward
         self.base = 0     # episode index of self.states[0]
         self.k = 0        # next window to emit
@@ -325,7 +389,8 @@ class SequenceBuilder:
             "c0": sl[0]["c"],
             "burn_in": win_start - start,
             "train_len": win_end - win_start,
-            # optional (older sequences don't have it): the episode's kit level, for learner.csv's per-kit shares
+            # optional (older sequences don't have it): the episode's kit level. Picks the sequence's PER group
+            # (SequenceReplay, PRIORITY_PER_KIT) and learner.csv's per-kit shares
             **({"kit": int(self.kit)} if self.kit is not None else {}),
         }
 

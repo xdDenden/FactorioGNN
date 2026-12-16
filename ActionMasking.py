@@ -18,7 +18,7 @@ import numpy as np
 
 from OrePatchDetector import OrePatchDetector
 from mappings import (ITEM_MAP, ACTION_MAP, MACHINE_NAME_MAP, INSERT_MAP, GRID,
-                      MOVETO, MINE, CRAFT, BUILD, INSERT_INTO, TAKE, CHANGE_RECIPE, WAIT)
+                      MOVETO, MINE, CRAFT, BUILD, INSERT_INTO, TAKE, CHANGE_RECIPE, WAIT, DECONSTRUCT)
 
 # Recipes the player can hand craft (ingredients per ONE craft), plus the assembler-only ones at the bottom
 
@@ -472,6 +472,14 @@ def get_action_masks(
         spatial_mask[TAKE, :] = take_cells.astype(np.float32)
     # TAKE takes no item: force "none"
     item_mask[TAKE, 0] = 1.0
+
+    # DECONSTRUCT: any building in view, the same cells BUILD treats as taken. They're all his: our maps start with
+    # nothing built (/deconstruct itself only ever takes force "AI" ones). No item: it picks up whatever stands
+    # there, contents included
+    if entity_grid.any():
+        action_mask[DECONSTRUCT] = 1.0
+        spatial_mask[DECONSTRUCT, :] = entity_grid.flatten().astype(np.float32)
+    item_mask[DECONSTRUCT, 0] = 1.0
 
     # CHANGE_RECIPE: on powered assemblers only (furnaces/drills/boilers have no recipe you can set), and never to
     # the recipe the machine already runs. Without the power check this was the free filler action: no assembler

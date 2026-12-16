@@ -4,7 +4,7 @@ Jimbo's network, and how a factory becomes its input.
     entities --preprocess_features_for_gnn--> node features [N, FEATURE_DIM]
     entities --create_*_hypergraph-->          incidence matrices [N, hyperedges] (grid + functional, stacked)
     FactorioHGNN: 2 hypergraph convolutions -> attention pooling -> LSTM cell -> four Q-heads, one after another:
-        action (8) -> item (52, conditioned on the action) -> cell (289, per cell: see FactorioHGNN.get_map_q)
+        action (9) -> item (52, conditioned on the action) -> cell (289, per cell: see FactorioHGNN.get_map_q)
         -> rotation (4, conditioned on the chosen cell)
 """
 import math

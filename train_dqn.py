@@ -40,7 +40,7 @@ from RunConfig import Config
 from checkpoints import load_checkpoint, save_checkpoint
 from curriculum import KitScheduler, eval_kit, parse_schedule
 from dqn_update import sequence_update, UPDATE_STATS
-from mappings import BUILD, ID_TO_ACTION, cell_to_norm, get_available_items
+from mappings import BUILD, DECONSTRUCT, ID_TO_ACTION, cell_to_norm, get_available_items
 from rcon_bridge.rcon_bridge import KIT_LEVEL
 from replay import SequenceBuilder, SequenceReplay, pack_masks
 from run_metrics import (PodStats, append_episode_metrics, append_learner_metrics, container_cpu_limit,
@@ -75,11 +75,13 @@ def apply_mask_to_logits(logits, mask):
     return masked_logits
 
 
-def select_action(model, node_feats, H, hidden_state, epsilon, device, masks):
+def select_action(model, node_feats, H, hidden_state, epsilon, device, masks, deconstruct_weight=1.0):
     """
     Epsilon-greedy with action masking, one head after the other: action -> item (legal for that action) ->
     cell (legal for that action AND item, e.g. where that building fits) -> rotation (fits on that cell).
     The LSTM state always advances, also on random steps, so it keeps tracking the episode.
+    deconstruct_weight: how likely a random step picks DECONSTRUCT compared to any other legal action
+    (Config.EXPLORE_DECONSTRUCT_WEIGHT). Greedy steps don't care.
     Returns (action, item, rotation, cell, next hidden state, whether it was a random step).
     """
     act_mask, item_mask, space_mask, *extra = masks
@@ -93,7 +95,8 @@ def select_action(model, node_feats, H, hidden_state, epsilon, device, masks):
     if random.random() < epsilon:
         # Random, but only among legal choices (a random illegal action teaches nothing but "that failed")
         valid_actions = np.nonzero(act_mask)[0]
-        act = int(random.choice(valid_actions)) if len(valid_actions) > 0 else 0
+        weights = [deconstruct_weight if a == DECONSTRUCT else 1.0 for a in valid_actions]
+        act = int(random.choices(valid_actions, weights=weights)[0]) if len(valid_actions) > 0 else 0
 
         valid_items = np.nonzero(item_mask[act])[0]
         item = int(random.choice(valid_items)) if len(valid_items) > 0 else 0
@@ -340,7 +343,8 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
             builder.add_state(node_feats, H, pack_masks(masks), hidden_state)
 
         act, item, rot, map_idx, next_hidden, explored = select_action(
-            local_policy, node_feats, H, hidden_state, epsilon, device, masks
+            local_policy, node_feats, H, hidden_state, epsilon, device, masks,
+            deconstruct_weight=float(getattr(cfg, "EXPLORE_DECONSTRUCT_WEIGHT", 1.0))
         )
         if explored:
             random_steps += 1
@@ -604,12 +608,14 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
     optimizer = optim.Adam(policy_net.parameters(), lr=cfg.LR)
     # Capacity and batch are configured in trained steps; sequences hold SEQ_LEN trained steps each
     memory = SequenceReplay(cfg.BUFFER_SIZE // cfg.SEQ_LEN, alpha=float(getattr(cfg, 'PRIORITY_ALPHA', 0.0)),
-                            beta=float(getattr(cfg, 'PRIORITY_BETA', 0.0)), eta=float(getattr(cfg, 'PRIORITY_ETA', 0.9)))
+                            beta=float(getattr(cfg, 'PRIORITY_BETA', 0.0)), eta=float(getattr(cfg, 'PRIORITY_ETA', 0.9)),
+                            stratify=bool(getattr(cfg, 'PRIORITY_PER_KIT', True)))
     seqs_per_batch = max(1, cfg.BATCH_SIZE // cfg.SEQ_LEN)
     min_seqs = max(seqs_per_batch * 5, cfg.MIN_BUFFER_SIZE // cfg.SEQ_LEN)
     print(f"[Learner] Sequence replay: {memory.capacity} sequences x {cfg.SEQ_LEN} steps "
           f"(burn-in {cfg.BURN_IN}, {cfg.N_STEP}-step returns), {seqs_per_batch} sequences per update, "
-          + (f"prioritized (alpha {memory.alpha}, beta {memory.beta}, eta {memory.eta})." if memory.alpha else "uniform."))
+          + (f"prioritized (alpha {memory.alpha}, beta {memory.beta}, eta {memory.eta}"
+             + (", per kit)." if memory.stratify else ").") if memory.alpha else "uniform."))
 
     total_steps_ingested, updates_done = load_checkpoint(
         cfg.AUTOSAVE_PATH, policy_net, target_net, optimizer, memory
@@ -854,14 +860,20 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
 
 
 def _kit_shares(memory, sampled):
-    """learner.csv: sampled_share_<kit> and buffer_share_<kit> (fixed columns, "" while unknown)."""
+    """
+    learner.csv: sampled_share_<kit> and buffer_share_<kit> (fixed columns, "" while unknown), and the mean priority
+    of each kit's trained-on sequences (priority_mean_<kit>): how far apart the kits' TD errors are. With
+    PRIORITY_PER_KIT that gap no longer decides the shares, without it the biggest one takes the batch.
+    """
     in_buffer = memory.kits[:len(memory)]
     known = in_buffer[in_buffer >= 0]
     buffered = np.bincount(known, minlength=len(KIT_LEVEL))[:len(KIT_LEVEL)] if known.size else None
+    prio = memory.kit_priority_means()
     out = {}
     for kit, level in KIT_LEVEL.items():
         out[f"sampled_share_{kit}"] = round(sampled[level] / sampled.sum(), 3) if sampled.sum() else ""
         out[f"buffer_share_{kit}"] = round(buffered[level] / known.size, 3) if buffered is not None else ""
+        out[f"priority_mean_{kit}"] = round(prio[level], 5) if level in prio else ""
     return out
 
 

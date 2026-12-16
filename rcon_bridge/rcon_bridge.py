@@ -214,6 +214,10 @@ class Rcon_reciever:
     def change_recipe(self, x: float, y: float, itemIndex: int) -> str:
         return self._action(x, y, f"/c_recipe {x} {y} {itemIndex} ")
 
+    def deconstruct(self, x: float, y: float) -> str:
+        """Picks his own building on that tile back up, contents included (/deconstruct in control.lua)."""
+        return self._action(x, y, f"/deconstruct {x} {y} ")
+
     def build(self, x: float, y: float, buildingIndex: int, rotation: int) -> str:
         message = self._action(x, y, f"/build {x} {y} {buildingIndex} {rotation} ")
         if "ERROR" in message and RunConfig.Config.VERBOSE:

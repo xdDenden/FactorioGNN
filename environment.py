@@ -22,7 +22,7 @@ from features import transform_entities, map_items, compute_bounds, unnormalize_
 from parsers import parse_entity, Entity
 from ActionMasking import RECIPE_MACHINES, FUEL_ITEMS, SMELTABLE, FURNACES, is_powered
 from mappings import (ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVETO, MINE, CRAFT, BUILD, INSERT_INTO,
-                      WAIT, CHANGE_RECIPE)
+                      WAIT, CHANGE_RECIPE, DECONSTRUCT)
 
 
 # ============================================================================================================
@@ -41,11 +41,14 @@ from mappings import (ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVE
 # Rough size per 2000-step episode (so no single part can drown the others):
 #   failed_action      -0.5 .. -1.3 in practice
 #   idle_wait          -0.01 per WAIT in an idle factory: 0 if he never does that, -20 if he does nothing else
+#   surplus_mine       -0.01 per MINE of something he already has a stack of: 0 if he uses what he mines
+#   deconstruct        -0.02 per building picked up (a pick-up + rebuild loop costs what WAITing does)
 #   crafting          <= ~2.0 (capped)
 #   working edges      ~2.1 for the first working link, ~7.2 for 10, ~13.8 for 100 (log scale, one-time record)
 #   working machines   0.02 per AUTOMATED machine per step -> up to 40 per machine that runs the whole episode;
 #                      a hand-fed one pays a quarter of that (hand_fed_factor)
 #   firsts             1 .. 5 each, once per machine type / recipe
+#   chain bonuses      2 for the first burner drill he crafts, 3 for the first automated product (once each)
 #   production         0.05 .. 0.5 per finished product (a quarter of that from hand-fed machines)
 #   milestones         <= ~6.5 in total, once per item
 #
@@ -79,6 +82,16 @@ from mappings import (ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVE
 # skipped everything in the kit, so "first coal mined" paid with an empty kit and nothing with the full one), and
 # a coal drill dropping into a furnace no longer makes that furnace "automated" (fuel isn't feeding, as below
 # always said; with 500 coal in the kit nobody built one). Returns not comparable again.
+#
+# After run 20261216_024615_linux (97 actors, 4000 episodes, first kit curriculum): the full kit was learned again
+# (93% of late greedy evals automate), every other kit not at all (empty 0/180, stone 0/182 greedy evals). They
+# stalled right at the drill: 20-26% of empty/stone episodes had the 9 plates for one, 0-3% crafted it. A drill
+# that got built but didn't feed anything paid LESS than just hand-smelting (materials kit: 3.5 vs 7.7), MINE
+# took WAIT's place as the free filler (42-62% of greedy actions on those kits, ~800 copper ore nobody used), and
+# crafting paid for poles, boilers and steam engines that no kit can power (25k poles built). Since then: chain
+# bonuses for the first crafted drill and the first automated product, mining what he already has a stack of
+# costs like an idle wait, no craft reward for power items, and he can pick his buildings back up (DECONSTRUCT,
+# a misplaced drill used to be stuck forever). Returns not comparable again.
 # ============================================================================================================
 REWARD = {
     # --------------------------------------------------------------------------------------------------------
@@ -104,6 +117,32 @@ REWARD = {
     # already stands). If those shares climb while WAIT drops, this only moved the problem.
     # --------------------------------------------------------------------------------------------------------
     "idle_wait": -0.01,
+
+    # --------------------------------------------------------------------------------------------------------
+    # SURPLUS MINE  (a MINE whose ore / stone / coal / wood he already had at least mine_enough of)
+    # Intent: mining is how every chain starts, so it stays free while he needs the stuff. Once he has a stack of
+    # it, more of the same only pays if he USES some (smelts it, fuels with it, crafts with it), which brings him
+    # back under mine_enough and makes mining free again.
+    # Why: once WAIT cost something in an idle factory, MINE was the action that could never cost anything and
+    # never failed. Run 20261216_024615_linux: 42-62% of the greedy actions on every kit but full, about half of
+    # those evals were mine loops (~1500 mines, mostly copper ore that never went anywhere). Exactly what the
+    # idle_wait note above warned about.
+    # Same size as idle_wait, so a mine loop is no better than a wait loop, and a useful mine never pays it.
+    # --------------------------------------------------------------------------------------------------------
+    "surplus_mine": -0.01,
+    "mine_enough": 50,  # one stack of ore / stone / coal
+
+    # --------------------------------------------------------------------------------------------------------
+    # DECONSTRUCT  (every successful pick-up of one of his buildings)
+    # Intent: fixing a mistake (a drill facing nowhere, a furnace in the wrong spot) costs two steps and almost
+    # nothing else, so it pays off the moment the moved machine works. Twice idle_wait because BUILD is free: a
+    # pick-up / rebuild loop then costs -0.01 per step, exactly what waiting in an idle factory costs, so it can't
+    # become the next free filler.
+    # Can't be farmed the other way either: edge records and firsts are once per episode, a picked-up building
+    # and its contents aren't "gained" (no milestone, see _compute_reward), the machine forgets that it ever
+    # worked (_worked), and one rebuilt starts its products_finished from 0 (see _new_production).
+    # --------------------------------------------------------------------------------------------------------
+    "deconstruct": -0.02,
 
     # --------------------------------------------------------------------------------------------------------
     # HAND CRAFTING  (successful /craft of an item in USEFUL_EARLY_CRAFTS)
@@ -192,6 +231,23 @@ REWARD = {
     "first_product_default": 1.0,
 
     # --------------------------------------------------------------------------------------------------------
+    # CHAIN BONUSES  (once per episode each)
+    # Intent: bridge the dip at the drill. From scratch the chain is stone -> furnace -> plates -> DRILL -> drill
+    # dropping into a furnace, and in run 20261216_024615_linux the middle of it paid less than stopping early:
+    # a drill that got built but fed nothing returned 3.5 on average, hand-smelting 7.7 (materials kit). The first
+    # automated plates come ~500+ steps in, far beyond what GAMMA 0.995 (~200 steps) sees from the craft.
+    #   first_drill_craft  his first successful CRAFT of a burner drill while he has none (what's in the kit
+    #                      doesn't count, picking one up isn't crafting, and with the full kit's 50 drills a
+    #                      redundant craft at step 1 doesn't pay either)
+    #   first_auto_product the first product of an automated machine (hand_fed_factor below), i.e. the drill
+    #                      really feeds something. It's the game's own products_finished, nothing structural
+    # Same size as the firsts, so they stand out in the n-step returns without beating a running factory
+    # (~40 per automated machine per episode).
+    # --------------------------------------------------------------------------------------------------------
+    "first_drill_craft": 2.0,
+    "first_auto_product": 3.0,
+
+    # --------------------------------------------------------------------------------------------------------
     # PRODUCTION  (every product a machine finished since the last step)
     # Intent: the actual objective. Automated output, valued by how far up the chain it is (a circuit needs
     # cables and plates, a plate only ore), so a longer chain is worth more than many short ones.
@@ -224,12 +280,17 @@ REWARD = {
     "milestone_default": 0.1,
 }
 
+# Crafts that pay the (capped) crafting reward. Nothing that only works with power since Dec 2026: not the power
+# items (pole, boiler, steam engine, offshore pump) and not the machines that run on it (electric drill, inserter,
+# assembler). No kit can make power yet, and in run 20261216_024615_linux he built 25k poles, 2.5k boilers and 1k
+# steam engines that never did anything; crafting them used up the 30 paid crafts and the plates for a drill.
+# Put them back once a kit or the curriculum gets to power (power stays the goal, see the power tier).
 USEFUL_EARLY_CRAFTS = {
-    "stone-furnace", "burner-mining-drill", "electric-mining-drill",
-    "burner-inserter", "inserter", "transport-belt", "small-electric-pole",
-    "assembling-machine-1", "iron-gear-wheel", "copper-cable", "electronic-circuit",
-    "boiler", "steam-engine", "offshore-pump"
+    "stone-furnace", "burner-mining-drill", "burner-inserter", "transport-belt",
+    "iron-gear-wheel", "copper-cable", "electronic-circuit",
 }
+# What MINE gives (REWARD surplus_mine): ore, stone, coal, wood. Hand crafts never make these
+MINED_ITEMS = {"wood", "coal", "stone", "iron-ore", "copper-ore"}
 
 # Entities that actually produce/process something (incl. power generation). Used for the working-machines
 # metric and as the base of the sets below.
@@ -394,6 +455,9 @@ class FactorioEnv:
         self.assembler_powered_steps = 0   # steps with at least one powered assembler
         self.generator_working_steps = 0   # steps with at least one working steam engine
         self.first_auto_product_step = None
+        self.drill_crafted = False         # first_drill_craft paid this episode
+        self.surplus_mines = 0             # MINEs that paid surplus_mine
+        self.deconstructs = Counter()      # picked-up buildings (TRACKED_BUILDS, the rest as "other")
 
         # Game time per agent step
         self._last_tick = None
@@ -404,6 +468,9 @@ class FactorioEnv:
         return {
             "failed_action": {"sum": 0.0, "count": 0},
             "idle_wait": {"sum": 0.0, "count": 0},
+            "surplus_mine": {"sum": 0.0, "count": 0},
+            "deconstruct": {"sum": 0.0, "count": 0},
+            "chain_bonus": {"sum": 0.0, "count": 0},
             "crafting_reward": {"sum": 0.0, "count": 0},
             "edge_record": {"sum": 0.0, "count": 0},
             "working_reward": {"sum": 0.0, "count": 0},
@@ -872,6 +939,15 @@ class FactorioEnv:
         if action_idx == CRAFT and not action_failed:
             name = ID_TO_ITEM.get(item_idx, "")
             self.crafts[name if name in CRAFT_TRACKED else "other"] += 1
+        if action_idx == DECONSTRUCT and not action_failed:
+            # "... [OK: picked up stone-furnace at -29 -14]" (GNNtoFactorio keeps the reply for this one), with the
+            # position /scan_entities reports. It's gone, so it never worked: put back on the same tile (maybe
+            # turned), an inserter that once worked would otherwise count as feeding without moving anything
+            m = re.search(r"picked up (\S+) at (-?[0-9.]+) (-?[0-9.]+)", log_msg)
+            name = m.group(1) if m else ""
+            if m:
+                self._worked.discard(self._entity_key(name, float(m.group(2)), float(m.group(3))))
+            self.deconstructs[name if name in TRACKED_BUILDS else "other"] += 1
         if action_idx == MINE and (not action_failed or "Nothing to mine" in log_msg):
             # A chopped tree is gone, and so is one that turned out not to be there
             self.tree_tiles.discard((int(final_x), int(final_y)))
@@ -993,13 +1069,21 @@ class FactorioEnv:
             self.failed_actions += 1
             reward += self._add("failed_action", REWARD["failed_action"])
 
-        # 2. Useful hand crafting (decaying, capped)
+        # 2. Useful hand crafting (decaying, capped), and the first burner drill he crafts (see CHAIN BONUSES)
         if action_idx == CRAFT and not action_failed:
             crafted_name = ID_TO_ITEM.get(item_idx, "none")
             if crafted_name in USEFUL_EARLY_CRAFTS and self.successful_crafts < REWARD["craft_cap"]:
                 r = REWARD["craft_k"] / (1.0 + REWARD["craft_alpha"] * self.successful_crafts)
                 reward += self._add("crafting_reward", r)
                 self.successful_crafts += 1
+            had = (self._inv_prev or {}).get("burner-mining-drill", 0)  # the inventory before this step
+            if crafted_name == "burner-mining-drill" and not self.drill_crafted and had == 0:
+                reward += self._add("chain_bonus", REWARD["first_drill_craft"])
+                self.drill_crafted = True
+
+        # Picking a building up (a pick-up / rebuild loop must not beat waiting, see DECONSTRUCT)
+        if action_idx == DECONSTRUCT and not action_failed:
+            reward += self._add("deconstruct", REWARD["deconstruct"])
 
         # 3. New record of working edges (never taken back), see REWARD["edge_k"]
         edges = self._working_edge_count()
@@ -1036,6 +1120,7 @@ class FactorioEnv:
             self.automated_products += auto_count
             if auto_count and self.first_auto_product_step is None:
                 self.first_auto_product_step = self.steps
+                reward += self._add("chain_bonus", REWARD["first_auto_product"])
 
         for name in (self._working_types() & PRODUCTION_ENTITIES) - {"offshore-pump"} - self.first_working:
             reward += self._add("first_reward", REWARD["first_working"].get(name, REWARD["first_working_default"]))
@@ -1050,7 +1135,16 @@ class FactorioEnv:
         if inventory is not None and self._inv_prev is None:
             self._inv_prev = inventory  # no baseline yet (reset's char_info failed): this read is the baseline
         elif inventory is not None:
-            for name, count in inventory.items():
+            # Mined something he already had a stack of (see SURPLUS MINE). What the MINE gave is read off the
+            # inventory: hand crafts never make ore/stone/coal/wood, so whatever of those went up came from it
+            if action_idx == MINE and not action_failed and any(
+                    inventory.get(n, 0) > self._inv_prev.get(n, 0) >= REWARD["mine_enough"] for n in MINED_ITEMS):
+                reward += self._add("surplus_mine", REWARD["surplus_mine"])
+                self.surplus_mines += 1
+            # A picked-up building and what was inside it were his already: not a gain (no milestone, no gained_*).
+            # The whole step is skipped, so a hand craft finishing in the same step isn't counted either (rare)
+            picked_up = action_idx == DECONSTRUCT and not action_failed
+            for name, count in ([] if picked_up else inventory.items()):
                 gain = count - self._inv_prev.get(name, 0)
                 if gain <= 0:
                     continue
@@ -1125,6 +1219,9 @@ class FactorioEnv:
             **{f"crafts_{k}": self.crafts[k] for k in CRAFT_TRACKED + ("other",)},
             **{f"auto_products_{k}": self.auto_products_by_recipe[k] for k in AUTO_PRODUCT_TRACKED + ("other",)},
             "fuel_drill_linked_steps": self.fuel_drill_linked_steps,
+            # MINEs of something he already had a stack of (paid surplus_mine), and what he picked back up
+            "surplus_mines": self.surplus_mines,
+            **{f"deconstructs_{b}": self.deconstructs[b] for b in TRACKED_BUILDS + ("other",)},
             "ticks_per_step_mean": float(ticks.mean()) if ticks.size else None,
             "ticks_per_step_std": float(ticks.std()) if ticks.size else None,
             "ticks_per_step_min": int(ticks.min()) if ticks.size else None,

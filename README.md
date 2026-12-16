@@ -47,7 +47,7 @@ FLE gym environment itself, but our production score is built to be comparable w
 ### 1. The game side
 
 Every actor runs its **own Factorio headless server** with a small mod, `rcon_bridge/` (Lua). The mod adds RCON
-commands such as `/scan_entities`, `/char_info`, `/build`, `/mine`, `/insert_into`, `/take`, `/c_recipe`,
+commands such as `/scan_entities`, `/char_info`, `/build`, `/mine`, `/insert_into`, `/take`, `/c_recipe`, `/deconstruct`,
 `/placeable` (the game's own "would this building fit here?" check) and `/advance` (run exactly N ticks).
 `rcon_bridge/rcon_bridge.py` is the Python client for those commands.
 
@@ -81,7 +81,8 @@ and burner inserters down to `empty`; see *Starting kits* below), and plays `MAX
 told apart), to attention pooling to one graph vector to an **LSTMCell** for memory across steps, into four Q-heads that
 pick an action **autoregressively**:
 
-1. **action** (8): `moveto, mine, craft, build, insert_into, take, change_recipe, wait`
+1. **action** (9): `moveto, mine, craft, build, insert_into, take, change_recipe, wait, deconstruct` (picks one of
+   his buildings back up, contents and all)
 2. **item** (52), conditioned on the action
 3. **map cell** (17×17), scored per cell: every node's embedding is placed on the view cell it stands on, the
    [LSTM state, action, item] vector is added to every cell, and two 3×3 convolutions score each cell from what
@@ -138,7 +139,9 @@ term is tied to something the game itself reports (a machine *working*, a produc
 working machines per step, new records of *working* connections (log scale), first time bonuses per machine type
 and recipe, finished products valued by how far up the chain they are, small *one time* milestones (the first time an item is *gained* in an episode, so a kit item still pays when he
 mines or crafts more of it),
-early hand-crafting, and a tiny penalty for failed actions. The comments there also document what the agent
+early hand-crafting, two one-time chain bonuses (first crafted burner drill, first automated product), and tiny
+costs for failed actions, waiting in an idle factory, mining more of what he already has a stack of, and picking
+buildings back up. The comments there also document what the agent
 exploited before (unpowered assembler spam, recipe switching, ...) and how each loophole was closed.
 
 The comparable, unshaped numbers (working machines, products finished, failure rates, ...) are logged per
