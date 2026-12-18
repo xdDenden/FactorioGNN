@@ -16,7 +16,11 @@ The default front-loads the full kit and ends uniform: the full kit skill took ~
 and advancing a reverse curriculum too fast hurts while too slow doesn't (Backplay).
 It only depends on the run's progress, never on how the agent does, so every RQ1 variant sees the same kit mix.
 
-Evaluations play every level in turn (eval_kit), so each level has its own greedy curve.
+Evaluations play every level of the schedule in turn (eval_kit), so each level has its own greedy curve.
+
+Shelved since Dec 18 2026: the default schedule is "0:empty=1" (every episode starts with nothing, trained and
+evaluated) and the way to a factory is cut into stages instead (stages.py). The kits still work as before: put
+the old schedule back and the evals follow it.
 """
 import random
 from typing import Dict, List, Tuple
@@ -75,6 +79,16 @@ class KitScheduler:
         return self.rng.choices(names, weights=[mix[k] for k in names])[0]
 
 
-def eval_kit(actor_id: int, index: int) -> str:
-    """The kit of an actor's index-th greedy episode: every level in turn, shifted per actor so all are played."""
-    return EVAL_KITS[(int(actor_id) + int(index)) % len(EVAL_KITS)]
+def schedule_kits(schedule_text: str) -> List[str]:
+    """The kits a schedule ever hands out (weight > 0 at some anchor), in EVAL_KITS order."""
+    used = {k for _, mix in parse_schedule(schedule_text) for k, w in mix.items() if w > 0}
+    return [k for k in EVAL_KITS if k in used]
+
+
+def eval_kit(actor_id: int, index: int, kits: List[str] = None) -> str:
+    """
+    The kit of an actor's index-th greedy episode: every level in turn, shifted per actor so all are played.
+    kits: the levels to rotate over (schedule_kits: only what training plays), default all of them.
+    """
+    kits = kits or EVAL_KITS
+    return kits[(int(actor_id) + int(index)) % len(kits)]

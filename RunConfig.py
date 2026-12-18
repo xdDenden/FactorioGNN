@@ -84,9 +84,16 @@ class Config:
     # moveto/wait, so it would hit the from-scratch evals hardest. 0.01 = ~20 random steps per episode, 0 = greedy
     EVAL_EPSILON: float = 0.01
     # Starting kit per training episode (rcon_bridge.KITS, curriculum.py): "<run progress>:<kit>=<weight>,...;..."
-    # interpolated linearly between anchors. Default: full-kit heavy at the start (the skill he has), uniform from
-    # half of the run on. "0:full=1" = the old fixed kit. Greedy evals play every kit in turn.
-    KIT_SCHEDULE: str = "0:full=40,vanilla=30,materials=15,stone=10,empty=5;0.5:full=1,vanilla=1,materials=1,stone=1,empty=1"
+    # interpolated linearly between anchors. Greedy evals play every kit of the schedule in turn.
+    # Default since Dec 18 2026: always the empty kit, the stages below take over (stages.py). The kit curriculum
+    # is shelved, not gone: "0:full=40,vanilla=30,materials=15,stone=10,empty=5;0.5:full=1,vanilla=1,materials=1,
+    # stone=1,empty=1" was its default (full-kit heavy at the start, uniform from half of the run on), and
+    # "0:full=1" the fixed full kit before it.
+    KIT_SCHEDULE: str = "0:empty=1"
+    # Stages (stages.py: gather -> automate iron + copper -> inserters and belts). Both on by default; switch one
+    # off for an ablation. The stage tracking and its columns in the CSVs stay on either way.
+    STAGE_FEATURES: bool = True  # the stage, its progress and the next missing item are part of the observation
+    STAGE_REWARDS: bool = True   # progress inside a stage pays on a new record, finishing a stage pays a bonus
     TARGET_UPDATE: int = 200  # gradient steps between target-net updates (also when the actors get new weights)
     MAX_REPLAY_RATIO: float = 8.0  # max trained steps per new actor step; the learner waits beyond it (0 = no cap)
     EMPTY_CACHE_EVERY: int = 100  # release PyTorch's cached-but-unused GPU memory every N updates (0 = never)

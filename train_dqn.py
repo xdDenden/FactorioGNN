@@ -38,7 +38,7 @@ from ActionMasking import get_action_masks
 from FactorioHGNN import FactorioHGNN
 from RunConfig import Config
 from checkpoints import load_checkpoint, save_checkpoint
-from curriculum import KitScheduler, eval_kit, parse_schedule
+from curriculum import KitScheduler, eval_kit, parse_schedule, schedule_kits
 from dqn_update import sequence_update, UPDATE_STATS
 from mappings import BUILD, DECONSTRUCT, ID_TO_ACTION, cell_to_norm, get_available_items
 from rcon_bridge.rcon_bridge import KIT_LEVEL
@@ -260,9 +260,9 @@ def actor_epsilon(cfg, actor_id, actor_steps):
 
 
 def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
-                epsilon_fn, collect=True, on_step=None, kit="full"):
+                epsilon_fn, collect=True, on_step=None, kit="empty"):
     """
-    Plays one episode on `target_save`, starting with the kit rcon_bridge.KITS[kit].
+    Plays one episode on `target_save`, starting with the kit rcon_bridge.KITS[kit] (default: nothing).
     collect=True : training episode, steps are cut into replay sequences and sent to the learner.
     collect=False: evaluation episode, nothing is sent (pass epsilon_fn=lambda t: EVAL_EPSILON).
     Returns (steps, episode_reward, last_epsilon, task_metrics) or None if the episode could not start.
@@ -321,7 +321,9 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
 
         # What is researched only changes now and then, so it's asked every 50 steps. A dead RCON connection
         # shows up here first: reconnect once, give up on the episode if that fails too
-        if t == 0 or t % 50 == 0:
+        # (and right after stage 3 opened the power tier, which counts assemblers as researched: stages.py)
+        if t == 0 or t % 50 == 0 or env.research_changed:
+            env.research_changed = False
             try:
                 valid_items = get_available_items(env.receiver.scan_research())
             except Exception as res_err:
@@ -441,8 +443,9 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None):
         print(f"[Actor {actor_id}] Greedy eval every {eval_every} episodes on held-out maps: {', '.join(eval_maps)}")
     train_episodes_since_eval = 0
     # Starting kit per episode (curriculum.py): training episodes follow KIT_SCHEDULE over the run's progress,
-    # greedy evals play every kit in turn
-    kit_scheduler = KitScheduler(getattr(cfg, "KIT_SCHEDULE", "0:full=1"), actor_id)
+    # greedy evals play every kit of the schedule in turn (the default schedule is just the empty one)
+    kit_scheduler = KitScheduler(getattr(cfg, "KIT_SCHEDULE", "0:empty=1"), actor_id)
+    eval_kits = schedule_kits(getattr(cfg, "KIT_SCHEDULE", "0:empty=1"))
     eval_epsilon = float(getattr(cfg, "EVAL_EPSILON", 0.0) or 0.0)
     try:  # sweeps that were due before this actor joined don't count
         last_sweep = link.eval_status(actor_id)["sweep"]
@@ -479,8 +482,8 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None):
                     counted = True
                 target_save = (eval_scheduler if is_eval else map_scheduler).get_next_map()
                 if is_eval:
-                    # each sweep: actor i plays kit (i + sweep) % 5, so every sweep has every kit ~equally often
-                    kit = eval_kit(actor_id, last_sweep if eval_kind == "sweep" else evals_played)
+                    # each sweep: actor i plays kit (i + sweep) % kits, so every sweep has every kit ~equally often
+                    kit = eval_kit(actor_id, last_sweep if eval_kind == "sweep" else evals_played, eval_kits)
                 else:
                     # cluster: share of the run's episodes handed out (Hub); one machine: this actor's own share
                     progress = (status.get("progress", 0.0) if remote
@@ -585,7 +588,7 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None):
         link.done(actor_id)
 
 
-# ================================================================ learning
+# learning
 def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=None):
     """
     Trains on what the actors send. One machine: exp_queue is the actors' mp.Queue and the run ends when all
@@ -642,7 +645,7 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
     log = {"t": time.time(), "steps": total_steps_ingested, "rows": 0, "updates": 0, "update_s": 0.0, "waited": 0.0,
            "get_s": 0.0, "unpack_s": 0.0, "seqs": 0, "sampled": 0, "sampled_reward": 0.0, "weight_sum": 0.0,
            "loss_sum": 0.0, "stats": dict.fromkeys(UPDATE_STATS, 0.0), "grad_max": 0.0, "clipped": 0, "age_sum": 0,
-           "kit_sampled": np.zeros(len(KIT_LEVEL), dtype=np.int64)}
+           "age_s_sum": 0.0, "kit_sampled": np.zeros(len(KIT_LEVEL), dtype=np.int64)}
     pod = PodStats()
 
     # Replay ratio cap: trained steps per NEW step from the actors. Without it the learner trains as fast as the
@@ -701,6 +704,7 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                 log["grad_max"] = max(log["grad_max"], stats["grad_norm"])
                 log["clipped"] += stats["grad_norm"] > 1.0
                 log["age_sum"] += sum((memory.next - 1 - i) % memory.capacity for i in idx)
+                log["age_s_sum"] += float((time.time() - memory.push_time[idx]).sum())  # real seconds
                 # learner.csv: do the sequences that get trained on pay more than the buffer's average one?
                 log["sampled"] += len(idx)
                 log["sampled_reward"] += float(memory.reward_sums[idx].sum())
@@ -826,22 +830,23 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                     "grad_clipped_share": round(log["clipped"] / log["updates"], 3) if log["updates"] else "",
                     # Priorities over the whole buffer (raw, before ** alpha): how unequal the replay is
                     **_priority_percentiles(memory),
-                    # Mean age of a trained-on sequence, in sequences pushed since (and as minutes at this ingestion
-                    # rate), next to how many minutes of play the whole buffer holds
+                    # Mean age of a trained-on sequence, in sequences pushed since and in real minutes since it
+                    # arrived, next to how many minutes back the buffer reaches. Both are clock time (replay.push_time):
+                    # until Dec 17 2026 they were sequences / the last 30 s's ingestion rate, so every autosave stall
+                    # or eval sweep made them explode (a 1876 min "buffer span" 2 h into a run)
                     "sample_age_seqs": round(log["age_sum"] / log["sampled"], 1) if log["sampled"] else "",
                     # Kit curriculum: each kit's share of the trained-on sequences vs of the buffer (prioritized
                     # replay can favour one kit's TD errors; a big gap for long = one level crowds out the others)
                     **_kit_shares(memory, log["kit_sampled"]),
-                    "sample_age_min": (round(log["age_sum"] / log["sampled"] * cfg.SEQ_LEN / (new_steps / span) / 60, 2)
-                                       if log["sampled"] and new_steps > 0 else ""),
-                    "buffer_span_min": (round(len(memory) * cfg.SEQ_LEN / (new_steps / span) / 60, 1)
-                                        if new_steps > 0 else ""),
+                    "sample_age_min": (round(log["age_s_sum"] / log["sampled"] / 60, 2) if log["sampled"] else ""),
+                    "buffer_span_min": (round((current_time - float(memory.push_time[:len(memory)].min())) / 60, 1)
+                                        if len(memory) else ""),
                     **pod.sample(),  # CPU in use / limit / throttling and memory of the whole pod
                 })
                 log.update(t=current_time, steps=total_steps_ingested, rows=0, updates=0, update_s=0.0, waited=0.0,
                            get_s=0.0, unpack_s=0.0, seqs=0, sampled=0, sampled_reward=0.0, weight_sum=0.0,
                            loss_sum=0.0, stats=dict.fromkeys(UPDATE_STATS, 0.0), grad_max=0.0, clipped=0, age_sum=0,
-                           kit_sampled=np.zeros(len(KIT_LEVEL), dtype=np.int64))
+                           age_s_sum=0.0, kit_sampled=np.zeros(len(KIT_LEVEL), dtype=np.int64))
 
             if updates_done > 0 and time.time() - last_autosave_time >= cfg.AUTOSAVE_INTERVAL_SEC:
                 save_checkpoint(
@@ -891,7 +896,7 @@ def limit_threads_to_container(learner_only=False):
     """
     Only when a CPU quota is smaller than the machine (pods): every actor and Factorio server would otherwise size
     its thread pools to all cores of the node (BLAS in numpy/scikit-learn, torch), and 30 actors x 128 threads
-    under a 40-CPU quota just get throttled. Children inherit these variables (set before the actors start).
+    under a 40 CPU quota just get throttled. Children inherit these variables (set before the actors start).
     Mac/Windows without a quota are unchanged.
     """
     limit, machine = container_cpu_limit(), os.cpu_count() or 1
@@ -942,7 +947,7 @@ def main():
     # spawn, not fork: every actor gets a clean interpreter (fork + CUDA/MPS + threads = pain)
     mp.set_start_method('spawn', force=True)
     cfg = Config()  # user_config.json + FGNN_* as they are right now
-    parse_schedule(getattr(cfg, "KIT_SCHEDULE", "0:full=1"))  # a typo fails here once, not in every actor
+    parse_schedule(getattr(cfg, "KIT_SCHEDULE", "0:empty=1"))  # a typo fails here once, not in every actor
 
     if os.path.exists(STOP_TRAIN_FILE):  # left over from the last Stop
         try:

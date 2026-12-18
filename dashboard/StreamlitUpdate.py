@@ -537,7 +537,14 @@ with main_tabs[1]:
             kit_schedule = st.text_input("KIT_SCHEDULE", value=cfg.KIT_SCHEDULE,
                                          help="Starting kit per training episode over the run's progress: "
                                               "'<progress>:<kit>=<weight>,...;...' with kits empty, stone, materials, "
-                                              "vanilla, full. '0:full=1' = always the full kit. See curriculum.py.")
+                                              "vanilla, full. '0:empty=1' = always from nothing (the default "
+                                              "since the stages), '0:full=1' = always the full kit. See curriculum.py.")
+            stage_features = st.checkbox("STAGE_FEATURES", value=bool(getattr(cfg, "STAGE_FEATURES", True)),
+                                         help="The stage, its progress and the next missing item are part of the "
+                                              "observation (stages.py). Off = ablation, the block stays zero.")
+            stage_rewards = st.checkbox("STAGE_REWARDS", value=bool(getattr(cfg, "STAGE_REWARDS", True)),
+                                        help="Progress inside a stage pays on a new record, finishing a stage pays a "
+                                             "bonus. Off = ablation (the stage columns are still recorded).")
 
         with c_paths:
             st.subheader("Paths")
@@ -590,6 +597,8 @@ with main_tabs[1]:
             cfg.EVAL_SWEEP_EVERY = int(eval_sweep)
             cfg.EVAL_EPSILON = float(eval_eps)
             cfg.KIT_SCHEDULE = kit_schedule.strip()
+            cfg.STAGE_FEATURES = bool(stage_features)
+            cfg.STAGE_REWARDS = bool(stage_rewards)
             cfg.TARGET_UPDATE = int(target_update)
             cfg.NUM_AUTOSAVES = int(num_autosaves)
             cfg.NUM_WEIGHTAUTOSAVE = int(num_weightautosave)

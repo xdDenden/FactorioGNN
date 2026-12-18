@@ -1,0 +1,278 @@
+"""
+Stages: from an empty inventory to a small burner factory, as three goals in a row (Dec 18 2026).
+
+    1 gather     enough resources for a few drills and furnaces, plus coal (STAGE1, with slack for mistakes)
+    2 automate   burner drill -> furnace chains that make iron AND copper plates by themselves
+    3 assemble   an assembling machine with power that makes items by itself (fed by an inserter, not by hand)
+
+Power itself is left out for now: when stage 3 starts he is handed ONE electric-energy-interface (the base game's
+endless generator, control.lua /power_tier) and assemblers count as researched, so the job is to place it and to
+connect things with poles, not to build boilers. Until then everything that only makes sense with power or beyond
+the drill -> furnace chain is locked (ActionMasking.LOCKED_UNTIL_STAGE3): poles, electric drills, inserters, belts, assemblers.
+In the kit run those were what the plates went into before the first drill. What makes power (boilers, steam
+engines, pumps, pipes) stays locked in every stage (ActionMasking.LOCKED_FOR_NOW).
+
+Why: with the starting kits (rcon_bridge.KITS, run 20261216_210505_linux) the kit that brings 20 plates crafted
+its drill in 88% of the greedy evals, the empty one never, even with the plates in hand: a state he had smelted
+his way into didn't look like the kit's start. The kits taught the END of the chain first and hoped the earlier
+parts would find their way there. This goes the other way round and tells him where he is:
+
+  - the stage (one-hot) and the NEXT MISSING ITEM on the way to the stage's goal are part of the observation
+    (FactorioHGNN.write_task_block). The item comes from a planner over the recipe tree (next_missing), which is
+    known exactly, so nothing has to be learned about WHAT to get next, only how. (h-DQN with a scripted
+    meta-controller, Kulkarni 2016; a planner over known skills as in Plan4MC, Yuan 2023.)
+  - progress inside a stage pays on every new record (REWARD stage_progress) and finishing a stage pays once
+    (REWARD stage_bonus): the reward for reaching the next stage's starting state that skill chaining gives the
+    earlier skill (Konidaris & Barto 2009, Bagaria & Konidaris 2020).
+
+Handwritten domain knowledge, on purpose. Config.STAGE_FEATURES / STAGE_REWARDS switch the two halves off for an
+ablation (the tracking and its telemetry stay on either way).
+
+The tracker only looks at a plain dict (see StageTracker.update), so all of this runs without a game:
+tools/test_stages.py.
+I truly beleive we had to make this change as i dont think the agent would ever get to the stage of using one powered
+assembler ever. I didnt want to do this as it feels like cheating but well here we are.
+"""
+from collections import Counter
+
+from ActionMasking import RECIPES, RECIPE_YIELD, NOT_HAND_CRAFTABLE, LOCKED_UNTIL_STAGE3  # noqa: F401
+
+STAGES = ("gather", "automate", "assemble")
+N_STAGES = len(STAGES)  # stage index 0..2 while working on it, N_STAGES once everything is done
+
+# Stage 1: resources for this many drills and furnaces (in whatever form: ore doesn't count, plates, gears,
+# furnaces and drills do, in his inventory or already built) and this much fuel in the inventory.
+# Stage 2 needs 2 drills + 2 furnaces for one iron and one copper chain; twice that, because he won't place them
+# all well, and a furnace is busy smelting the plates for the next drill meanwhile
+STAGE1 = {"drills": 4, "furnaces": 4, "fuel": 20}
+
+# Stage 2: this many drills in hand or built, and this many plates of EACH metal made by an automated chain
+STAGE2 = {"drills": 2, "auto_plates": 10}
+
+# Stage 3: this many items made by an assembler that has power and isn't fed by hand (any recipe). Items
+# and not minutes: one gear takes 2 s in an assembling machine 1, so 10 are 20 s of it really running, and
+# "automated" is already decided per product (environment._new_production).
+# An assembler stops with "output full" after 3 gears if nothing takes them out (checked live, 2.0.72), so 10 also
+# means emptying it: by hand (TAKE, he needs the gears anyway) or with an inserter on the output side
+STAGE3 = {"assembler_products": 10}
+
+SMELTED = {"iron-plate": "iron-ore", "copper-plate": "copper-ore", "stone-brick": "stone"}  # plate <- ore
+RAW = {"iron-ore", "copper-ore", "stone", "coal", "wood"}                                   # MINE gives these
+FUEL_VALUE = {"coal": 1.0, "wood": 0.5}  # in coal (4 MJ vs 2 MJ)
+ASSEMBLERS = {"assembling-machine-1", "assembling-machine-2"}
+INSERTERS = {"burner-inserter", "inserter", "long-handed-inserter", "fast-inserter"}
+POWER_SOURCE = "electric-energy-interface"  # handed out once when stage 3 starts, never crafted
+# What is locked until stage 3 lives with the masks: ActionMasking.LOCKED_UNTIL_STAGE3
+POWER_STAGE = 2  # the stage index stage 3 has (StageTracker.stage >= POWER_STAGE: the power tier is open)
+ORE_CREDIT = 0.3  # an iron ore in the inventory counts as this much of a plate towards stage 1's PROGRESS (never
+#                   towards finishing it): mining the ore is a third of the way to the plate, and without it the
+#                   2nd to 36th ore pay nothing until their plates are taken out of the furnace ~40 steps later
+
+
+def base_cost(item, _depth=0):
+    """{base material: amount} one `item` costs when crafted by hand from nothing but plates, stone, wood, ..."""
+    recipe = RECIPES.get(item)
+    if recipe is None or item in SMELTED or item in RAW or item in NOT_HAND_CRAFTABLE or _depth > 6:
+        return Counter({item: 1.0})
+    out = Counter()
+    for ing, qty in recipe.items():
+        for base, n in base_cost(ing, _depth + 1).items():
+            out[base] += n * qty / RECIPE_YIELD.get(item, 1)
+    return out
+
+
+DRILL_COST = base_cost("burner-mining-drill")  # 9 iron plates + 5 stone
+FURNACE_COST = base_cost("stone-furnace")      # 5 stone
+GEAR_COST = base_cost("iron-gear-wheel")       # 2 iron plates
+IRON_NEED = STAGE1["drills"] * DRILL_COST["iron-plate"]
+STONE_NEED = STAGE1["drills"] * DRILL_COST["stone"] + STAGE1["furnaces"] * FURNACE_COST["stone"]
+
+
+def next_missing(item, inv, count=1, _depth=0):
+    """
+    What is short for hand crafting `count` x `item` out of this inventory: the first base material (plate, stone,
+    ...) the recipe tree runs out of, intermediates he already holds counted in. None: everything is there, /craft
+    makes it (with its gears and furnace, see ActionMasking.can_hand_craft). `inv` is consumed (pass a copy)
+    """
+    recipe = RECIPES.get(item)
+    if recipe is None or item in SMELTED or item in RAW or item in NOT_HAND_CRAFTABLE or _depth > 6:
+        return item
+    for ing, qty in recipe.items():
+        need = qty * count
+        have = inv.get(ing, 0)
+        use = min(have, need)
+        inv[ing] = have - use
+        short = need - use
+        if short > 0:
+            crafts = -(-short // RECIPE_YIELD.get(ing, 1))
+            missing = next_missing(ing, inv, crafts, _depth + 1)
+            if missing:
+                return missing
+            inv[ing] = inv.get(ing, 0) + crafts * RECIPE_YIELD.get(ing, 1) - short
+    return None
+
+
+class StageTracker:
+    """
+    One per episode. update(state, step) once per agent step (and once at reset as the baseline) with
+        inv               {item: count} in his inventory
+        placed            {building: count} of his buildings on the map
+        furnace_busy      a furnace of his holds ore or plates right now
+        furnace_fuelled   a furnace of his holds fuel right now
+        auto              {recipe: plates} made by automated machines this episode (iron-plate, copper-plate)
+        linked            ores ("iron-ore", ...) with a drill of his whose output reaches a machine that worked
+        assembler_powered an assembler of his has power right now
+        assembler_worked  an assembler of his has worked this episode (hand-fed counts)
+        assembler_auto    items made by assemblers while automated (fed by an inserter that worked) this episode
+    """
+
+    def __init__(self):
+        self.stage = 0
+        # Records per stage, one per PART of its goal (stage 1: iron, stone, fuel). A new record of a part pays,
+        # and the parts don't offset each other: with one record over the sum, the coal he burns to smelt took
+        # away from what the plates paid, i.e. using fuel cost him
+        self.best = [[0.0] * len(self._parts(k, None)) for k in range(N_STAGES)]
+        self.done_step = [None] * N_STAGES  # the step each stage was finished at
+        self.goal = None                    # the next missing item (a name), None once everything is done
+        self.progress = 0.0                 # of the current stage, 0..1 (reached(stage): what has been paid)
+
+    # -------------------------------------------------------------- what he has
+    @staticmethod
+    def _owned(s, name):
+        return s["inv"].get(name, 0) + s["placed"].get(name, 0)
+
+    @classmethod
+    def _iron(cls, s):
+        """Iron he has for drills, in plates: plates, gears and drills, held or built."""
+        return (s["inv"].get("iron-plate", 0) + GEAR_COST["iron-plate"] * s["inv"].get("iron-gear-wheel", 0)
+                + DRILL_COST["iron-plate"] * cls._owned(s, "burner-mining-drill"))
+
+    @classmethod
+    def _stone(cls, s):
+        """Stone he has for furnaces and drills: stone, furnaces and drills, held or built."""
+        return (s["inv"].get("stone", 0) + FURNACE_COST["stone"] * cls._owned(s, "stone-furnace")
+                + DRILL_COST["stone"] * cls._owned(s, "burner-mining-drill"))
+
+    @staticmethod
+    def _fuel(s):
+        return sum(v * s["inv"].get(k, 0) for k, v in FUEL_VALUE.items())
+
+    # progress and "done" per stage
+    def _parts(self, k, s):
+        """The parts of stage k's goal he has reached right now, weighted so a finished stage sums to 1
+        s=None: zeros (only how many parts there are)."""
+        if s is None:
+            return [0.0] * (3 if k < 2 else 4)
+        if k == 0:
+            iron = self._iron(s)
+            iron += ORE_CREDIT * min(s["inv"].get("iron-ore", 0), max(0.0, IRON_NEED - iron))
+            return [0.6 * min(1.0, iron / IRON_NEED), 0.2 * min(1.0, self._stone(s) / STONE_NEED),
+                    0.2 * min(1.0, self._fuel(s) / STAGE1["fuel"])]
+        if k == 1:
+            n = STAGE2["auto_plates"]
+            metal = lambda ore, plate: (0.5 * (ore in s["linked"] or s["auto"].get(plate, 0) > 0)
+                                        + 0.5 * min(1.0, s["auto"].get(plate, 0) / n))
+            return [0.2 * min(1.0, self._owned(s, "burner-mining-drill") / STAGE2["drills"]),
+                    0.4 * metal("iron-ore", "iron-plate"), 0.4 * metal("copper-ore", "copper-plate")]
+        # stage 3: the power source stands, an assembler has power, it has made something, it makes things alone
+        return [0.1 * (s["placed"].get(POWER_SOURCE, 0) > 0), 0.2 * bool(s["assembler_powered"]),
+                0.2 * bool(s["assembler_worked"]),
+                0.5 * min(1.0, s["assembler_auto"] / STAGE3["assembler_products"])]
+
+    def _record(self, k, s):
+        """Raises stage k's records to what he has now; returns how much they went up in total."""
+        gain = 0.0
+        for i, p in enumerate(self._parts(k, s)):
+            if p > self.best[k][i] + 1e-9:
+                gain += p - self.best[k][i]
+                self.best[k][i] = p
+        return gain
+
+    def reached(self, k):
+        """How much of stage k's goal he has reached so far (the sum of its records, 0..1)."""
+        return min(1.0, sum(self.best[k]))
+
+    def _done(self, k, s):
+        if k == 0:
+            return (self._iron(s) >= IRON_NEED and self._stone(s) >= STONE_NEED
+                    and self._fuel(s) >= STAGE1["fuel"])
+        if k == 1:
+            n = STAGE2["auto_plates"]
+            return s["auto"].get("iron-plate", 0) >= n and s["auto"].get("copper-plate", 0) >= n
+        return s["assembler_auto"] >= STAGE3["assembler_products"]
+
+    # the next missing item
+    def _smelt(self, plate, s):
+        """What to get next for a plate: a furnace, fuel, the ore, and then the plate itself (smelt + take)"""
+        if self._owned(s, "stone-furnace") == 0:
+            return next_missing("stone-furnace", dict(s["inv"])) or "stone-furnace"
+        if self._fuel(s) == 0 and not s["furnace_fuelled"]:
+            return "coal"
+        if s["inv"].get(SMELTED[plate], 0) > 0 or s["furnace_busy"]:
+            return plate
+        return SMELTED[plate]
+
+    def _craft(self, item, s):
+        """What to get next for a hand craft: the item itself if /craft can make it, else what it runs out of"""
+        missing = next_missing(item, dict(s["inv"]))
+        if missing is None:
+            return item
+        return self._smelt(missing, s) if missing in SMELTED else missing
+
+    def _goal(self, k, s):
+        if k >= N_STAGES:
+            return None
+        if k == 0:
+            if self._iron(s) < IRON_NEED:
+                return self._smelt("iron-plate", s)
+            if self._stone(s) < STONE_NEED:
+                return "stone"
+            return "coal"
+        if k == 1:
+            n = STAGE2["auto_plates"]
+            if self._owned(s, "burner-mining-drill") < STAGE2["drills"]:
+                return self._craft("burner-mining-drill", s)
+            if self._owned(s, "stone-furnace") < 2:
+                return self._craft("stone-furnace", s)
+            if self._fuel(s) == 0:
+                return "coal"
+            return "iron-plate" if s["auto"].get("iron-plate", 0) < n else "copper-plate"
+        # stage 3: place the power source, get and place an assembler, wire it up, feed it with an inserter
+        if s["placed"].get(POWER_SOURCE, 0) == 0 and s["inv"].get(POWER_SOURCE, 0) > 0:
+            return POWER_SOURCE
+        if not any(s["placed"].get(a, 0) for a in ASSEMBLERS):
+            if any(s["inv"].get(a, 0) for a in ASSEMBLERS):
+                return "assembling-machine-1"
+            return self._craft("assembling-machine-1", s)
+        if not s["assembler_powered"]:
+            return "small-electric-pole" if s["inv"].get("small-electric-pole", 0) else \
+                self._craft("small-electric-pole", s)
+        if not any(self._owned(s, i) for i in INSERTERS):
+            return self._craft("inserter", s)
+        return "iron-gear-wheel"  # the simplest thing an assembler makes: plates in, straight from a furnace
+
+    # once per step
+    def update(self, s, step):
+        """
+        Returns (progress gained, stages finished): [(stage, gain)] for every stage whose record went up, and the
+        list of stages finished with this step. A LATER stage's goal being met finishes the earlier ones too (he
+        automated without stockpiling first: fine, that was the point of the stockpile)
+        """
+        gains, finished = [], []
+        if self.stage < N_STAGES:
+            gain = self._record(self.stage, s)
+            if gain:
+                gains.append((self.stage, gain))
+            reached = next((k for k in range(N_STAGES - 1, self.stage - 1, -1) if self._done(k, s)), None)
+            if reached is not None:
+                for k in range(self.stage, reached + 1):
+                    finished.append(k)
+                    self.done_step[k] = step
+                self.stage = reached + 1
+                if self.stage < N_STAGES:  # what he brings into the new stage is progress there too
+                    gain = self._record(self.stage, s)
+                    if gain:
+                        gains.append((self.stage, gain))
+        self.progress = self.reached(self.stage) if self.stage < N_STAGES else 1.0
+        self.goal = self._goal(self.stage, s)
+        return gains, finished

@@ -95,7 +95,18 @@ LABELS = {
     "learner_td_abs_p95": ("TD error |δ| (p95)", ".3f"),
     "learner_priority_p99": ("Replay priority (p99)", ".3f"),
     "learner_sample_age_min": ("Age of a trained-on sequence (min)", ".1f"),
-    "learner_buffer_span_min": ("Play time the buffer holds (min)", ".1f"),
+    "learner_buffer_span_min": ("How far back the buffer reaches (min)", ".1f"),
+    # stages (stages.py, from 18 Dec 2026)
+    "stages_done": ("Stages finished (0-3)", ".2f"),
+    **{f"stage{k}_done": (f"Episodes that finish stage {k} ({n})", ".0%")
+       for k, n in ((1, "gather"), (2, "automate"), (3, "assemble"))},
+    **{f"stage{k}_progress": (f"Stage {k} progress reached", ".0%") for k in (1, 2, 3)},
+    **{f"stage{k}_done_step": (f"Stage {k} finished at step", ".0f") for k in (1, 2, 3)},
+    "reward_stage_progress": ("Reward: stage progress", ".2f"),
+    "reward_stage_bonus": ("Reward: stage finished", ".2f"),
+    "pre_drill_crafts": ("Unpaid crafts before the first drill", ".1f"),
+    "power_tier_step": ("Stage 3 started (energy interface given) at step", ".0f"),
+    "assembler_auto_products": ("Items made by automated assemblers", ".1f"),
 }
 PRESETS = {
     "Overview": ["episode_reward", "reward_core", "automated_machines_mean", "hand_fed_machines_mean",
@@ -120,6 +131,10 @@ PRESETS = {
                      "gained_iron-plate", "crafts_stone-furnace", "crafts_burner-mining-drill",
                      "builds_burner-mining-drill", "drill_linked_steps", "fuel_drill_linked_steps",
                      "first_gain_step_burner-mining-drill", "first_auto_product_step"],
+    # The stages (Dec 18 2026): gather -> automate iron + copper -> an automated assembler, every episode from nothing
+    "Stages": ["stages_done", "stage1_done", "stage2_done", "stage3_done", "stage1_progress", "stage2_progress",
+               "stage3_progress", "stage1_done_step", "stage2_done_step", "assembler_auto_products",
+               "reward_stage_progress", "reward_stage_bonus"],
     "Learning": ["learner_loss", "learner_loss_act", "learner_loss_item", "learner_loss_map", "learner_loss_rot",
                  "learner_grad_norm", "learner_grad_clipped_share", "learner_q_taken", "learner_td_abs_p95",
                  "learner_priority_p99", "learner_sample_age_min", "learner_buffer_span_min"],
@@ -129,7 +144,8 @@ PRESETS = {
 SHAPING = ["reward_edge_shaping", "reward_working_shaping",                          # runs up to 1 Dec
            "reward_edge_record", "reward_working_reward", "reward_first_reward",     # current reward
            "reward_idle_wait",                                                       # from mid Dec 2026
-           "reward_surplus_mine", "reward_deconstruct", "reward_chain_bonus"]        # from 16 Dec 2026
+           "reward_surplus_mine", "reward_deconstruct", "reward_chain_bonus",        # from 16 Dec 2026
+           "reward_stage_progress", "reward_stage_bonus"]                            # from 18 Dec 2026
 KPIS = [("reward_core", "normal"), ("automated_machines_mean", "normal"), ("working_edges_final", "normal"),
         ("production_weighted", "normal"), ("products_per_machine", "normal"), ("failed_action_rate", "inverse")]
 # Failure rates are pooled (all failures / all attempts): {rate column: attempts column}
@@ -149,7 +165,14 @@ HELP = {"reward_core": "Failures, crafting, milestones and production only, so r
         "reward_surplus_mine": "Cost of MINEs of something jimbo already had a stack (50) of. Should go towards 0: "
                                "mining what he then uses is free. From 16 Dec 2026, older runs show –.",
         "reward_chain_bonus": "Once per episode: 2 for the first burner drill he crafts, 3 for the first automated "
-                              "product. From 16 Dec 2026, older runs show –."}
+                              "product. From 16 Dec 2026, older runs show –.",
+        "stages_done": "Stages finished per episode: 1 gather resources for 4 drills + 4 furnaces + 20 coal, "
+                       "2 automated iron AND copper plates, 3 an assembler with power that makes 10 items by itself. "
+                       "From 18 Dec 2026.",
+        "stage2_done": "Share of episodes that made 10 iron and 10 copper plates with automated drill -> furnace "
+                       "chains, starting from nothing. THE number to watch from 18 Dec 2026.",
+        "reward_stage_progress": "Pay for new records inside a stage (up to 4 per stage). From 18 Dec 2026.",
+        "reward_stage_bonus": "Once per finished stage: 4 / 8 / 8. From 18 Dec 2026."}
 # learner.csv column -> episode column. Each episode gets the learner's values from when it finished.
 LEARNER_COLUMNS = {"utd_ratio": "utd_ratio", "update_ms": "learner_update_ms", "waiting_share": "learner_waiting_share",
                    "update_share": "learner_update_share", "receive_share": "learner_receive_share",
@@ -378,6 +401,12 @@ def _combine(signatures, metrics_dir):
     for a in ACTIONS:
         if f"actions_{a}" in df:
             df[f"share_{a}"] = df[f"actions_{a}"] / df["steps"].where(df["steps"] > 0)
+
+    # Stages: "finished at step" is empty when he never got there, so the share of episodes that did is its own
+    # column (runs without stages stay empty)
+    for k in (1, 2, 3):
+        if f"stage{k}_done_step" in df and "stages_done" in df:
+            df[f"stage{k}_done"] = df[f"stage{k}_done_step"].notna().astype(float).where(df["stages_done"].notna())
 
     parts = [c for c in SHAPING if c in df]
     if parts:

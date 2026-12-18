@@ -1,0 +1,164 @@
+"""
+The stages without a game (stages.py): walks one made up episode from an empty inventory through all three stages
+and checks the stage, the next missing item, what pays and what doesn't.
+
+  python tools/test_stages.py
+"""
+import os
+import sys
+from collections import Counter
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from ActionMasking import get_action_masks, LOCKED_UNTIL_STAGE3  # noqa: E402
+from mappings import ITEM_MAP, CRAFT, BUILD  # noqa: E402
+from stages import StageTracker, next_missing, base_cost, IRON_NEED, STONE_NEED, N_STAGES  # noqa: E402
+
+FAILED = []
+
+
+def check(name, ok, detail=""):
+    print(("PASS " if ok else "FAIL ") + name + (f"  [{detail}]" if detail else ""))
+    if not ok:
+        FAILED.append(name)
+
+
+def state(inv=None, placed=None, busy=False, fuelled=False, auto=None, linked=(), powered=False, worked=False,
+          made=0):
+    return {"inv": Counter(inv or {}), "placed": Counter(placed or {}), "furnace_busy": busy,
+            "furnace_fuelled": fuelled, "auto": Counter(auto or {}), "linked": set(linked),
+            "assembler_powered": powered, "assembler_worked": worked, "assembler_auto": made}
+
+
+def step(t, s, n=[0]):
+    n[0] += 1
+    gains, finished = t.update(s, n[0])
+    return round(sum(g for _, g in gains), 9), finished
+
+
+check("costs from the recipe tree", base_cost("burner-mining-drill") == {"iron-plate": 9, "stone": 5}
+      and IRON_NEED == 36 and STONE_NEED == 40, f"{dict(base_cost('burner-mining-drill'))} {IRON_NEED} {STONE_NEED}")
+check("next_missing: drill from nothing -> iron plates first",
+      next_missing("burner-mining-drill", {}) == "iron-plate")
+check("next_missing: gears held count", next_missing("burner-mining-drill", {"iron-gear-wheel": 3, "iron-plate": 3})
+      == "stone")
+check("next_missing: 9 plates + 5 stone -> craftable", next_missing("burner-mining-drill", {"iron-plate": 9, "stone": 5})
+      is None)
+check("next_missing: belts come in twos", next_missing("transport-belt", {"iron-plate": 3}) is None)
+
+t = StageTracker()
+check("baseline: empty kit", step(t, state()) == (0.0, []) and t.stage == 0 and t.goal == "stone", t.goal)
+g, f = step(t, state({"stone": 3}))
+check("stone pays stage 1 progress", abs(g - 0.2 * 3 / 40) < 1e-6 and t.goal == "stone", f"{g}")
+step(t, state({"stone": 5}))
+check("5 stone -> craft the furnace", t.goal == "stone-furnace", t.goal)
+g, _ = step(t, state({"stone-furnace": 1}))
+check("crafting the furnace neither pays nor costs progress", g == 0.0 and t.goal == "coal", f"{g} {t.goal}")
+g, _ = step(t, state({"coal": 2}, {"stone-furnace": 1}))
+check("furnace built, coal in hand -> iron ore", t.goal == "iron-ore" and g > 0, f"{g} {t.goal}")
+g, _ = step(t, state({"coal": 2, "iron-ore": 10}, {"stone-furnace": 1}))
+check("ore pays its partial credit, goal turns to the plate", abs(g - 0.6 * 0.3 * 10 / 36) < 1e-6
+      and t.goal == "iron-plate", f"{g} {t.goal}")
+g, _ = step(t, state({"coal": 1}, {"stone-furnace": 1}, busy=True, fuelled=True))
+check("ore in the furnace: no gain, no loss, still the plate", g == 0.0 and t.goal == "iron-plate", f"{g} {t.goal}")
+g, _ = step(t, state({"coal": 1, "iron-plate": 10}, {"stone-furnace": 1}, fuelled=True))
+check("10 plates beat the ore's record, the burnt coal takes nothing away", abs(g - 0.6 * (10 - 3) / 36) < 1e-6
+      and t.goal == "iron-ore", f"{g} {t.goal}")
+g, _ = step(t, state({"coal": 1, "iron-gear-wheel": 5}, {"stone-furnace": 1}))
+check("gears are worth their plates (no gain, no loss)", g == 0.0, f"{g}")
+g, _ = step(t, state({"coal": 1}, {"stone-furnace": 1}))
+check("spending them on something else doesn't cost", g == 0.0)
+g, _ = step(t, state({"coal": 1, "iron-plate": 10}, {"stone-furnace": 1}))
+check("... and getting them again doesn't pay again", g == 0.0)
+g, f = step(t, state({"coal": 20, "iron-plate": 36, "stone": 34}, {"stone-furnace": 1}))
+check("iron and coal full, stone one short: not done", f == [] and t.stage == 0 and t.goal == "stone",
+      f"{t.goal} progress {t.progress:.3f}")
+g, f = step(t, state({"coal": 20, "iron-plate": 36, "stone": 35}, {"stone-furnace": 1}))
+check("stage 1 done", f == [0] and t.stage == 1 and abs(t.reached(0) - 1.0) < 1e-9, f"{f} best {t.best}")
+check("stage 2 starts with the drill, which he can craft", t.goal == "burner-mining-drill", t.goal)
+g, f = step(t, state({"coal": 20, "burner-mining-drill": 2, "iron-plate": 18, "stone": 25}, {"stone-furnace": 1}))
+check("2 drills: 20% of stage 2, next a second furnace", abs(t.reached(1) - 0.2) < 1e-9
+      and t.goal == "stone-furnace", f"{t.best[1]} {t.goal}")
+s2 = dict(inv={"coal": 10}, placed={"stone-furnace": 2, "burner-mining-drill": 2})
+step(t, state(**s2))
+check("everything built -> automated iron", t.goal == "iron-plate", t.goal)
+g, _ = step(t, state(**s2, linked={"iron-ore"}))
+check("a linked iron drill pays", abs(g - 0.4 * 0.5) < 1e-6, f"{g}")
+g, _ = step(t, state(**s2, linked={"iron-ore"}, auto={"iron-plate": 10}))
+check("10 automated iron plates -> copper", abs(g - 0.4 * 0.5) < 1e-6 and t.goal == "copper-plate" and t.stage == 1,
+      f"{g} {t.goal}")
+done2 = {"iron-plate": 12, "copper-plate": 10}
+g, f = step(t, state(**s2, auto=done2))
+check("stage 2 done; he has no interface yet, so first what an assembler is made of", f == [1] and t.stage == 2
+      and t.goal == "iron-ore", f"{f} {t.goal}")
+p3 = dict(s2["placed"])
+step(t, state(inv={"coal": 10, "electric-energy-interface": 1}, placed=p3, auto=done2))
+check("the interface is in his hands -> place it", t.goal == "electric-energy-interface", t.goal)
+p3["electric-energy-interface"] = 1
+g, _ = step(t, state(inv={"coal": 10}, placed=p3, auto=done2))
+check("interface placed: 10% of stage 3, next the assembler (iron ore for it)", abs(g - 0.1) < 1e-9
+      and t.goal == "iron-ore", f"{g} {t.goal}")
+step(t, state(inv={"coal": 10, "iron-plate": 22}, placed=p3, auto=done2))
+check("22 plates: the circuits need copper", t.goal == "copper-ore", t.goal)
+step(t, state(inv={"coal": 10, "iron-plate": 22, "copper-plate": 5}, placed=p3, auto=done2))
+check("22 iron + 5 copper plates: craft the assembler", t.goal == "assembling-machine-1", t.goal)
+step(t, state(inv={"coal": 10, "assembling-machine-1": 1}, placed=p3, auto=done2))
+check("assembler in hand -> place it", t.goal == "assembling-machine-1", t.goal)
+p3["assembling-machine-1"] = 1
+step(t, state(inv={"coal": 10}, placed=p3, auto=done2))
+check("placed without power: a pole needs wood", t.goal == "wood", t.goal)
+step(t, state(inv={"coal": 10, "small-electric-pole": 2}, placed=p3, auto=done2))
+check("poles in hand -> place them", t.goal == "small-electric-pole", t.goal)
+g, _ = step(t, state(inv={"coal": 10}, placed=p3, auto=done2, powered=True))
+check("powered: 20% more, next an inserter (plates for it)", abs(g - 0.2) < 1e-9 and t.goal == "iron-ore", f"{g} {t.goal}")
+g, _ = step(t, state(inv={"coal": 10, "inserter": 1}, placed=p3, auto=done2, powered=True, worked=True))
+check("hand-fed it once: 20% more, the goal is gears from the assembler", abs(g - 0.2) < 1e-9
+      and t.goal == "iron-gear-wheel", f"{g} {t.goal}")
+g, f = step(t, state(inv={"coal": 10}, placed=p3, auto=done2, powered=True, worked=True, made=4))
+check("4 automated items: 0.5 * 4/10, not done", abs(g - 0.2) < 1e-9 and f == [], f"{g} {f}")
+g, f = step(t, state(inv={"coal": 10}, placed=p3, auto=done2, powered=True, worked=True, made=10))
+check("10 automated items: stage 3 done, nothing left", f == [2] and t.stage == N_STAGES and t.goal is None
+      and t.progress == 1.0 and abs(t.reached(2) - 1.0) < 1e-9, f"{f} {t.best[2]}")
+check("no more gains after that", step(t, state(inv={"coal": 10}, placed=p3, auto=done2, made=50)) == (0.0, []))
+check("done steps in order", t.done_step[0] < t.done_step[1] < t.done_step[2], str(t.done_step))
+
+# a kit / a lucky shortcut
+t = StageTracker()
+g, f = step(t, state({"burner-mining-drill": 50, "stone-furnace": 50, "coal": 500}))
+check("the full kit covers stage 1 at the baseline", f == [0] and t.stage == 1)
+t = StageTracker()
+step(t, state())
+g, f = step(t, state(auto={"iron-plate": 10, "copper-plate": 10}))
+check("automating without the stockpile finishes stage 1 too", f == [0, 1] and t.stage == 2, str(f))
+
+# the totals a stage can pay: progress records sum to 1 per stage
+t = StageTracker()
+tot = 0.0
+for i in range(0, 41):
+    g, _ = step(t, state({"stone": i, "coal": min(i, 20), "iron-plate": min(i, 36), "iron-ore": 40}))
+    tot += g
+check("stage 1 progress sums to 1 (+ what he brings into stage 2)", abs(tot - 1.0) < 1e-6 and t.stage == 1, f"{tot}")
+
+# the lock: nothing of LOCKED_UNTIL_STAGE3 can be crafted or built before stage 3, all of it after
+inv = {"iron-plate": 60, "copper-plate": 20, "wood": 5, "iron-gear-wheel": 10, "transport-belt": 3,
+       "small-electric-pole": 2, "burner-mining-drill": 1, "stone": 10}
+unlocked = ["iron-gear-wheel", "copper-cable", "electronic-circuit", "burner-inserter", "inserter", "small-electric-pole",
+            "burner-mining-drill", "stone-furnace", "transport-belt", "assembling-machine-1", "electric-mining-drill",
+            "boiler", "steam-engine", "offshore-pump", "pipe", "lab"]
+kw = dict(entities=[], player_info={"pos": {"x": 0, "y": 0}}, inventory=inv, available_items=unlocked,
+          bounds=(-8, 8, -8, 8), patches=[])
+names = lambda m, a: {n for n, i in ITEM_MAP.items() if m[1][a, i] > 0}
+before, after = get_action_masks(**kw, power_tier=False), get_action_masks(**kw, power_tier=True)
+check("before stage 3: only drill-path crafts, no belts or poles to build",
+      names(before, CRAFT) == {"iron-gear-wheel", "copper-cable", "electronic-circuit", "burner-mining-drill", "stone-furnace"}
+      and not (names(before, BUILD) & LOCKED_UNTIL_STAGE3), f"craft {sorted(names(before, CRAFT))} build {sorted(names(before, BUILD))}")
+check("stage 3: poles, inserters, belts, assemblers and electric drills open up",
+      {"small-electric-pole", "inserter", "burner-inserter", "transport-belt", "assembling-machine-1",
+       "electric-mining-drill"} <= names(after, CRAFT) and {"transport-belt", "small-electric-pole"} <= names(after, BUILD),
+      f"craft {sorted(names(after, CRAFT))} build {sorted(names(after, BUILD))}")
+
+check("making power stays locked in every stage (boiler, steam engine, pump, pipes, lab)",
+      not ({"boiler", "steam-engine", "offshore-pump", "pipe", "lab"} & (names(after, CRAFT) | names(before, CRAFT))))
+
+print("\n%d failed" % len(FAILED) if FAILED else "\nall passed")
+sys.exit(1 if FAILED else 0)

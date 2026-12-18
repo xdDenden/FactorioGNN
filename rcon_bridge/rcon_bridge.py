@@ -19,7 +19,9 @@ from mappings import GRID, ITEM_MAP
 logger = logging.getLogger(__name__)
 
 # Starting kits after every /reset, from the solved task down to nothing (the from-scratch curriculum, see
-# KIT_SCHEDULE in RunConfig.py). Each level takes away one link of the chain the level above already has:
+# KIT_SCHEDULE in RunConfig.py). SHELVED since Dec 18 2026 (stages.py): every episode starts with NOTHING, "empty"
+# is the default everywhere, and the other kits only exist for whoever asks for one by name (a KIT_SCHEDULE, a
+# test). Each level takes away one link of the chain the level above already has:
 #   full       the milestone run's kit (run 20261215_212044: drill -> furnace learned), minus the poles, splitters
 #              and assemblers that were only ever filler (no power without pump/boiler/engine anyway)
 #   vanilla    Factorio 2.0's freeplay start without pistol + ammo: fuel has to be mined (1 wood ~ 16 drill steps)
@@ -43,7 +45,6 @@ KITS = {
     },
 }
 KIT_LEVEL = {name: i for i, name in enumerate(KITS)}
-STARTING_ITEMS = KITS["full"]  # old name, still the default kit
 
 
 # Shapes of the JSON replies (for type hints only)
@@ -261,11 +262,15 @@ class Rcon_reciever:
             time.sleep(0.001)
         return False
 
+    def power_tier(self) -> str:
+        """Stage 3 starts: assemblers and electric drills count as researched, and he gets one energy interface."""
+        return self._send_command_with_retry("/power_tier") or ""
+
     def rotate(self, x: float, y: float, direction: int) -> None:
         self._send_command_with_retry(f"/rotate {x} {y} {direction} ")
 
-    def reset(self, kit: str = "full") -> None:
-        """Fresh character on the loaded map, with KITS[kit] in the inventory."""
+    def reset(self, kit: str = "empty") -> None:
+        """Fresh character on the loaded map, with KITS[kit] in the inventory (default: nothing)."""
         self._send_command_with_retry("/reset")
         time.sleep(1.0)
         for name, amount in KITS[kit].items():

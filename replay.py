@@ -11,6 +11,7 @@ If you change the layout of a stored sequence, bump SEQ_FORMAT_VERSION: old chec
 buffer instead of feeding the learner something it can't read.
 """
 import random
+import time
 from collections import deque
 
 import numpy as np
@@ -28,7 +29,9 @@ from mappings import ACTION_MAP, ITEM_MAP, GRID_CELLS
 #    player slot 3 = crafting queue; sequences may carry "kit". Older buffers paid other rewards, so they're dropped
 # 8: DECONSTRUCT (9 actions, so the packed masks got longer), surplus_mine / deconstruct costs, chain bonuses,
 #    no craft reward for power items
-SEQ_FORMAT_VERSION = 8
+# 9: stages (Dec 18 2026): the task block (stage, progress, next missing item) on every node, FEATURE_DIM 233, and the
+#    stage rewards
+SEQ_FORMAT_VERSION = 9
 
 
 # ---------------------------------------------------------------- sparse tensors
@@ -41,7 +44,7 @@ def pack_sparse(t, values=True):
     """
     Sparse copy of a 2-D tensor for the replay: (rows, cols, n_ones, positions [nnz, 2], other values or None).
     Both things stored per state are almost all zeros:
-      - node features: 8 continuous values + a few one-hot entries out of FEATURE_DIM (173) per node
+      - node features: 8 continuous values + a few one-hot entries out of FEATURE_DIM (233) per node
       - incidence matrix [nodes, hyperedges]: every node sits in only a few hyperedges (values=False, all ones)
     Stored densely they grew with the size of the factory and made each autosave ~20 GB, which filled the disk
     and crashed Docker ("no space left on device", Dec 2026) >_<
@@ -205,6 +208,9 @@ class SequenceReplay:
         self.trained = np.zeros(self.capacity, dtype=np.bool_)        # sampled at least once (or loaded with one)
         self.reward_sums = np.zeros(self.capacity, dtype=np.float64)  # telemetry: what a sequence paid
         self.kits = np.full(self.capacity, -1, dtype=np.int8)         # its kit level (-1 = unknown)
+        # telemetry: when a sequence got here (time.time()), for ages in real minutes. Loaded ones get the load
+        # time, so right after a resume the buffer looks younger than it is
+        self.push_time = np.zeros(self.capacity, dtype=np.float64)
         self._leaves = 1
         while self._leaves < self.capacity:
             self._leaves *= 2
@@ -265,6 +271,7 @@ class SequenceReplay:
         self.priorities[i] = p
         self.trained[i] = trained
         self.reward_sums[i] = float(seq["rewards"].sum()) if "rewards" in seq else 0.0
+        self.push_time[i] = time.time()
         self._set(g, i, p ** self.alpha)
         self._group_n[g] = self._group_n.get(g, 0) + 1
         self.next = (i + 1) % self.capacity

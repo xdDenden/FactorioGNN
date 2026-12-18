@@ -58,8 +58,8 @@ without Docker). Both use the same files, flags and mods. Each actor gets its ow
 `27015 + id` and `34197 + id`).
 
 Each episode loads a random map from `SAVES_POOL/` (50 prepared "AiPlayground" maps), resets the character with
-one of five starting kits (`KITS` in `rcon_bridge/rcon_bridge.py`, from `full` = 50 drills, 50 furnaces, coal, belts
-and burner inserters down to `empty`; see *Starting kits* below), and plays `MAX_TIMESTEPS` agent steps. With `TICKS_PER_STEP = 50`, every step is exactly
+an empty inventory (the starting kits in `rcon_bridge/rcon_bridge.py` are shelved, see *Stages* and *Starting kits*
+below), and plays `MAX_TIMESTEPS` agent steps. With `TICKS_PER_STEP = 50`, every step is exactly
 50 game ticks, so game time per step is the same on fast and slow machines. This can be adjusted up or down but with caution. Lower values mean each step gets learned on faster and batching is less effective but this will reduce speed significantly. Higher values will increase the gap between a tick ingame and the learner, learning on that data. The discount function we have accounts for this but we havent done research on what the perfect middleground is. We have decided on a default of 50 for now.
 
 ### 2. What the agent sees
@@ -67,8 +67,9 @@ and burner inserters down to `empty`; see *Starting kits* below), and plays `MAX
 `environment.py` (`FactorioEnv`) turns each game state into a graph:
 
 - **Nodes**: every building, every ore patch centre (found by DBSCAN + convex hulls in `OrePatchDetector.py`)
-  and the player. Each node has 173 features: position, energy, crafting state, machine contents
-  and one- ot type, status, mining target, recipe and rotation. The player node carries the inventory.
+  and the player. Each node has 233 features: position, energy, crafting state, machine contents
+  and one ot type, status, mining target, recipe and rotation. The player node carries the inventory, and every node carries the task (the stage, its progress
+  and the next missing item, see *Stages*).
 - **Two hypergraphs**, concatenated into one incidence matrix `H`:
   - `H_grid`: spatial neighbourhoods (everything in the same 10×10 tile cell),
   - `H_func`: functional links from `Edging.py`: belts, inserters, pipes, power wires and power supply areas,
@@ -83,7 +84,7 @@ pick an action **autoregressively**:
 
 1. **action** (9): `moveto, mine, craft, build, insert_into, take, change_recipe, wait, deconstruct` (picks one of
    his buildings back up, contents and all)
-2. **item** (52), conditioned on the action
+2. **item** (53), conditioned on the action
 3. **map cell** (17×17), scored per cell: every node's embedding is placed on the view cell it stands on, the
    [LSTM state, action, item] vector is added to every cell, and two 3×3 convolutions score each cell from what
    is on it and around it
@@ -109,10 +110,46 @@ rotations that fit on the chosen cell, and so on. The same masks are applied to 
   to a small buffer when it is faster than the actors.
 - Weights flow back to the actors every `SYNC_INTERVAL` steps.
 
-#### Starting kits (a reverse curriculum)
+#### Stages (from nothing to a small factory)
+
+Since Dec 18 2026 every episode starts with an empty inventory, and the way to a factory is cut into three stages
+(`stages.py`):
+
+| Stage | Goal | Finished when |
+|---|---|---|
+| 1 gather | resources for a few drills and furnaces, plus coal | iron for 4 drills (36 plates, as plates, gears or drills), stone for 4 drills + 4 furnaces (40, as stone, furnaces or drills) and 20 coal in the inventory |
+| 2 automate | burner drill to furnace chains for iron AND copper | 10 iron plates and 10 copper plates made by automated chains |
+| 3 assemble | an assembling machine with power that runs by itself | 10 items made by an assembler that has power and is fed by an inserter, not by hand (it stops after 3 if nothing takes them out, so the output has to be emptied too) |
+
+Two things tell the agent where it is, both hand-written domain knowledge and both switchable for an ablation:
+
+- **In the observation** (`STAGE_FEATURES`): the stage, its progress and the **next missing item**, on every node.
+  The item comes from a small planner over the recipe tree, which is known exactly: no furnace to `stone`, then
+  `stone-furnace`, then `coal`, `iron-ore`, `iron-plate`, ... So what to get next is given, how to get it is
+  learned (h-DQN with a scripted meta-controller).
+- **In the reward** (`STAGE_REWARDS`): progress inside a stage pays on every new record (4 per stage in total),
+  and finishing a stage pays once (4 / 8 / 8), which is the reward for reaching the next stage's starting state
+  that skill chaining uses. Every part of a stage has its own record that never goes down, so using up coal or
+  plates costs nothing and getting them again pays nothing.
+
+**Power is handed out, not built (for now).** When stage 3 starts, the mod gives him ONE `electric-energy-interface`
+(the base game's endless generator, `/power_tier` in `control.lua`) and counts assemblers and electric drills as
+researched. He still has to place it and connect his machines with poles. Until then everything that only makes
+sense with power or beyond the drill to furnace chain is locked in the masks (`ActionMasking.LOCKED_UNTIL_STAGE3`:
+poles, assemblers, electric drills, inserters, belts). Boilers, steam engines, pumps, pipes and labs stay locked in
+every stage for now (`LOCKED_FOR_NOW`).
+
+A later stage's goal also finishes the earlier ones (automating without the stockpile is fine). The headline
+number is **`stage2_done`**: the share of greedy episodes that automate iron and copper from nothing.
+`python tools/test_stages.py` checks all of this without a game.
+
+#### Starting kits (shelved)
+
+The kits below were the first attempt at the same problem (Dec 16-17 2026) and still work: set `KIT_SCHEDULE` back
+to a mix and the evals follow it. The default is now `"0:empty=1"`.
 
 Run 20261215_212044 (tagged) learned burner drill → furnace automation, but with a starter kit of 50 drills,
-50 furnaces and 500 coal. To get there from an empty inventory, every training episode starts with one of five
+50 furnaces and 500 coal. To get there from an empty inventory, every training episode started with one of five
 kits, each one step further back down the chain:
 
 | Kit | Inventory | What is left to do |
@@ -123,11 +160,11 @@ kits, each one step further back down the chain:
 | `stone` | 20 stone | craft a furnace, mine ore, smelt the plates for a drill |
 | `empty` | nothing | mine stone, coal and ore by hand first |
 
-`KIT_SCHEDULE` (`curriculum.py`) sets the mix over the run's progress: by default 40/30/15/10/5 % (full → empty)
+`KIT_SCHEDULE` (`curriculum.py`) sets the mix over the run's progress: the kit default was 40/30/15/10/5 % (full → empty)
 at the start, sliding to an even split at half the run. The mix depends only on progress, never on how the agent
-is doing, so every representation variant gets the same schedule. Greedy evals play every kit in turn (actor i
-plays kit `(i + sweep) % 5`), so each sweep measures the whole staircase. The headline number is the **empty
-kit**: greedy episodes with automation, automated products, and the step of the first one.
+is doing, so every representation variant gets the same schedule. Greedy evals play every kit of the schedule in
+turn (actor i plays kit `(i + sweep) % kits`), so each sweep measures the whole staircase. The headline number was
+the **empty kit**: greedy episodes with automation, automated products, and the step of the first one.
 `learner.csv` logs each kit's share of the buffer and of the trained-on sequences.
 `RUN_TOTAL_EPISODES = 0` (run until Stop) has no progress, so the schedule stays at its first mix.
 
@@ -139,9 +176,9 @@ term is tied to something the game itself reports (a machine *working*, a produc
 working machines per step, new records of *working* connections (log scale), first time bonuses per machine type
 and recipe, finished products valued by how far up the chain they are, small *one time* milestones (the first time an item is *gained* in an episode, so a kit item still pays when he
 mines or crafts more of it),
-early hand-crafting, two one-time chain bonuses (first crafted burner drill, first automated product), and tiny
+early hand-crafting (only furnace, gear and drill until he has a drill), two one-time chain bonuses (first crafted burner drill, first automated product), and tiny
 costs for failed actions, waiting in an idle factory, mining more of what he already has a stack of, and picking
-buildings back up. The comments there also document what the agent
+buildings back up. On top of that come the stage rewards (see *Stages*). The comments there also document what the agent
 exploited before (unpowered assembler spam, recipe switching, ...) and how each loophole was closed.
 
 The comparable, unshaped numbers (working machines, products finished, failure rates, ...) are logged per
@@ -170,7 +207,8 @@ copied to another machine as a whole.
 | Path | What it is |
 |---|---|
 | `train_dqn.py` | Entry point for training: the actor loop, the learner loop, start-up |
-| `curriculum.py` | Starting kit schedule (`KIT_SCHEDULE`) for training episodes, kit rotation for evals |
+| `stages.py` | The three stages: what finishes each, progress, and the planner for the next missing item |
+| `curriculum.py` | Starting kit schedule (`KIT_SCHEDULE`) for training episodes, kit rotation for evals (shelved) |
 | `replay.py` | What a replay sequence looks like: sparse packing, `SequenceBuilder`, `SequenceReplay` |
 | `dqn_update.py` | One learner step: batching, LSTM unroll, masked n-step double DQN |
 | `checkpoints.py` | Autosaves and resuming |
@@ -193,6 +231,8 @@ copied to another machine as a whole.
 | `server-settings.json` | Template for every actor's Factorio server settings |
 | `kubeflow/` | Scripts and a detailed runbook for Kubeflow |
 | `tools/bench_learner.py` | Benchmark of one learner update, without Factorio |
+| `tools/bench_ticks.py` | What `TICKS_PER_STEP` costs: times every part of an agent step on a real server |
+| `tools/test_stages.py` | Checks the stages (`stages.py`) on a made-up episode, without Factorio |
 | `tools/play.py` | Watch trained weights play on their own server (the dashboard's Play section) |
 | `tools/graph_export.py` | Exports a running server's factory as a yEd graph (GraphML with icons) |
 | `docs/` | The diagrams in this README (Graphviz sources + SVGs) and the building icons |

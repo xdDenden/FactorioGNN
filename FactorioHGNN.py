@@ -1,10 +1,10 @@
 """
 Jimbo's network, and how a factory becomes its input.
 
-    entities --preprocess_features_for_gnn--> node features [N, FEATURE_DIM]
+    entities --preprocess_features_for_gnn--> node features [N, FEATURE_DIM] (+ write_task_block: stage and goal)
     entities --create_*_hypergraph-->          incidence matrices [N, hyperedges] (grid + functional, stacked)
     FactorioHGNN: 2 hypergraph convolutions -> attention pooling -> LSTM cell -> four Q-heads, one after another:
-        action (9) -> item (52, conditioned on the action) -> cell (289, per cell: see FactorioHGNN.get_map_q)
+        action (9) -> item (53, conditioned on the action) -> cell (289, per cell: see FactorioHGNN.get_map_q)
         -> rotation (4, conditioned on the chosen cell)
 """
 import math
@@ -26,12 +26,15 @@ N_ITEM_TYPES = max(ITEM_MAP.values()) + 1
 N_ACTIONS = max(ACTION_MAP.values()) + 1
 N_ROTATIONS = 4 + 1  # 0 = no rotation reported, 1..4 = the four directions
 
-# Per node: 8 continuous values, then the one-hot blocks in this order (173 in total). The player node uses the
-# item block for its inventory; buildings leave it empty.
+# Per node: 8 continuous values, then the one-hot blocks in this order (175), then the task block (58, 233 in
+# total). The player node uses the item block for its inventory; buildings leave it empty.
 # continuous: x, y, energy, is_crafting, log products_finished, log fuel, log input, log output
 # (player node: x, y, -, log10(1 + hand crafts queued), the rest 0)
+# task block (stages.py, the SAME on every node, see write_task_block): stage one-hot (3 stages + "all done"),
+# progress of the stage (0..1), the next missing item one-hot (slot 0 = none)
 N_CONTINUOUS_FEATURES = 8
-FEATURE_DIM = (
+N_STAGE_SLOTS = 4  # stages.N_STAGES + 1 (asserted in environment.py, which knows both)
+ENTITY_FEATURE_DIM = (
         N_CONTINUOUS_FEATURES +
         N_MACHINE_TYPES +
         N_STATUS_TYPES +
@@ -40,6 +43,8 @@ FEATURE_DIM = (
         N_ITEM_TYPES +
         N_ROTATIONS
 )
+TASK_DIM = N_STAGE_SLOTS + 1 + N_ITEM_TYPES
+FEATURE_DIM = ENTITY_FEATURE_DIM + TASK_DIM
 
 
 def create_grid_hypergraph(entities: List[Any], grid_size: int = 4) -> torch.Tensor:
@@ -177,6 +182,23 @@ def preprocess_features_for_gnn(feature_list: List[Dict[str, Any]],
                 output_tensor[p_idx, item_start_idx + item_id] = math.log10(1.0 + float(count))
 
     return output_tensor
+
+
+def write_task_block(node_features: torch.Tensor, stage: int, progress: float, goal_item_id: int) -> None:
+    """
+    Writes where he is in the stages (stages.py) into the task block of EVERY node, in place: the stage, how far
+    along it he is, and the next missing item. Every node and not only the player's: it's a fact about the
+    episode, not about a place, and the player's row gets averaged with whatever stands around him in the first
+    hypergraph conv. Not calling this leaves the block at zero (Config.STAGE_FEATURES = False, the ablation).
+    """
+    if node_features.shape[0] == 0:
+        return
+    start = ENTITY_FEATURE_DIM
+    node_features[:, start:] = 0.0
+    node_features[:, start + min(max(int(stage), 0), N_STAGE_SLOTS - 1)] = 1.0
+    node_features[:, start + N_STAGE_SLOTS] = float(progress)
+    goal = int(goal_item_id) if 0 < int(goal_item_id) < N_ITEM_TYPES else 0
+    node_features[:, start + N_STAGE_SLOTS + 1 + goal] = 1.0
 
 
 def hypergraph_adjacency(H):

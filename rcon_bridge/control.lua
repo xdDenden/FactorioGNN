@@ -71,7 +71,8 @@ local function scan_entities()
 			"pipe-to-ground",
 			"electric-pole",
             "splitter",
-            "pump"
+            "pump",
+            "electric-energy-interface"  -- stage 3's power source (/power_tier)
 		}
 	}
 
@@ -240,7 +241,8 @@ local function scan_entities_boundingboxes()
 			"pipe-to-ground",
 			"electric-pole",
             "splitter",
-            "pump"
+            "pump",
+            "electric-energy-interface"  -- stage 3's power source (/power_tier)
 		}
 	}
 
@@ -460,8 +462,10 @@ local item_list = {
     [48] = "iron-ore",
     [49] = "copper-ore",
     [50] = "stone-brick",
-    [51] = "basic-oil-processing"
+    [51] = "basic-oil-processing",
+    [52] = "electric-energy-interface"  -- stage 3's power source, see /power_tier (a building too, below)
 }
+buildings[52] = "electric-energy-interface"
 
 local recipe_exclude = {
     [46] = true,  -- wood
@@ -1637,6 +1641,30 @@ end)
 commands.add_command("reset_ai_index", "Reset AI research index to start of the list.", function(event)
     ai_research_index = 1
     game.print("AI research index reset to 1.")
+end)
+
+-- ============================================================
+-- /power_tier: stage 3 starts (stages.py). Jimbo doesn't have to make power for now, only to connect things:
+--   - "automation" (assembling machine 1) and "electric-mining-drill" count as researched for the AI force
+--     (poles and electric inserters come with "electronics", a starting tech, see /reset)
+--   - he gets ONE electric-energy-interface: the base game's endless generator (500 GW), 2x2, placed and wired
+--     up with poles like any other machine
+-- /reset takes the research back for the next episode. Calling it twice gives a second interface, so the env
+-- calls it once per episode.
+-- ============================================================
+commands.add_command("power_tier", "", function(event)
+    local force = game.forces["AI"]
+    local character = game.surfaces[1].find_entities_filtered{name = "character", force = "AI"}[1]
+    if not force or not character then
+        rcon.print("ERROR: No AI force or character")
+        return
+    end
+    for _, name in pairs({"automation", "electric-mining-drill"}) do
+        local tech = force.technologies[name]
+        if tech then tech.researched = true end
+    end
+    local given = character.insert{name = "electric-energy-interface", count = 1}
+    rcon.print("OK: power tier, interfaces given: " .. given)
 end)
 
 -- ============================================================

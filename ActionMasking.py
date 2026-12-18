@@ -131,6 +131,24 @@ def can_hand_craft(item, inventory, unlocked, count=1, _depth=0):
     return True
 
 
+# Not craftable and not buildable until stage 3 starts (stages.py; get_action_masks power_tier=False). Nothing here
+# is needed for a burner drill dropping into a furnace, nothing electric can run before he gets the energy
+# interface, and in run 20261216_210505_linux inserters and belts were what the plates went into before the
+# first drill. Stage 3 opens all of it at once.
+# writing comments this detailed seemed so obtuse to me but its helping lowkey weird how
+# ACTUALLY documenting things is  good lmfao
+LOCKED_UNTIL_STAGE3 = {
+    "small-electric-pole", "medium-electric-pole", "big-electric-pole", "electric-energy-interface",
+    "electric-mining-drill", "assembling-machine-1", "assembling-machine-2",
+    "burner-inserter", "inserter", "long-handed-inserter", "fast-inserter", "bulk-inserter",
+    "transport-belt", "underground-belt", "splitter", "fast-transport-belt", "fast-underground-belt",
+    "fast-splitter",
+}
+# Never craftable or buildable for now: making power is not his job yet (stage 3 hands him an energy interface),
+# and these were the side roads of run 20261216_024615_linux (2.5k boilers, 1k steam engines that never ran).
+# Take a name out of here when the power tier is tackled for real.
+LOCKED_FOR_NOW = {"boiler", "steam-engine", "offshore-pump", "pipe", "pipe-to-ground", "lab", "radar"}
+
 # Entities that accept a recipe via /c_recipe (control.lua filters type = "assembling-machine")
 RECIPE_MACHINES = {"assembling-machine-1", "assembling-machine-2"}
 
@@ -249,7 +267,8 @@ def get_action_masks(
         blocked_walks: Optional[Set[Tuple[int, int]]] = None,
         locked_recipes: Optional[Set[Tuple[float, float]]] = None,
         tree_tiles: Optional[Set[Tuple[int, int]]] = None,
-        placeable: Optional[Dict[int, np.ndarray]] = None
+        placeable: Optional[Dict[int, np.ndarray]] = None,
+        power_tier: bool = True
 ):
     """
     entities:        raw entity dicts from /scan_entities (machine_name, x, y, contents, recipe, ...)
@@ -264,6 +283,8 @@ def get_action_masks(
                      skipped anyway (is_powered)
     tree_tiles:      exact tiles with a tree on them
     placeable:       {item_id: [rotations, 289]} from the game's own placement check (None = centre-tile fallback)
+    power_tier:      stage 3 has started (stages.py). False hides everything in LOCKED_UNTIL_STAGE3 from CRAFT and
+                     BUILD. Default True: callers that don't know about stages get the masks as they were
 
     Returns (action_mask, item_mask, spatial_mask, item_spatial, item_rotations).
       action_mask  [n_actions]            legal actions
@@ -287,7 +308,9 @@ def get_action_masks(
     px = player_info.get('pos', {}).get('x', 0)
     py = player_info.get('pos', {}).get('y', 0)
 
-    unlocked_set = set(available_items) if available_items else set()
+    unlocked_set = (set(available_items) if available_items else set()) - LOCKED_FOR_NOW
+    if not power_tier:  # before stage 3: no crafting of what's locked (and no building it, see BUILD)
+        unlocked_set -= LOCKED_UNTIL_STAGE3
 
     # Which cells hold something (build), a machine with an inventory (insert/take), an assembler (recipe)
     entity_grid = np.zeros((grid_steps, grid_steps), dtype=bool)
@@ -410,6 +433,8 @@ def get_action_masks(
 
     for item_name, count in inventory.items():
         if count <= 0 or item_name not in MACHINE_NAME_MAP:
+            continue
+        if item_name in LOCKED_FOR_NOW or (not power_tier and item_name in LOCKED_UNTIL_STAGE3):
             continue
         # ITEM_MAP ids, so they line up with the network's item head and ID_TO_ITEM
         item_id = ITEM_MAP.get(item_name, 0)

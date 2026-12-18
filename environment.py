@@ -2,7 +2,7 @@
 FactorioEnv: one actor's game as an RL environment. reset() -> observation, step(action) -> (observation, reward,
 done, info), plus the masks' inputs (mask_kwargs) and the unshaped task metrics of an episode (task_metrics).
 
-An observation is (node features [N, 173], incidence matrix [N, grid hyperedges + functional hyperedges]).
+An observation is (node features [N, 233], incidence matrix [N, grid hyperedges + functional hyperedges])
 The reward is defined right below, in one place, with the reasoning behind every part of it.
 """
 import math
@@ -15,11 +15,13 @@ import torch
 
 import Edging
 import rcon_bridge.rcon_bridge as bridge
-from FactorioHGNN import preprocess_features_for_gnn, create_functional_hypergraph, create_grid_hypergraph
+from FactorioHGNN import (preprocess_features_for_gnn, create_functional_hypergraph, create_grid_hypergraph,
+                          write_task_block, N_STAGE_SLOTS)
 from GNNtoFactorio import translateGNNtoFactorio
 from OrePatchDetector import OrePatchDetector
 from features import transform_entities, map_items, compute_bounds, unnormalize_coord
 from parsers import parse_entity, Entity
+from stages import StageTracker, N_STAGES, ASSEMBLERS, POWER_SOURCE, POWER_STAGE
 from ActionMasking import RECIPE_MACHINES, FUEL_ITEMS, SMELTABLE, FURNACES, is_powered
 from mappings import (ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVETO, MINE, CRAFT, BUILD, INSERT_INTO,
                       WAIT, CHANGE_RECIPE, DECONSTRUCT)
@@ -51,6 +53,7 @@ from mappings import (ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVE
 #   chain bonuses      2 for the first burner drill he crafts, 3 for the first automated product (once each)
 #   production         0.05 .. 0.5 per finished product (a quarter of that from hand-fed machines)
 #   milestones         <= ~6.5 in total, once per item
+#   stages             4 per stage for progress inside it (records) + 4 / 8 / 8 once for finishing it: 32 in all
 #
 # Reweighted Dec 2026 after run 20261202_202110_linux (38 actors, 1.17M steps): the less random the agent acted,
 # the fewer machines ran (0.50 -> 0.28 on average) and the fewer it built, while the largest spread between
@@ -92,6 +95,16 @@ from mappings import (ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVE
 # bonuses for the first crafted drill and the first automated product, mining what he already has a stack of
 # costs like an idle wait, no craft reward for power items, and he can pick his buildings back up (DECONSTRUCT,
 # a misplaced drill used to be stuck forever). Returns not comparable again.
+# After run 20261216_210505_linux (same length, per-kit PER, 55k updates instead of 127k): materials crafts its
+# drill in 88% of greedy evals and vanilla links its drill in up to 53%, but empty/stone still never get one. In
+# 194 of their training episodes he had the 9 plates (median 32), 124 also had 3 gears, 6 crafted the drill: the
+# plates went into ~20 paid inserter/belt crafts first. Since then crafting only pays for furnace, gear and drill
+# until he has a drill (PRE_DRILL_CRAFTS). Returns comparable except for those few early crafts.
+# Dec 18 2026: the kits are shelved (KIT_SCHEDULE "0:empty=1", every episode starts with nothing) for stages
+# (stages.py): gather -> automate iron + copper -> an automated assembler, with the stage and the next missing
+# item in the observation, pay for progress inside a stage and a bonus for finishing one. Stage 3 hands him one
+# electric-energy-interface instead of making him build power, and poles, inserters, belts, electric drills and
+# assemblers are locked until then (stages.LOCKED_UNTIL_STAGE3). Returns not comparable.
 # ============================================================================================================
 REWARD = {
     # --------------------------------------------------------------------------------------------------------
@@ -278,7 +291,26 @@ REWARD = {
         "electronic-circuit": 2.5,
     },
     "milestone_default": 0.1,
+
+    # --------------------------------------------------------------------------------------------------------
+    # STAGES  (stages.py: 1 gather, 2 automate iron + copper, 3 an assembler with power that runs by itself)
+    # Intent: the long way from an empty inventory to a factory, cut into three goals he is told about (the stage
+    # and the next missing item are in the observation). stage_progress pays the share of a stage's goal he has
+    # reached, on every new record: stage_progress[k] in total per stage, e.g. stage 1 is 60% iron for 4 drills
+    # (0.067 per plate, 0.02 per ore), 20% stone (0.02 each) and 20% coal (0.04 each). stage_bonus pays once when
+    # a stage is finished, i.e. for standing in the next stage's starting state (skill chaining).
+    # Sizes: a stage is worth about as much as the two chain bonuses together (5), the later ones more, and all
+    # three (32) stay small next to what a running factory pays over an episode (~300).
+    # Why it can't be farmed: every part of a stage (iron, stone, fuel, ...) has its own record that is never
+    # taken back (burning the coal or spending the plates on a drill doesn't lower it, and getting them again
+    # doesn't pay again), buildings count the same held or built (so pick-up / rebuild changes nothing), and
+    # every part is capped at the stage's goal. What a kit brings is the
+    # baseline (see reset). Config.STAGE_REWARDS = False switches both off.
+    # --------------------------------------------------------------------------------------------------------
+    "stage_progress": (4.0, 4.0, 4.0),
+    "stage_bonus": (4.0, 8.0, 8.0),
 }
+assert N_STAGES + 1 == N_STAGE_SLOTS and len(REWARD["stage_progress"]) == len(REWARD["stage_bonus"]) == N_STAGES
 
 # Crafts that pay the (capped) crafting reward. Nothing that only works with power since Dec 2026: not the power
 # items (pole, boiler, steam engine, offshore pump) and not the machines that run on it (electric drill, inserter,
@@ -289,6 +321,14 @@ USEFUL_EARLY_CRAFTS = {
     "stone-furnace", "burner-mining-drill", "burner-inserter", "transport-belt",
     "iron-gear-wheel", "copper-cable", "electronic-circuit",
 }
+# Until he has a burner drill (holds one, one stands on the map, or he crafted one this episode) only these pay.
+# Run 20261216_210505_linux: in 194 stone/empty episodes he smelted 9+ plates (median 32) and 124 had 3+ gears,
+# but only 6 crafted a drill. The plates went into ~20 other paid crafts (inserters, belts) first. The drill
+# eats a furnace + 3 gears + 3 plates, so those three are the only crafts that point at it
+PRE_DRILL_CRAFTS = {"stone-furnace", "iron-gear-wheel", "burner-mining-drill"}
+# ... and these pay once stage 3 has started (stages.py): he has a power source then, so what runs on it is useful
+# again (they were taken out of USEFUL_EARLY_CRAFTS when no kit could power them)
+STAGE3_CRAFTS = {"small-electric-pole", "assembling-machine-1", "inserter", "electric-mining-drill"}
 # What MINE gives (REWARD surplus_mine): ore, stone, coal, wood. Hand crafts never make these
 MINED_ITEMS = {"wood", "coal", "stone", "iron-ore", "copper-ore"}
 
@@ -401,6 +441,7 @@ class FactorioEnv:
         self.first_gain_step = {}     # item -> step of its first gain
         self.crafts = Counter()       # successful CRAFTs per item
         self.auto_products_by_recipe = Counter()  # automated products per recipe
+        self.auto_products_by_machine = Counter()  # ... and per kind of machine that made them (stage 3: assemblers)
         self.fuel_drill_linked_steps = 0          # working drill-steps of linked drills mining fuel (coal, wood)
         self.production_total = 0.0   # weighted value of everything machines finished this episode
         self._finished = {}           # (machine, x, y) -> last seen products_finished
@@ -456,6 +497,11 @@ class FactorioEnv:
         self.generator_working_steps = 0   # steps with at least one working steam engine
         self.first_auto_product_step = None
         self.drill_crafted = False         # first_drill_craft paid this episode
+        self.drill_seen = False            # had a burner drill this episode (see PRE_DRILL_CRAFTS), stays True
+        self.stages = StageTracker()       # where he is on the way to a factory (stages.py)
+        self.power_tier_step = None        # the step stage 3 started at: he got the energy interface (once)
+        self.research_changed = False      # the actor loop asks /scan_research again (train_dqn.run_episode)
+        self.pre_drill_crafts = 0          # crafts that didn't pay because he had no drill yet
         self.surplus_mines = 0             # MINEs that paid surplus_mine
         self.deconstructs = Counter()      # picked-up buildings (TRACKED_BUILDS, the rest as "other")
 
@@ -477,6 +523,8 @@ class FactorioEnv:
             "first_reward": {"sum": 0.0, "count": 0},
             "production_reward": {"sum": 0.0, "count": 0},
             "milestone_reward": {"sum": 0.0, "count": 0},
+            "stage_progress": {"sum": 0.0, "count": 0},
+            "stage_bonus": {"sum": 0.0, "count": 0},
         }
 
     def _add(self, key, value, count=1):
@@ -485,9 +533,10 @@ class FactorioEnv:
         return value
 
     # ------------------------------------------------------------------ reset
-    def reset(self, kit="full"):
+    def reset(self, kit="empty"):
         """
-        Fresh character on the loaded map with starting kit KITS[kit], patches detected once, first observation.
+        Fresh character on the loaded map with starting kit KITS[kit] (default: an empty inventory, see stages.py),
+        patches detected once, first observation.
         Everything that already exists at the start (machines working, items in the inventory) becomes the
         baseline, so only NEW progress is paid. Returns the observation, or None if the server didn't answer.
         """
@@ -536,6 +585,11 @@ class FactorioEnv:
             self.max_edges = self._working_edge_count()
             # the kit: only gains after this are milestones (None = no real reply yet, the next one is the baseline)
             self._inv_prev = self._inventory_counts() if "tick" in self._last_raw_player else None
+            # ... and what the kit already covers of the stages (nothing with the empty kit)
+            if "tick" in self._last_raw_player:
+                self.stages.update(self._stage_state(self._automated_keys()), 0)
+                self._open_power_tier()  # a kit that already covers stage 2 (none does today)
+            self._write_task(obs)
 
             return obs
         except Exception as e:
@@ -564,6 +618,8 @@ class FactorioEnv:
             locked_recipes=self._locked_recipes(),
             tree_tiles=self.tree_tiles,
             placeable=self._get_placeable(inventory),
+            # stage 3 opens what runs on power, and inserters and belts with it (stages.LOCKED_UNTIL_STAGE3)
+            power_tier=self.stages.stage >= POWER_STAGE,
         )
 
     def _blocked_walks(self):
@@ -993,6 +1049,7 @@ class FactorioEnv:
                 self.move_state['active'] = False
 
         reward = self._compute_reward(action_failed or move_failed, action_idx, item_idx, idle_wait)
+        self._write_task(next_obs)  # after the reward: it's the stage this step ended in that he decides from next
 
         info = {
             "reward_breakdown": self.reward_breakdown,
@@ -1052,6 +1109,7 @@ class FactorioEnv:
                     auto_count += new
                     if automated is not None:
                         self.auto_products_by_recipe[recipe if recipe in AUTO_PRODUCT_TRACKED else "other"] += new
+                        self.auto_products_by_machine[e.get('machine_name', '')] += new
                 else:
                     worth *= REWARD["hand_fed_factor"]
                 value += new * worth
@@ -1059,6 +1117,14 @@ class FactorioEnv:
                 if recipe not in NO_RECIPE:
                     recipes.add(recipe)
         return value, count, recipes, auto_count
+
+    def _drill_seen(self):
+        """Had a burner drill this episode: in the inventory (before this step) or standing on the map. Sticky, so
+        placing or picking it up doesn't switch the craft reward back off (see PRE_DRILL_CRAFTS)."""
+        if not self.drill_seen:
+            self.drill_seen = ((self._inv_prev or {}).get("burner-mining-drill", 0) > 0 or
+                               any(e.get('machine_name') == "burner-mining-drill" for e in self._last_raw_entities))
+        return self.drill_seen
 
     def _compute_reward(self, action_failed, action_idx, item_idx=0, idle_wait=False):
         reward = 0.0
@@ -1070,9 +1136,15 @@ class FactorioEnv:
             reward += self._add("failed_action", REWARD["failed_action"])
 
         # 2. Useful hand crafting (decaying, capped), and the first burner drill he crafts (see CHAIN BONUSES)
+        has_drill = self._drill_seen()  # every step, so the drill_seen column says when he got one, not when he crafted
         if action_idx == CRAFT and not action_failed:
             crafted_name = ID_TO_ITEM.get(item_idx, "none")
-            if crafted_name in USEFUL_EARLY_CRAFTS and self.successful_crafts < REWARD["craft_cap"]:
+            useful = crafted_name in USEFUL_EARLY_CRAFTS or (
+                crafted_name in STAGE3_CRAFTS and self.stages.stage >= POWER_STAGE)
+            paid = useful and (crafted_name in PRE_DRILL_CRAFTS or has_drill)
+            if useful and not paid:
+                self.pre_drill_crafts += 1
+            if paid and self.successful_crafts < REWARD["craft_cap"]:
                 r = REWARD["craft_k"] / (1.0 + REWARD["craft_alpha"] * self.successful_crafts)
                 reward += self._add("crafting_reward", r)
                 self.successful_crafts += 1
@@ -1080,6 +1152,9 @@ class FactorioEnv:
             if crafted_name == "burner-mining-drill" and not self.drill_crafted and had == 0:
                 reward += self._add("chain_bonus", REWARD["first_drill_craft"])
                 self.drill_crafted = True
+
+        if action_idx == CRAFT and not action_failed and ID_TO_ITEM.get(item_idx) == "burner-mining-drill":
+            self.drill_seen = True
 
         # Picking a building up (a pick-up / rebuild loop must not beat waiting, see DECONSTRUCT)
         if action_idx == DECONSTRUCT and not action_failed:
@@ -1156,7 +1231,60 @@ class FactorioEnv:
                     self.milestones.add(name)
             self._inv_prev = inventory
 
+        # 6. Stages (see REWARD STAGES): a new record inside the stage, and finishing it. Only on a real char_info
+        # reply, like the milestones: an empty inventory would send the next missing item back to "stone"
+        if inventory is not None:
+            gains, finished = self.stages.update(self._stage_state(automated), self.steps)
+            if getattr(self.cfg, "STAGE_REWARDS", True):
+                for k, gain in gains:
+                    reward += self._add("stage_progress", REWARD["stage_progress"][k] * gain)
+                for k in finished:
+                    reward += self._add("stage_bonus", REWARD["stage_bonus"][k])
+            self._open_power_tier()
+
         return reward
+
+    def _open_power_tier(self):
+        """
+        Stage 3 has started: once per episode, the game hands him the energy interface and counts assemblers and
+        electric drills as researched (control.lua /power_tier), and the masks stop hiding what runs on power
+        (mask_kwargs power_tier). The interface is a gift, not a gain: no milestone, no gained_* for it.
+        """
+        if self.stages.stage < POWER_STAGE or self.power_tier_step is not None:
+            return
+        reply = self.receiver.power_tier()
+        if "OK" not in reply:
+            print(f"[actor {self.actor_id}] WARNING: /power_tier failed ({reply.strip()[:80]}), trying again next step")
+            return
+        self.power_tier_step = self.steps
+        self.research_changed = True
+        if self._inv_prev is not None:
+            self._inv_prev[POWER_SOURCE] = self._inv_prev.get(POWER_SOURCE, 0) + 1
+
+    def _stage_state(self, automated):
+        """What stages.StageTracker.update looks at, from the last scan. automated: _automated_keys()."""
+        placed = Counter(e.get('machine_name', '') for e in self._last_raw_entities)
+        furnaces = [e for e in self._last_raw_entities if e.get('machine_name') in FURNACES]
+        assemblers = [e for e in self._last_raw_entities if e.get('machine_name') in ASSEMBLERS]
+        linked = {e.get('mining_target') for e in self._last_raw_entities if e.get('machine_name') in DRILLS
+                  and self._entity_key(e.get('machine_name'), e.get('x'), e.get('y')) in automated}
+        return {
+            "inv": self._inventory_counts(),
+            "placed": placed,
+            "furnace_busy": any(self._int(e.get('input_count')) + self._int(e.get('output_count')) > 0
+                                for e in furnaces),
+            "furnace_fuelled": any(self._int(e.get('fuel_count')) > 0 for e in furnaces),
+            "auto": self.auto_products_by_recipe,
+            "linked": linked,
+            "assembler_powered": any(is_powered(e) for e in assemblers),
+            "assembler_worked": any(k[0] in ASSEMBLERS for k in self._worked),
+            "assembler_auto": sum(self.auto_products_by_machine[a] for a in ASSEMBLERS),
+        }
+
+    def _write_task(self, obs):
+        """The stage, its progress and the next missing item go into the observation (every node, in place)."""
+        if obs is not None and getattr(self.cfg, "STAGE_FEATURES", True):
+            write_task_block(obs[0], self.stages.stage, self.stages.progress, ITEM_MAP.get(self.stages.goal or "", 0))
 
     # ------------------------------------------------------------------ evaluation
     def task_metrics(self):
@@ -1167,8 +1295,8 @@ class FactorioEnv:
         ticks = np.asarray(self.tick_deltas, dtype=np.float64)
         return {
             # Starting kit of this episode (rcon_bridge.KITS), as name and level (full 4 ... empty 0)
-            "kit": getattr(self, "kit", "full"),
-            "kit_level": bridge.KIT_LEVEL.get(getattr(self, "kit", "full")),
+            "kit": getattr(self, "kit", "empty"),
+            "kit_level": bridge.KIT_LEVEL.get(getattr(self, "kit", "empty")),
             "working_machines_final": self._working_machines(),
             "working_machines_mean": self.working_sum / max(self.steps, 1),
             # Without pumps/boilers/engines: a lone offshore pump always reports "working"
@@ -1222,6 +1350,17 @@ class FactorioEnv:
             # MINEs of something he already had a stack of (paid surplus_mine), and what he picked back up
             "surplus_mines": self.surplus_mines,
             **{f"deconstructs_{b}": self.deconstructs[b] for b in TRACKED_BUILDS + ("other",)},
+            # Crafts that went unpaid because he had no burner drill yet (PRE_DRILL_CRAFTS), and whether he got one
+            "pre_drill_crafts": self.pre_drill_crafts,
+            "drill_seen": int(self.drill_seen),
+            # Stages (stages.py): how many he finished, the step each one was finished at ("" = never) and how far
+            # he got in each (0..1, the record)
+            "stages_done": self.stages.stage,
+            # Stage 3: the step he got the energy interface at, and what assemblers made while automated
+            "power_tier_step": self.power_tier_step,
+            "assembler_auto_products": sum(self.auto_products_by_machine[a] for a in ASSEMBLERS),
+            **{f"stage{k + 1}_done_step": self.stages.done_step[k] for k in range(N_STAGES)},
+            **{f"stage{k + 1}_progress": round(self.stages.reached(k), 4) for k in range(N_STAGES)},
             "ticks_per_step_mean": float(ticks.mean()) if ticks.size else None,
             "ticks_per_step_std": float(ticks.std()) if ticks.size else None,
             "ticks_per_step_min": int(ticks.min()) if ticks.size else None,

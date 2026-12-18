@@ -88,7 +88,9 @@ MACHINE_NAME_MAP: Dict[str, int] = {
     "oil-refinery": 28,
     "chemical-plant": 29,
     "lab": 30,
-    "pump": 31
+    "pump": 31,
+    # Stage 3's power source (stages.py): handed out once, never crafted. An endless generator from the base game
+    "electric-energy-interface": 32,
 }
 
 # Index 0 = not mining anything / an ore we don't know
@@ -204,7 +206,9 @@ ITEM_MAP: Dict[str, int] = {
     "stone-brick": 50,
     # control.lua has "basic-oil-processing" at 51, not "pump". Harmless for now (the agent never gets a pump, and
     # rcon_bridge.placeable treats unknown buildings as "fits nowhere"), but keep it in mind before adding oil
-    "pump": 51
+    "pump": 51,
+    # Stage 3's power source (stages.py, control.lua /power_tier): he gets ONE when stage 2 is done. Not a recipe
+    "electric-energy-interface": 52,
 }
 
 # Machines /insert_into and /take can target (the masks only offer these cells)
