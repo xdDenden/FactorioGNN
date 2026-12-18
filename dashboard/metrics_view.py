@@ -166,7 +166,7 @@ HELP = {"reward_core": "Failures, crafting, milestones and production only, so r
                                "mining what he then uses is free. From 16 Dec 2026, older runs show –.",
         "reward_chain_bonus": "Once per episode: 2 for the first burner drill he crafts, 3 for the first automated "
                               "product. From 16 Dec 2026, older runs show –.",
-        "stages_done": "Stages finished per episode: 1 gather resources for 4 drills + 4 furnaces + 20 coal, "
+        "stages_done": "Stages finished per episode: 1 gather resources for 4 drills + 4 furnaces + 40 coal, "
                        "2 automated iron AND copper plates, 3 an assembler with power that makes 10 items by itself. "
                        "From 18 Dec 2026.",
         "stage2_done": "Share of episodes that made 10 iron and 10 copper plates with automated drill -> furnace "

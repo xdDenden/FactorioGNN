@@ -1,8 +1,21 @@
 """
 The last step from the network's choice to the game: one (action, item, rotation, x, y) -> one RCON command.
 """
+from ActionMasking import FUEL_ITEMS
 from mappings import (ID_TO_ACTION, ID_TO_ITEM, MOVETO, MINE, CRAFT, BUILD, INSERT_INTO, TAKE, CHANGE_RECIPE,
                       DECONSTRUCT)
+
+# How many items one INSERT_INTO moves (or all he has, if that's less: control.lua). It was 1 until run
+# 20261218_025326_linux, where feeding was 22% of all his actions (~500 single ores and ~350 single fuels per
+# episode) and his drills still stood without fuel ~90% of the time. 5 coal keep a burner drill going ~160 steps,
+# 10 ore are ~40 steps of furnace work. Not a whole stack, so where his coal goes is still his decision
+INSERT_FUEL = 5
+INSERT_OTHER = 10
+
+
+def insert_amount(item):
+    """How many of this item (an ITEM_MAP id) one INSERT_INTO tries to move."""
+    return INSERT_FUEL if ID_TO_ITEM.get(item) in FUEL_ITEMS else INSERT_OTHER
 
 
 def generate_jimbo_thought(action_idx, item_idx, rotation_idx):
@@ -31,7 +44,8 @@ def translateGNNtoFactorio(x, y, action, item, rotation, receiver, verbose) -> s
         elif action == BUILD:
             reply = receiver.build(x, y, item, rotation) if item else "ERROR: no building specified"
         elif action == INSERT_INTO:
-            reply = receiver.insert(x, y, item, 1) if item else "ERROR: no item specified for inserting"
+            reply = (receiver.insert(x, y, item, insert_amount(item)) if item
+                     else "ERROR: no item specified for inserting")
         elif action == TAKE:
             reply = receiver.take(x, y)
         elif action == CHANGE_RECIPE:

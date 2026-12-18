@@ -1133,12 +1133,14 @@ commands.add_command("insert_into", "AI Character inserts items into machine: /i
         return
     end
 
-    -- Does the character have the item?
+    -- Does the character have the item? Up to <count> of it: what he has if that's less (Dec 2026, the env asks
+    -- for 5 fuel / 10 of anything else per INSERT_INTO, see GNNtoFactorio.py)
     local item_count = character.get_item_count(item_name)
-    if item_count < count then
-        rcon.print("ERROR: char has " .. item_count .. "x " .. item_name .. "!")
+    if item_count < 1 then
+        rcon.print("ERROR: char has 0x " .. item_name .. "!")
         return
     end
+    count = math.min(count, item_count)
 
     -- Find the machine on that tile
     local entities = surface.find_entities_filtered{

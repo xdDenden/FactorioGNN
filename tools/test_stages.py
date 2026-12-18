@@ -70,18 +70,21 @@ g, _ = step(t, state({"coal": 1}, {"stone-furnace": 1}))
 check("spending them on something else doesn't cost", g == 0.0)
 g, _ = step(t, state({"coal": 1, "iron-plate": 10}, {"stone-furnace": 1}))
 check("... and getting them again doesn't pay again", g == 0.0)
-g, f = step(t, state({"coal": 20, "iron-plate": 36, "stone": 34}, {"stone-furnace": 1}))
+g, f = step(t, state({"coal": 40, "iron-plate": 36, "stone": 34}, {"stone-furnace": 1}))
 check("iron and coal full, stone one short: not done", f == [] and t.stage == 0 and t.goal == "stone",
       f"{t.goal} progress {t.progress:.3f}")
-g, f = step(t, state({"coal": 20, "iron-plate": 36, "stone": 35}, {"stone-furnace": 1}))
+g, f = step(t, state({"coal": 40, "iron-plate": 36, "stone": 35}, {"stone-furnace": 1}))
 check("stage 1 done", f == [0] and t.stage == 1 and abs(t.reached(0) - 1.0) < 1e-9, f"{f} best {t.best}")
 check("stage 2 starts with the drill, which he can craft", t.goal == "burner-mining-drill", t.goal)
-g, f = step(t, state({"coal": 20, "burner-mining-drill": 2, "iron-plate": 18, "stone": 25}, {"stone-furnace": 1}))
+g, f = step(t, state({"coal": 40, "burner-mining-drill": 2, "iron-plate": 18, "stone": 25}, {"stone-furnace": 1}))
 check("2 drills: 20% of stage 2, next a second furnace", abs(t.reached(1) - 0.2) < 1e-9
       and t.goal == "stone-furnace", f"{t.best[1]} {t.goal}")
 s2 = dict(inv={"coal": 10}, placed={"stone-furnace": 2, "burner-mining-drill": 2})
 step(t, state(**s2))
 check("everything built -> automated iron", t.goal == "iron-plate", t.goal)
+step(t, dict(state(**s2), unfuelled=True))
+check("a drill of his ran dry -> coal, even with coal in hand", t.goal == "coal", t.goal)
+step(t, state(**s2))
 g, _ = step(t, state(**s2, linked={"iron-ore"}))
 check("a linked iron drill pays", abs(g - 0.4 * 0.5) < 1e-6, f"{g}")
 g, _ = step(t, state(**s2, linked={"iron-ore"}, auto={"iron-plate": 10}))
@@ -135,9 +138,20 @@ check("automating without the stockpile finishes stage 1 too", f == [0, 1] and t
 t = StageTracker()
 tot = 0.0
 for i in range(0, 41):
-    g, _ = step(t, state({"stone": i, "coal": min(i, 20), "iron-plate": min(i, 36), "iron-ore": 40}))
+    g, _ = step(t, state({"stone": i, "coal": min(i, 40), "iron-plate": min(i, 36), "iron-ore": 40}))
     tot += g
 check("stage 1 progress sums to 1 (+ what he brings into stage 2)", abs(tot - 1.0) < 1e-6 and t.stage == 1, f"{tot}")
+
+# the pick-up lock: a building placed too recently can't be picked up, the others can
+ents = [{"machine_name": "stone-furnace", "x": 1.0, "y": 1.0}, {"machine_name": "burner-mining-drill", "x": -3.0, "y": 2.0}]
+from mappings import DECONSTRUCT  # noqa: E402
+m = get_action_masks(entities=ents, player_info={"pos": {"x": 0, "y": 0}}, inventory={}, available_items=[],
+                     bounds=(-8, 8, -8, 8), patches=[], locked_pickups={(1.0, 1.0)})
+cells = set(map(int, m[2][DECONSTRUCT].nonzero()[0]))
+check("pick-up lock: only the drill can be picked up", m[0][DECONSTRUCT] == 1 and cells == {(2 + 8) * 17 + (-3 + 8)}, str(cells))
+m = get_action_masks(entities=ents[:1], player_info={"pos": {"x": 0, "y": 0}}, inventory={}, available_items=[],
+                     bounds=(-8, 8, -8, 8), patches=[], locked_pickups={(1.0, 1.0)})
+check("... and with only the new furnace there's no DECONSTRUCT at all", m[0][DECONSTRUCT] == 0)
 
 # the lock: nothing of LOCKED_UNTIL_STAGE3 can be crafted or built before stage 3, all of it after
 inv = {"iron-plate": 60, "copper-plate": 20, "wood": 5, "iron-gear-wheel": 10, "transport-belt": 3,

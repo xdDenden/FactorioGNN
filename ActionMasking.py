@@ -266,6 +266,7 @@ def get_action_masks(
         move_state: Optional[Dict] = None,
         blocked_walks: Optional[Set[Tuple[int, int]]] = None,
         locked_recipes: Optional[Set[Tuple[float, float]]] = None,
+        locked_pickups: Optional[Set[Tuple[float, float]]] = None,
         tree_tiles: Optional[Set[Tuple[int, int]]] = None,
         placeable: Optional[Dict[int, np.ndarray]] = None,
         power_tier: bool = True
@@ -281,6 +282,8 @@ def get_action_masks(
     locked_recipes:  assembler (x, y) positions as scan_entities reports them whose recipe was just set, so
                      CHANGE_RECIPE skips them (see environment.RECIPE_LOCK_STEPS). Assemblers without power are
                      skipped anyway (is_powered)
+    locked_pickups:  (x, y) positions as scan_entities reports them of buildings placed too recently to be picked up
+                     (see environment.PICKUP_LOCK_STEPS)
     tree_tiles:      exact tiles with a tree on them
     placeable:       {item_id: [rotations, 289]} from the game's own placement check (None = centre-tile fallback)
     power_tier:      stage 3 has started (stages.py). False hides everything in LOCKED_UNTIL_STAGE3 from CRAFT and
@@ -315,6 +318,7 @@ def get_action_masks(
     # Which cells hold something (build), a machine with an inventory (insert/take), an assembler (recipe)
     entity_grid = np.zeros((grid_steps, grid_steps), dtype=bool)
     recipe_grid = np.zeros((grid_steps, grid_steps), dtype=bool)
+    pickup_grid = np.zeros((grid_steps, grid_steps), dtype=bool)  # DECONSTRUCT: his buildings not locked
 
     # Only entities INSIDE the observation window. world_to_grid clamps everything else onto the border
     # cells, which made the masks claim machines on edge cells that were actually empty.
@@ -325,6 +329,8 @@ def get_action_masks(
             continue
         gx, gy = world_to_grid(e['x'], e['y'], bounds, grid_steps)
         entity_grid[gy, gx] = True
+        if not (locked_pickups and (e['x'], e['y']) in locked_pickups):
+            pickup_grid[gy, gx] = True
         name = e.get('machine_name', e.get('name', ''))
         if name in INSERT_MAP:
             insertable_cells[gy * grid_steps + gx] = e
@@ -500,10 +506,10 @@ def get_action_masks(
 
     # DECONSTRUCT: any building in view, the same cells BUILD treats as taken. They're all his: our maps start with
     # nothing built (/deconstruct itself only ever takes force "AI" ones). No item: it picks up whatever stands
-    # there, contents included
-    if entity_grid.any():
+    # there, contents included. Not what he placed in the last PICKUP_LOCK_STEPS (environment.py)
+    if pickup_grid.any():
         action_mask[DECONSTRUCT] = 1.0
-        spatial_mask[DECONSTRUCT, :] = entity_grid.flatten().astype(np.float32)
+        spatial_mask[DECONSTRUCT, :] = pickup_grid.flatten().astype(np.float32)
     item_mask[DECONSTRUCT, 0] = 1.0
 
     # CHANGE_RECIPE: on powered assemblers only (furnaces/drills/boilers have no recipe you can set), and never to

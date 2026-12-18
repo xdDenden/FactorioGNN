@@ -43,8 +43,12 @@ N_STAGES = len(STAGES)  # stage index 0..2 while working on it, N_STAGES once ev
 # Stage 1: resources for this many drills and furnaces (in whatever form: ore doesn't count, plates, gears,
 # furnaces and drills do, in his inventory or already built) and this much fuel in the inventory.
 # Stage 2 needs 2 drills + 2 furnaces for one iron and one copper chain; twice that, because he won't place them
-# all well, and a furnace is busy smelting the plates for the next drill meanwhile
-STAGE1 = {"drills": 4, "furnaces": 4, "fuel": 20}
+# all well, and a furnace is busy smelting the plates for the next drill meanwhile.
+# Fuel: 40, was 20 until run 20261218_025326_linux. There his drills stood without fuel ~90% of the time once
+# stage 1 was done (3600 no_fuel drill-steps vs 360 working per episode) and he mined 64-91 coal per episode.
+# 2 chains = 4 burner machines: 20 coal fills them (5 per INSERT_INTO) and 20 more keep them going ~200 steps,
+# about what the first 10 plates of each metal take
+STAGE1 = {"drills": 4, "furnaces": 4, "fuel": 40}
 
 # Stage 2: this many drills in hand or built, and this many plates of EACH metal made by an automated chain
 STAGE2 = {"drills": 2, "auto_plates": 10}
@@ -119,6 +123,7 @@ class StageTracker:
         placed            {building: count} of his buildings on the map
         furnace_busy      a furnace of his holds ore or plates right now
         furnace_fuelled   a furnace of his holds fuel right now
+        unfuelled         a drill of his that has worked, or a furnace one feeds, is out of fuel right now
         auto              {recipe: plates} made by automated machines this episode (iron-plate, copper-plate)
         linked            ores ("iron-ore", ...) with a drill of his whose output reaches a machine that worked
         assembler_powered an assembler of his has power right now
@@ -234,12 +239,14 @@ class StageTracker:
                 return self._craft("burner-mining-drill", s)
             if self._owned(s, "stone-furnace") < 2:
                 return self._craft("stone-furnace", s)
-            if self._fuel(s) == 0:
+            if self._fuel(s) == 0 or s.get("unfuelled"):  # get some, or put what he has where it's missing
                 return "coal"
             return "iron-plate" if s["auto"].get("iron-plate", 0) < n else "copper-plate"
         # stage 3: place the power source, get and place an assembler, wire it up, feed it with an inserter
         if s["placed"].get(POWER_SOURCE, 0) == 0 and s["inv"].get(POWER_SOURCE, 0) > 0:
             return POWER_SOURCE
+        if s.get("unfuelled"):  # the plates for the assembler come from his burner chains
+            return "coal"
         if not any(s["placed"].get(a, 0) for a in ASSEMBLERS):
             if any(s["inv"].get(a, 0) for a in ASSEMBLERS):
                 return "assembling-machine-1"

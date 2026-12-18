@@ -82,8 +82,9 @@ below), and plays `MAX_TIMESTEPS` agent steps. With `TICKS_PER_STEP = 50`, every
 told apart), to attention pooling to one graph vector to an **LSTMCell** for memory across steps, into four Q-heads that
 pick an action **autoregressively**:
 
-1. **action** (9): `moveto, mine, craft, build, insert_into, take, change_recipe, wait, deconstruct` (picks one of
-   his buildings back up, contents and all)
+1. **action** (9): `moveto, mine, craft, build, insert_into` (5 fuel or 10 of anything else per action),
+   `take, change_recipe, wait, deconstruct` (picks one of his buildings back up, contents and all, but not one he
+   placed in the last 100 steps)
 2. **item** (53), conditioned on the action
 3. **map cell** (17×17), scored per cell: every node's embedding is placed on the view cell it stands on, the
    [LSTM state, action, item] vector is added to every cell, and two 3×3 convolutions score each cell from what
@@ -117,7 +118,7 @@ Since Dec 18 2026 every episode starts with an empty inventory, and the way to a
 
 | Stage | Goal | Finished when |
 |---|---|---|
-| 1 gather | resources for a few drills and furnaces, plus coal | iron for 4 drills (36 plates, as plates, gears or drills), stone for 4 drills + 4 furnaces (40, as stone, furnaces or drills) and 20 coal in the inventory |
+| 1 gather | resources for a few drills and furnaces, plus coal | iron for 4 drills (36 plates, as plates, gears or drills), stone for 4 drills + 4 furnaces (40, as stone, furnaces or drills) and 40 coal in the inventory |
 | 2 automate | burner drill to furnace chains for iron AND copper | 10 iron plates and 10 copper plates made by automated chains |
 | 3 assemble | an assembling machine with power that runs by itself | 10 items made by an assembler that has power and is fed by an inserter, not by hand (it stops after 3 if nothing takes them out, so the output has to be emptied too) |
 

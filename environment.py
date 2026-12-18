@@ -105,6 +105,12 @@ from mappings import (ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVE
 # item in the observation, pay for progress inside a stage and a bonus for finishing one. Stage 3 hands him one
 # electric-energy-interface instead of making him build power, and poles, inserters, belts, electric drills and
 # assemblers are locked until then (stages.LOCKED_UNTIL_STAGE3). Returns not comparable.
+# After run 20261218_025326_linux (first stages run, 12M steps): stage 1 in 59% of episodes, stage 2 in 1%.
+# His drills stood without fuel ~90% of the time, one INSERT_INTO moved ONE item (22% of all actions were
+# feeding), and furnaces were built and picked up ~150x per episode: as cheap as waiting, and the only way to get
+# coal back out of a furnace. Since then: inserts move 5 fuel / 10 of anything else (GNNtoFactorio.py), nothing
+# can be picked up for PICKUP_LOCK_STEPS after it was placed, stage 1 wants 40 coal instead of 20, and the next
+# missing item says "coal" while a drill of his (or a furnace it feeds) is out of fuel.
 # ============================================================================================================
 REWARD = {
     # --------------------------------------------------------------------------------------------------------
@@ -367,6 +373,13 @@ WALK_BLOCK_RADIUS = 1
 # first pick sticks for RECIPE_LOCK_STEPS; an assembler that never had a recipe is always free.
 RECIPE_LOCK_STEPS = 200   # same ~2.8 min of game time, at most 10 changes per assembler per episode
 
+# A building he placed can't be picked up again for a while (ActionMasking, locked_pickups). Run
+# 20261218_025326_linux: ~155 furnace builds and ~128 pick-ups per episode. A build + pick-up pair costs exactly
+# what waiting costs (see REWARD deconstruct), so it was a "safe" way to pass the time, and the only way to get
+# coal and ore back out of a furnace (TAKE only empties the output). Moving a misplaced drill still works,
+# just not right away.
+PICKUP_LOCK_STEPS = 100   # 5000 ticks at TICKS_PER_STEP 50 (~83 s of game time)
+
 # Machines that are paid for working: they mine, smelt, craft or research something. Infrastructure
 # (offshore pump, boiler, steam engine) is left out so it can't be spammed for a steady income.
 PAID_WORKING = PRODUCTION_ENTITIES - {"offshore-pump", "boiler", "steam-engine"}
@@ -458,6 +471,7 @@ class FactorioEnv:
         self.move_state = {'active': False, 'target': (0.0, 0.0), 'timer': 0}
         self.failed_walks = {}        # (tile x, tile y) -> self.steps when a walk there came back no_path
         self.recipe_changes = {}      # (assembler x, y as scan_entities reports it) -> self.steps of its last recipe set
+        self.placed_at = {}           # (name, x, y) of his buildings in the scan -> the step it first showed up
 
         self._placeable_key = None    # cache key / result of the game's own placement check
         self._placeable = None
@@ -578,6 +592,7 @@ class FactorioEnv:
             self._record_tick()
 
             # Baselines: only NEW progress is paid
+            self._note_placed(baseline=True)
             self._new_production()
             self.first_working = self._working_types()
             self.first_products = {e.get('recipe_name') for e in self._last_raw_entities
@@ -616,6 +631,7 @@ class FactorioEnv:
             move_state=self.move_state,
             blocked_walks=self._blocked_walks(),
             locked_recipes=self._locked_recipes(),
+            locked_pickups=self._locked_pickups(),
             tree_tiles=self.tree_tiles,
             placeable=self._get_placeable(inventory),
             # stage 3 opens what runs on power, and inserters and belts with it (stages.LOCKED_UNTIL_STAGE3)
@@ -629,6 +645,20 @@ class FactorioEnv:
         r = WALK_BLOCK_RADIUS
         return {(x + dx, y + dy) for (x, y) in self.failed_walks
                 for dx in range(-r, r + 1) for dy in range(-r, r + 1)}
+
+    def _note_placed(self, baseline=False):
+        """
+        Remembers when each building first showed up in the scan (PICKUP_LOCK_STEPS), and forgets the ones that
+        are gone, so a rebuild on the same tile is a new building. baseline: what stands at reset is never locked.
+        """
+        keys = {self._entity_key(e.get('machine_name'), e.get('x'), e.get('y')) for e in self._last_raw_entities}
+        self.placed_at = {k: s for k, s in self.placed_at.items() if k in keys}
+        for k in keys - set(self.placed_at):
+            self.placed_at[k] = -PICKUP_LOCK_STEPS if baseline else self.steps
+
+    def _locked_pickups(self):
+        """(x, y) of buildings placed too recently to be picked up again (see PICKUP_LOCK_STEPS)."""
+        return {(k[1], k[2]) for k, s in self.placed_at.items() if self.steps - s < PICKUP_LOCK_STEPS}
 
     def _locked_recipes(self):
         """Assembler positions whose recipe may not change right now (see RECIPE_LOCK_STEPS)."""
@@ -1026,6 +1056,7 @@ class FactorioEnv:
         #    The expensive part (functional edges) is only recomputed when the buildings changed.
         next_obs = self.get_observation(scan_entities=True, char_info=True)
         self._last_obs = next_obs
+        self._note_placed()
         tick_delta = self._record_tick()
 
         # 4. Update Movement State: the game says how the walk is going (control.lua, WALKING)
@@ -1156,7 +1187,8 @@ class FactorioEnv:
         if action_idx == CRAFT and not action_failed and ID_TO_ITEM.get(item_idx) == "burner-mining-drill":
             self.drill_seen = True
 
-        # Picking a building up (a pick-up / rebuild loop must not beat waiting, see DECONSTRUCT)
+        # Picking a building up (a pick-up / rebuild loop must not beat waiting, see DECONSTRUCT; since Dec 18 2026 a
+    # fresh building can't be picked up at all for PICKUP_LOCK_STEPS, which is what actually stopped the loops)
         if action_idx == DECONSTRUCT and not action_failed:
             reward += self._add("deconstruct", REWARD["deconstruct"])
 
@@ -1277,6 +1309,12 @@ class FactorioEnv:
             "auto": self.auto_products_by_recipe,
             "linked": linked,
             "assembler_powered": any(is_powered(e) for e in assemblers),
+            # a drill that has run, or a furnace in an automated chain, with an empty fuel slot (stages: "coal")
+            "unfuelled": any(self._int(e.get('fuel_count')) == 0 and (
+                (e.get('machine_name') in DRILLS and key in self._worked) or (e.get('machine_name') in FURNACES
+                                                                              and key in automated))
+                for e in self._last_raw_entities
+                for key in [self._entity_key(e.get('machine_name'), e.get('x'), e.get('y'))]),
             "assembler_worked": any(k[0] in ASSEMBLERS for k in self._worked),
             "assembler_auto": sum(self.auto_products_by_machine[a] for a in ASSEMBLERS),
         }
