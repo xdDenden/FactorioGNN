@@ -139,6 +139,20 @@ def run_progress(run_id):
     return out
 
 
+def run_finished(progress, settings, num_actors):
+    """
+    Has a run played all its training episodes? settings: the run's (run_info.json "config"). Cluster:
+    RUN_TOTAL_EPISODES in total (0 = until Stop, never finished). One machine: every one of the run's NUM_ACTORS
+    actors its NUM_EPISODES (num_actors: the fallback when the run's settings don't say).
+    """
+    if settings.get("CLUSTER_MODE"):
+        budget = int(settings.get("RUN_TOTAL_EPISODES") or 0)
+        return bool(budget) and progress["episodes"] >= budget
+    per = int(settings.get("NUM_EPISODES") or 0)
+    actors = int(settings.get("NUM_ACTORS") or num_actors)
+    return per > 0 and all(progress["per_actor"].get(i, 0) >= per for i in range(actors))
+
+
 def append_episode_metrics(actor_id, row, kind="episodes"):
     """
     One CSV row per finished episode, in the run's own folder (run_metrics_dir). One file per actor, so two

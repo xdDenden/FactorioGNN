@@ -44,7 +44,7 @@ from dqn_update import sequence_update, UPDATE_STATS
 from mappings import BUILD, DECONSTRUCT, ID_TO_ACTION, cell_to_norm, get_available_items
 from rcon_bridge.rcon_bridge import KIT_LEVEL
 from replay import SequenceBuilder, SequenceReplay, pack_masks
-from run_metrics import (PodStats, read_run_info, run_progress,
+from run_metrics import (PodStats, read_run_info, run_progress, run_finished,
                          append_episode_metrics, append_learner_metrics, container_cpu_limit,
                          run_metrics_dir, shareable_settings, write_actor_state, write_dashboard_state,
                          write_run_info)
@@ -974,16 +974,18 @@ def resume_plan(cfg):
     if run_id and run_info is None:
         print(f"[Resume] The metrics folder of run {run_id} is missing: its settings and episode count are unknown, "
               "so it goes on with the current settings and counts its episodes from 0.")
-    for key, value in ((run_info or {}).get("config") or {}).items():
-        if key in cluster.LOCAL_FIELDS or key.upper().startswith("RCON") or not hasattr(cfg, key):
+    settings = (run_info or {}).get("config") or {}
+    for key, value in settings.items():
+        # NUM_ACTORS belongs to the machine in a cluster, but to the run on one machine (NUM_EPISODES each)
+        local = key in cluster.LOCAL_FIELDS and not (key == "NUM_ACTORS" and not settings.get("CLUSTER_MODE"))
+        if local or key.upper().startswith("RCON") or not hasattr(cfg, key):
             continue
         if getattr(cfg, key) != value:
             changed[key] = (getattr(cfg, key), value)
             setattr(cfg, key, value)
-    budget = int(getattr(cfg, "RUN_TOTAL_EPISODES", 0) or 0)
-    if getattr(cfg, "CLUSTER_MODE", False) and budget and progress["episodes"] >= budget:
-        print(f"[Resume] Run {run_id} has played all {budget} of its episodes already: nothing to finish. "
-              "Use Start Train for a new run.")
+    if run_info is not None and run_finished(progress, vars(cfg), cfg.NUM_ACTORS):
+        print(f"[Resume] Run {run_id} has played all its episodes already ({progress['episodes']}): nothing to "
+              "finish. Use Start Train for a new run.")
         return None
     return {"run_id": run_id, "progress": progress, "changed": changed}
 

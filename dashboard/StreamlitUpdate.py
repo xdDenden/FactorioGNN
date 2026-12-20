@@ -36,7 +36,7 @@ except ImportError:
     docker = None
 from RunConfig import Config  # noqa: E402 (needs the repo on sys.path first)
 from checkpoints import autosave_info  # noqa: E402
-from run_metrics import read_run_info, run_progress  # noqa: E402
+from run_metrics import read_run_info, run_progress, run_finished  # noqa: E402
 from metrics_view import render_metrics  # noqa: E402
 
 st.set_page_config(page_title="Factorio AI Dashboard", layout="wide")
@@ -291,9 +291,9 @@ with st.sidebar:
         run_id = saved.get("run_id")
         info = read_run_info(run_id) if run_id else None
         budget = int(((info or {}).get("config") or {}).get("RUN_TOTAL_EPISODES") or 0)
-        played = run_progress(run_id)["episodes"] if info else None
-        finished = bool(budget and played is not None and played >= budget
-                        and ((info or {}).get("config") or {}).get("CLUSTER_MODE"))
+        progress = run_progress(run_id) if info else None
+        played = progress["episodes"] if progress else None
+        finished = bool(info) and run_finished(progress, info.get("config") or {}, cfg.NUM_ACTORS)
         if run_id is None:
             what = f"an autosave from before run tracking ({saved.get('saved', '?')}), as a new run"
         elif info is None:
@@ -446,13 +446,9 @@ with st.sidebar:
         st.caption("⚪ Ngrok Offline (Port 8501)")
 
     st.divider()
-    auto_refresh = st.toggle("Auto Refresh Telemetry", value=True)
-    # The charts are the expensive part for the browser (a Plotly redraw of every panel), and with 80 actors an
-    # episode finishes every few seconds, so they'd redraw at the telemetry rate. Their own, slower interval
-    chart_refresh = st.select_slider("Chart refresh", ["5 s", "15 s", "30 s", "1 min", "5 min"], value="30 s",
-                                     disabled=not auto_refresh,
-                                     help="How often the metric charts pick up finished episodes. The numbers "
-                                          "above them follow Auto Refresh Telemetry.")
+    auto_refresh = st.toggle("Auto Refresh Telemetry", value=True,
+                             help="The live numbers (progress, actors, workers). The charts below them have their "
+                                  "own switch, Live updates, next to them.")
 
 
 # ==========================================
@@ -657,8 +653,11 @@ with main_tabs[1]:
 # TAB 0: LIVE TELEMETRY (Non-blocking Fragment)
 # ------------------------------------------
 refresh_interval = cfg.UPDATE_INTERVAL_SEC if auto_refresh else None
-CHART_SECONDS = {"5 s": 5, "15 s": 15, "30 s": 30, "1 min": 60, "5 min": 300}
-chart_interval = CHART_SECONDS[chart_refresh] if auto_refresh else None
+# The charts are the expensive part for the browser (a Plotly redraw of every panel), and with 80 actors an episode
+# finishes every few seconds, so they'd redraw at the telemetry rate. They look for new episodes every 30 s
+# instead, and their own "Live updates" switch (metrics_view.render_metrics) freezes them to keep the zoom.
+# (Until Dec 2026 there was also a "Chart refresh" slider in the sidebar: two controls for the same charts.)
+CHART_REFRESH_SEC = 30
 
 
 def actor_table(actor_ids, max_timesteps):
@@ -872,7 +871,7 @@ def render_live_telemetry():
 
 
 # Own fragment, so a telemetry refresh doesn't redraw the charts (and a chart refresh doesn't re-read the actors)
-render_metrics_live = st.fragment(run_every=chart_interval)(render_metrics)
+render_metrics_live = st.fragment(run_every=CHART_REFRESH_SEC)(render_metrics)
 
 with main_tabs[0]:
     render_live_telemetry()

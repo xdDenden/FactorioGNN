@@ -598,7 +598,8 @@ def render_metrics(metrics_dir=METRICS_DIR):
     # Streamlit rebuilds a Plotly chart whenever its data changes, which resets zoom and hidden legend
     # entries. Switching this off freezes the data, so the chart stays put while you inspect it.
     live = h2.toggle("Live updates", True, key="mv_live",
-                     help="Charts redraw when an episode finishes, which resets zoom. Switch off to keep your zoom.")
+                     help="New episodes show up within 30 s, and each redraw resets the zoom. Switch off to "
+                          "freeze the charts while you zoom in.")
     _live_strip()
     if live or "mv_snapshot" not in st.session_state:
         st.session_state["mv_snapshot"] = load_metrics(metrics_dir)
