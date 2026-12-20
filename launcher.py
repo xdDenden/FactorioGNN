@@ -2,7 +2,8 @@
 One entry point for both ways of running the project:
 
     python launcher.py                  # the dashboard (Streamlit on port 8501)
-    python launcher.py --mode train     # training without the dashboard (what the dashboard's Start runs)
+    python launcher.py --mode train     # a fresh training run without the dashboard (the dashboard's Start Train)
+    python launcher.py --mode train --resume   # finish the run of the autosave (the dashboard's Resume)
     python launcher.py --mode play ...  # tools/play.py, watch trained weights play (the dashboard's Play)
 
 Also the entry point of a PyInstaller build, which is why the dashboard is found via resolve_path.
@@ -35,7 +36,7 @@ def main():
 
     if args.mode == "train":
         import train_dqn
-        train_dqn.main()
+        train_dqn.main(resume="--resume" in rest)
     elif args.mode == "play":
         sys.path.insert(0, resolve_path("tools"))
         import play

@@ -35,6 +35,8 @@ try:
 except ImportError:
     docker = None
 from RunConfig import Config  # noqa: E402 (needs the repo on sys.path first)
+from checkpoints import autosave_info  # noqa: E402
+from run_metrics import read_run_info, run_progress  # noqa: E402
 from metrics_view import render_metrics  # noqa: E402
 
 st.set_page_config(page_title="Factorio AI Dashboard", layout="wide")
@@ -267,12 +269,16 @@ with st.sidebar:
     st.subheader("1. DQN Training (`train_dqn`)")
     train_running, train_pid = is_pid_running(TRAIN_PID_FILE)
 
+    # Start Train = a new run, Resume = finish the run of the autosave (train_dqn.main, checkpoints.py)
+    saved = None if train_running else autosave_info(cfg.AUTOSAVE_PATH)
     col_t1, col_t2 = st.columns(2)
     with col_t1:
-        if st.button("Start Train", disabled=(train_running or not docker_ok), width="stretch", type="primary"):
+        if st.button("Start Train", disabled=(train_running or not docker_ok), width="stretch", type="primary",
+                     help="A NEW run with the settings in Startup Parameters. An autosave of an earlier run is "
+                          "moved to old_runs/<its run id>/ first (not deleted, its weights stay playable)."):
             cmd = get_launch_cmd()
             pid = start_background_process(cmd, TRAIN_PID_FILE, STOP_TRAIN_FILE)
-            st.toast(f"Started train_dqn (PID {pid})!", icon="🚀")
+            st.toast(f"Started a new run (PID {pid})!", icon="🚀")
             st.rerun()
     with col_t2:
         if st.button("Stop Train", disabled=(not train_running), width="stretch"):
@@ -280,6 +286,28 @@ with st.sidebar:
                 stop_background_process(TRAIN_PID_FILE, STOP_TRAIN_FILE, cleanup_containers_prefix="factorio_actor_")
             st.toast("Stopped train_dqn and cleaned up containers.", icon="🛑")
             st.rerun()
+
+    if saved is not None:
+        run_id = saved.get("run_id")
+        info = read_run_info(run_id) if run_id else None
+        budget = int(((info or {}).get("config") or {}).get("RUN_TOTAL_EPISODES") or 0)
+        played = run_progress(run_id)["episodes"] if info else None
+        finished = bool(budget and played is not None and played >= budget
+                        and ((info or {}).get("config") or {}).get("CLUSTER_MODE"))
+        if run_id is None:
+            what = f"an autosave from before run tracking ({saved.get('saved', '?')}), as a new run"
+        elif info is None:
+            what = f"run {run_id} (its metrics folder is missing: current settings, episodes from 0)"
+        else:
+            what = f"run {run_id}: {played}" + (f" / {budget}" if budget else "") + " episodes"
+        if st.button("Resume", disabled=(not docker_ok or finished), width="stretch",
+                     help="Finishes the run the autosave belongs to: its weights, replay buffer, settings and "
+                          "episode count. For a run that crashed or was stopped."):
+            pid = start_background_process(get_launch_cmd(extra_args=("--resume",)), TRAIN_PID_FILE, STOP_TRAIN_FILE)
+            st.toast(f"Resuming {run_id or 'the autosave'} (PID {pid})!", icon="⏯️")
+            st.rerun()
+        st.caption(("Already finished: " if finished else "Resume would continue ") + what
+                   + f", saved {saved.get('saved', '?').replace('T', ' ')}.")
 
     if train_running:
         st.success(f"🟢 Training Active (PID: {train_pid})")
@@ -292,7 +320,10 @@ with st.sidebar:
     st.subheader("2. Play (`tools/play.py`)")
     play_running, play_pid = is_pid_running(PLAY_PID_FILE)
     # Exported weights first (newest on top); autosaves work too but load slowly (they hold the replay buffer)
+    # (old_runs/<run>/: what Start Train archived, see checkpoints.archive_autosaves)
     weight_files = sorted(glob.glob("jimbo_dqn_weights*.pth"), key=os.path.getmtime, reverse=True) + \
+        sorted(glob.glob(os.path.join("old_runs", "*", "jimbo_dqn_weights.pth")), key=os.path.getmtime,
+               reverse=True) + \
         sorted(glob.glob("autosave*.pth"), key=os.path.getmtime, reverse=True) + \
         sorted(glob.glob(os.path.join("uploaded_weights", "*.pth")), key=os.path.getmtime, reverse=True)
     uploaded_weights = st.file_uploader("Upload weights (.pth)", type=["pth"], disabled=play_running)

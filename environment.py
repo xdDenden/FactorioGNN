@@ -22,7 +22,7 @@ from OrePatchDetector import OrePatchDetector
 from features import transform_entities, map_items, compute_bounds, unnormalize_coord
 from parsers import parse_entity, Entity
 from stages import StageTracker, N_STAGES, ASSEMBLERS, POWER_SOURCE, POWER_STAGE
-from ActionMasking import RECIPE_MACHINES, FUEL_ITEMS, SMELTABLE, FURNACES, is_powered
+from ActionMasking import RECIPE_MACHINES, FUEL_ITEMS, SMELTABLE, FURNACES, LOCKED_ORES, is_powered
 from mappings import (ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVETO, MINE, CRAFT, BUILD, INSERT_INTO,
                       WAIT, CHANGE_RECIPE, DECONSTRUCT)
 
@@ -111,6 +111,10 @@ from mappings import (ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVE
 # coal back out of a furnace. Since then: inserts move 5 fuel / 10 of anything else (GNNtoFactorio.py), nothing
 # can be picked up for PICKUP_LOCK_STEPS after it was placed, stage 1 wants 40 coal instead of 20, and the next
 # missing item says "coal" while a drill of his (or a furnace it feeds) is out of fuel.
+# After run 20261218_163151_linux (fresh, not resumed): stage 1 in 31-35% instead of 52-58%. With 10 per insert,
+# stone went into the furnaces 10 at a time: 23 bricks and 131 stone mined per 1000 steps, and a third of the
+# episodes never smelted an iron plate. Since then bricks are locked (ActionMasking.LOCKED_ORES): no stone into
+# furnaces, no drills on stone, and a drill that still ends up on stone is never automation.
 # ============================================================================================================
 REWARD = {
     # --------------------------------------------------------------------------------------------------------
@@ -836,6 +840,7 @@ class FactorioEnv:
         drills whose output ends up somewhere useful (_productive_drills). See REWARD["hand_fed_factor"].
         """
         fuel_drills = self._fuel_drills()
+        side_drills = self._side_road_drills()
         edges = []
         incoming = {}  # key -> keys with an edge into it
         for e in self._functional_edges:
@@ -848,7 +853,8 @@ class FactorioEnv:
         fuel_only = {}
         fed = set()
         for src, dst in edges:
-            if src[0] not in FEEDERS or src not in self._worked or src in fuel_drills:  # fuel isn't feeding
+            if src[0] not in FEEDERS or src not in self._worked or src in fuel_drills or src in side_drills:
+                # fuel isn't feeding, and a drill on stone feeds nothing that counts (LOCKED_ORES)
                 continue
             if src[0] not in DRILLS:
                 if src not in fuel_only:
@@ -885,6 +891,12 @@ class FactorioEnv:
         return {self._entity_key(e.get('machine_name'), e.get('x'), e.get('y')) for e in self._last_raw_entities
                 if e.get('machine_name') in DRILLS and e.get('mining_target') in FUEL_ITEMS}
 
+    def _side_road_drills(self):
+        """(name, x, y) of drills on an ore that's locked for now (ActionMasking.LOCKED_ORES: stone). The build mask
+        keeps drills off stone patches, but one at a patch's edge can still end up mining it: never automation."""
+        return {self._entity_key(e.get('machine_name'), e.get('x'), e.get('y')) for e in self._last_raw_entities
+                if e.get('machine_name') in DRILLS and e.get('mining_target') in LOCKED_ORES}
+
     def _productive_drills(self):
         """
         (name, x, y) of drills whose output ends up in a machine that has worked this episode (REWARD
@@ -902,8 +914,9 @@ class FactorioEnv:
 
         inserters = FEEDERS - DRILLS
         reaches = {}  # drill -> the machines its output ends up in
+        side_drills = self._side_road_drills()
         for src in out:
-            if src[0] not in DRILLS:
+            if src[0] not in DRILLS or src in side_drills:
                 continue
             seen, stack, machines = {src}, list(out[src]), set()
             while stack:

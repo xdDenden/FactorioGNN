@@ -13,6 +13,7 @@ dashboard/metrics_view.py reads all of it. Nothing here ever raises into trainin
 annoying, a crashed run is worse.
 """
 import csv
+import glob
 import json
 import os
 import platform
@@ -57,12 +58,25 @@ def run_metrics_dir():
     return os.path.join("metrics", "runs", run_id) if run_id else "metrics"
 
 
-def write_run_info(run_id, device, cfg):
+def write_run_info(run_id, device, cfg, resumed=False):
     """
     metrics/runs/<run_id>/run_info.json: which machine and settings produced the run, so an exported run stays
     readable on its own (the dashboard labels runs with it, e.g. "Windows · CUDA"). No host name and no RCON
     settings, because these folders are meant to be passed around.
+    resumed: the run goes on after a crash or a stop (train_dqn --resume). The file keeps its start and settings
+    and gets the time of the resume added to "resumed".
     """
+    path = os.path.join(run_metrics_dir(), "run_info.json")
+    if resumed and os.path.exists(path):
+        try:
+            with open(path) as f:
+                info = json.load(f)
+            info.setdefault("resumed", []).append(time.strftime("%Y-%m-%dT%H:%M:%S"))
+            with open(path, "w") as f:
+                json.dump(info, f, indent=2, default=str)
+            return
+        except (OSError, ValueError) as e:
+            print(f"Could not update run_info.json ({e}), writing a new one.")
     if device.type == "cuda":
         accel = f"CUDA ({torch.cuda.get_device_name(0)})"
     else:
@@ -85,6 +99,44 @@ def write_run_info(run_id, device, cfg):
             json.dump(info, f, indent=2, default=str)
     except Exception as e:
         print(f"Could not write run_info.json: {e}")
+
+
+def read_run_info(run_id):
+    """metrics/runs/<run_id>/run_info.json as a dict, or None if the run has no folder (anymore)."""
+    try:
+        with open(os.path.join("metrics", "runs", run_id, "run_info.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def run_progress(run_id):
+    """
+    How far a run got, from its metrics folder (what the actors reported, so episodes after the last autosave
+    count too): {"episodes": training episodes in total, "per_actor": {actor id: episodes},
+    "steps": {actor id: its last total_actor_steps}, "max_actor": highest actor id seen (-1: none)}.
+    """
+    out = {"episodes": 0, "per_actor": {}, "steps": {}, "max_actor": -1}
+    folder = os.path.join("metrics", "runs", run_id or "")
+    for kind in ("episodes_actor", "eval_actor"):
+        for path in glob.glob(os.path.join(folder, f"{kind}_*.csv")):
+            try:
+                aid = int(os.path.basename(path)[len(kind) + 1:-4])
+            except ValueError:
+                continue
+            out["max_actor"] = max(out["max_actor"], aid)
+            if kind != "episodes_actor":
+                continue
+            with open(path, newline="") as f:
+                rows = list(csv.DictReader(f))
+            out["per_actor"][aid] = len(rows)
+            out["episodes"] += len(rows)
+            if rows:
+                try:
+                    out["steps"][aid] = int(float(rows[-1].get("total_actor_steps") or 0))
+                except ValueError:
+                    pass
+    return out
 
 
 def append_episode_metrics(actor_id, row, kind="episodes"):

@@ -23,6 +23,7 @@ import platform
 import queue
 import random
 import re
+import sys
 import time
 import traceback
 from collections import Counter
@@ -37,13 +38,14 @@ import cluster
 from ActionMasking import get_action_masks
 from FactorioHGNN import FactorioHGNN
 from RunConfig import Config
-from checkpoints import load_checkpoint, save_checkpoint
+from checkpoints import load_checkpoint, save_checkpoint, autosave_info, archive_autosaves
 from curriculum import KitScheduler, eval_kit, parse_schedule, schedule_kits
 from dqn_update import sequence_update, UPDATE_STATS
 from mappings import BUILD, DECONSTRUCT, ID_TO_ACTION, cell_to_norm, get_available_items
 from rcon_bridge.rcon_bridge import KIT_LEVEL
 from replay import SequenceBuilder, SequenceReplay, pack_masks
-from run_metrics import (PodStats, append_episode_metrics, append_learner_metrics, container_cpu_limit,
+from run_metrics import (PodStats, read_run_info, run_progress,
+                         append_episode_metrics, append_learner_metrics, container_cpu_limit,
                          run_metrics_dir, shareable_settings, write_actor_state, write_dashboard_state,
                          write_run_info)
 
@@ -400,13 +402,15 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
     return t + 1, episode_reward, epsilon, metrics
 
 
-def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None):
+def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None, episodes_done=0):
     """
     One actor process: plays episodes and hands replay data, episode rows and its live status to `link`.
     One machine: link = LocalLink, actor_id given, NUM_EPISODES episodes per actor.
     Cluster worker (worker.py): link = cluster.RemoteLink and actor_id=None: the learner hands out the id (and the
     start of the epsilon decay), `slot` numbers the actors inside the worker (ports, folders), and the actors play
     until the run's RUN_TOTAL_EPISODES are handed out.
+    episodes_done: a resumed run on one machine (train_dqn --resume), what this actor had already played of its
+    NUM_EPISODES (initial_steps is then where its epsilon decay was).
     """
     remote = actor_id is None
     train_maps, eval_maps = split_maps(cfg)  # before joining: an actor without held-out maps can't take an eval role
@@ -455,7 +459,7 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None):
     evals_played = 0
 
     actor_steps = initial_steps
-    episodes_completed = 0
+    episodes_completed = episodes_done
     max_episodes = getattr(cfg, 'NUM_EPISODES', 2)  # per actor (the dashboard's progress bar assumes the same)
 
     try:
@@ -589,7 +593,7 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None):
 
 
 # learning
-def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=None):
+def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=None, resume=False):
     """
     Trains on what the actors send. One machine: exp_queue is the actors' mp.Queue and the run ends when all
     actor processes have ended. Cluster (hub = cluster.Hub): exp_queue is hub.chunks, new weights are also
@@ -620,9 +624,11 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
           + (f"prioritized (alpha {memory.alpha}, beta {memory.beta}, eta {memory.eta}"
              + (", per kit)." if memory.stratify else ").") if memory.alpha else "uniform."))
 
-    total_steps_ingested, updates_done = load_checkpoint(
-        cfg.AUTOSAVE_PATH, policy_net, target_net, optimizer, memory
-    )
+    # Only a resumed run loads the autosave (main archives it for a fresh one, see checkpoints.py)
+    total_steps_ingested, updates_done = (load_checkpoint(cfg.AUTOSAVE_PATH, policy_net, target_net, optimizer,
+                                                          memory) if resume else (0, 0))
+    if resume and updates_done == 0:
+        print("[Learner] WARNING: resuming, but no checkpoint could be loaded: this run goes on with fresh weights.")
     if updates_done > 0:
         shared_policy.load_state_dict({k: v.cpu() for k, v in policy_net.state_dict().items()})
     else:
@@ -910,10 +916,11 @@ def limit_threads_to_container(learner_only=False):
     print(f"[Master] CPU limit {limit} of {machine} cores: actors 1 thread each, learner {torch.get_num_threads()}.")
 
 
-def run_cluster_learner(cfg, shared_policy_net, gpu_device):
+def run_cluster_learner(cfg, shared_policy_net, gpu_device, resume=None):
     """
     CLUSTER_MODE: this process only learns. Actors run in worker notebooks (worker.py) that connect over the
     network, see cluster.py. Ends when RUN_TOTAL_EPISODES are played, or on Stop (dashboard / .stop_train).
+    resume: resume_plan()'s plan when the run is resumed: the hub continues its episode count and actor ids.
     """
     for path in glob.glob("actor_*_state.json"):  # the dashboard's actor tabs of an earlier run
         try:
@@ -921,11 +928,15 @@ def run_cluster_learner(cfg, shared_policy_net, gpu_device):
         except OSError:
             pass
     hub = cluster.Hub(cfg, os.environ["FACTORIO_RUN_ID"], append_episode_metrics, write_actor_state)
+    if resume:
+        steps = list(resume["progress"]["steps"].values())
+        hub.resume(resume["progress"]["episodes"], resume["progress"]["max_actor"] + 1,
+                   int(sum(steps) / len(steps)) if steps else 0)
     cluster.start_server(hub, cfg.LEARNER_PORT, cluster.load_or_create_key(cfg))
     print("[Cluster] Run length: " + (f"{hub.budget} training episodes in total." if hub.budget
                                       else "until Stop (RUN_TOTAL_EPISODES = 0)."))
     try:
-        learner_loop(shared_policy_net, hub.chunks, gpu_device, cfg, [], hub=hub)
+        learner_loop(shared_policy_net, hub.chunks, gpu_device, cfg, [], hub=hub, resume=bool(resume))
         print("[Master] Learner finished.")
     except KeyboardInterrupt:
         print("\n[Master] Ctrl+C detected.")
@@ -943,7 +954,46 @@ def run_cluster_learner(cfg, shared_policy_net, gpu_device):
         print(f"[Master] Shutdown complete ({hub.running_actors()} actors still reported running).")
 
 
-def main():
+def resume_plan(cfg):
+    """
+    What Resume continues (train_dqn --resume, the dashboard's Resume button), or None if there is nothing to
+    resume (it says why). The autosave names its run (checkpoints.autosave_info); the run's metrics folder has
+    its settings (run_info.json) and how far it got (run_metrics.run_progress). The settings go back into cfg,
+    except what belongs to this machine (cluster.LOCAL_FIELDS, RCON_*). An autosave from before the run notes
+    (Dec 20 2026) resumes its weights and buffer as a new run with the current settings.
+    Returns {"run_id": id or None, "progress": run_progress(...), "changed": {setting: (now, run's)}}.
+    """
+    info = autosave_info(cfg.AUTOSAVE_PATH)
+    if info is None:
+        print(f"[Resume] Nothing to resume: no autosave ({cfg.AUTOSAVE_PATH}) here. Use Start Train for a new run.")
+        return None
+    run_id = info["run_id"]
+    progress = run_progress(run_id) if run_id else run_progress(None)
+    changed = {}
+    run_info = read_run_info(run_id) if run_id else None
+    if run_id and run_info is None:
+        print(f"[Resume] The metrics folder of run {run_id} is missing: its settings and episode count are unknown, "
+              "so it goes on with the current settings and counts its episodes from 0.")
+    for key, value in ((run_info or {}).get("config") or {}).items():
+        if key in cluster.LOCAL_FIELDS or key.upper().startswith("RCON") or not hasattr(cfg, key):
+            continue
+        if getattr(cfg, key) != value:
+            changed[key] = (getattr(cfg, key), value)
+            setattr(cfg, key, value)
+    budget = int(getattr(cfg, "RUN_TOTAL_EPISODES", 0) or 0)
+    if getattr(cfg, "CLUSTER_MODE", False) and budget and progress["episodes"] >= budget:
+        print(f"[Resume] Run {run_id} has played all {budget} of its episodes already: nothing to finish. "
+              "Use Start Train for a new run.")
+        return None
+    return {"run_id": run_id, "progress": progress, "changed": changed}
+
+
+def main(resume=False):
+    """
+    resume=False (Start Train): a NEW run with the settings of the moment. The autosave of the run before is moved
+    to old_runs/<its run id>/ first, never loaded (checkpoints.archive_autosaves).
+    resume=True (Resume, --resume): finishes the run the autosave belongs to, see resume_plan.
+    """
     # spawn, not fork: every actor gets a clean interpreter (fork + CUDA/MPS + threads = pain)
     mp.set_start_method('spawn', force=True)
     cfg = Config()  # user_config.json + FGNN_* as they are right now
@@ -955,11 +1005,28 @@ def main():
         except OSError:
             pass
 
+    plan = None
+    if resume:
+        plan = resume_plan(cfg)
+        if plan is None:
+            sys.exit(1)
+        for key, (now, then) in plan["changed"].items():
+            print(f"[Resume] {key} = {then!r} (the run's setting; the dashboard has {now!r})")
+    else:
+        moved = archive_autosaves(cfg.AUTOSAVE_PATH, getattr(cfg, "WEIGHTS_PATH", "jimbo_dqn_weights.pth"))
+        if moved:
+            print(f"[Master] New run: the previous autosave was moved to {moved}/ (Resume would have continued it).")
+
     # Same id in every actor's CSV rows and the name of the run's metrics folder (inherited by spawn).
     # The OS tag keeps runs started at the same second on two machines apart once they are copied together.
     os_tag = {"Darwin": "mac"}.get(platform.system(), platform.system().lower())
-    run_id = f"{time.strftime('%Y%m%d_%H%M%S')}_{os_tag}"
+    run_id = (plan and plan["run_id"]) or f"{time.strftime('%Y%m%d_%H%M%S')}_{os_tag}"
     os.environ["FACTORIO_RUN_ID"] = run_id
+    if plan:
+        p = plan["progress"]
+        print(f"[Resume] Run {run_id}: {p['episodes']} training episodes played so far"
+              + (f" of {cfg.RUN_TOTAL_EPISODES}" if getattr(cfg, "CLUSTER_MODE", False) and cfg.RUN_TOTAL_EPISODES
+                 else "") + ".")
     limit_threads_to_container(learner_only=bool(getattr(cfg, "CLUSTER_MODE", False)))
 
     cpu_device = torch.device("cpu")
@@ -971,7 +1038,7 @@ def main():
         gpu_device = torch.device("cpu")
 
     print(f"Master process starting. Learner on: {gpu_device}, Actors on: {cpu_device}")
-    write_run_info(run_id, gpu_device, cfg)
+    write_run_info(run_id, gpu_device, cfg, resumed=bool(plan))
     print(f"Metrics of this run: {run_metrics_dir()}")
     if gpu_device.type == "cpu":
         # On Windows/Linux, `pip install torch` gives a CPU-only build unless the CUDA index is used, so an NVIDIA
@@ -986,7 +1053,7 @@ def main():
     shared_policy_net.share_memory()
 
     if getattr(cfg, "CLUSTER_MODE", False):
-        run_cluster_learner(cfg, shared_policy_net, gpu_device)
+        run_cluster_learner(cfg, shared_policy_net, gpu_device, resume=plan)
         return
 
     experience_queue = mp.Queue(maxsize=5000)
@@ -995,12 +1062,15 @@ def main():
     # Actors first, then the learner in this process (it waits for data anyway)
     actor_processes = []
     for i in range(cfg.NUM_ACTORS):
-        p = mp.Process(target=actor_loop, args=(i, link, cpu_device, cfg))
+        # resumed: each actor goes on with what it had left of its NUM_EPISODES, at its epsilon
+        done = plan["progress"]["per_actor"].get(i, 0) if plan else 0
+        steps = plan["progress"]["steps"].get(i, 0) if plan else 0
+        p = mp.Process(target=actor_loop, args=(i, link, cpu_device, cfg, steps, None, done))
         p.start()
         actor_processes.append(p)
 
     try:
-        learner_loop(shared_policy_net, experience_queue, gpu_device, cfg, actor_processes)
+        learner_loop(shared_policy_net, experience_queue, gpu_device, cfg, actor_processes, resume=bool(plan))
         print("[Master] Learner finished.")
     except KeyboardInterrupt:
         print("\n[Master] Ctrl+C detected. Signaling Actors to pack up and delete their containers...")
@@ -1026,4 +1096,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    main(resume="--resume" in sys.argv[1:])

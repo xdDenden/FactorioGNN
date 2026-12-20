@@ -165,6 +165,11 @@ FUEL_ITEMS = {"coal": 50, "wood": 100}
 BURNER_ENTITIES = {"burner-mining-drill", "stone-furnace", "steel-furnace", "burner-inserter", "boiler"}
 FURNACES = {"stone-furnace", "steel-furnace"}
 SMELTABLE = {"iron-ore", "copper-ore", "stone"}  # + iron-plate once steel is researched
+# Stone bricks are locked for now (Dec 20 2026): no stone into furnaces, no drills on stone. Nothing in stages 1-3
+# needs a brick, and in run 20261218_163151_linux (10 per INSERT_INTO) he mined 131 stone and smelted 23 bricks
+# per 1000 steps, a third of his episodes never smelted an iron plate, and furnaces sat full of stone. Stone is
+# still mined by hand for furnaces and drills. Take it out of here when bricks are needed (walls, rails, ...)
+LOCKED_ORES = {"stone"}
 FURNACE_INPUT_STACK = 50
 SCIENCE_PACKS = {"automation-science-pack", "logistic-science-pack", "chemical-science-pack"}
 
@@ -207,7 +212,7 @@ def machine_accepts(e: Dict, item_name: str, steel_unlocked: bool = False) -> bo
 
     # Furnace source slot: empty, or the same ore with room left
     if name in FURNACES:
-        smeltable = SMELTABLE | ({"iron-plate"} if steel_unlocked else set())
+        smeltable = (SMELTABLE - LOCKED_ORES) | ({"iron-plate"} if steel_unlocked else set())
         if item_name in smeltable:
             inp = _count(e, 'input_count')
             if inp == 0 or (e.get('input_item') == item_name and inp < FURNACE_INPUT_STACK):
@@ -430,7 +435,7 @@ def get_action_masks(
                 for p in p_list:
                     if p['ore_type'] == 'crude-oil' and has_pumpjack:
                         pumpjack_spatial_mask[flat_idx] = True
-                    elif p['ore_type'] not in ('crude-oil', 'tree') and has_miner:
+                    elif p['ore_type'] not in ('crude-oil', 'tree', *LOCKED_ORES) and has_miner:
                         miner_spatial_mask[flat_idx] = True
 
     item_spatial: Dict[Tuple[int, int], np.ndarray] = {}
