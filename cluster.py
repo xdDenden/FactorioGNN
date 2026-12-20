@@ -190,6 +190,7 @@ class Hub:
         self.started = 0          # training episodes handed out (minus aborted ones)
         self.episodes_done = 0
         self.next_actor = 0
+        self.resume_steps = 0     # a resumed run: where the first actors continue the epsilon decay (resume())
         self.workers = {}         # worker_id -> {"host", "actors", "joined", "last_seen", "slots": {actor_id}}
         self.actors = {}          # actor_id -> {"worker", "steps", "running", "eval_role"}
         self.n_eval_actors = int(getattr(cfg, "EVAL_ACTORS", 0) or 0)
@@ -198,6 +199,17 @@ class Hub:
                          if not k.startswith("_") and not k.startswith("RCON") and k not in LOCAL_FIELDS}
 
     # ---- learner
+    def resume(self, episodes, next_actor, actor_steps):
+        """
+        A resumed run (train_dqn --resume) continues where its metrics folder ends: `episodes` training episodes
+        already count against RUN_TOTAL_EPISODES (and the eval sweeps follow from that), new actors get ids after
+        the run's old ones (their CSVs stay apart), and the first ones continue the epsilon decay at `actor_steps`.
+        """
+        with self.lock:
+            self.started = self.episodes_done = int(episodes)
+            self.next_actor = max(self.next_actor, int(next_actor))
+            self.resume_steps = int(actor_steps)
+
     def set_weights(self, blob):
         with self.lock:
             self.weights = (self.weights[0] + 1, blob)
@@ -271,7 +283,7 @@ class Hub:
             # Late joiners continue at the run's current exploration level instead of starting at epsilon 1.0
             # (eval actors don't count: their steps never move)
             steps = [a["steps"] for a in self.actors.values() if a["steps"] > 0 and not a["eval_role"]]
-            initial = int(sum(steps) / len(steps)) if steps else 0
+            initial = int(sum(steps) / len(steps)) if steps else self.resume_steps
             live = [a for a in self.actors.values() if a["running"] and self._alive(a["worker"], now)]
             live_evaluators = sum(1 for a in live if a["eval_role"])
             live_trainers = len(live) - live_evaluators

@@ -174,5 +174,11 @@ check("stage 3: poles, inserters, belts, assemblers and electric drills open up"
 check("making power stays locked in every stage (boiler, steam engine, pump, pipes, lab)",
       not ({"boiler", "steam-engine", "offshore-pump", "pipe", "lab"} & (names(after, CRAFT) | names(before, CRAFT))))
 
+# bricks are locked: stone can't go into a furnace, iron ore still can
+from ActionMasking import machine_accepts  # noqa: E402
+f = {"machine_name": "stone-furnace", "x": 0.0, "y": 0.0, "input_count": 0, "fuel_count": 0}
+check("no stone into a furnace, iron and copper ore still", not machine_accepts(f, "stone")
+      and machine_accepts(f, "iron-ore") and machine_accepts(f, "copper-ore") and machine_accepts(f, "coal"))
+
 print("\n%d failed" % len(FAILED) if FAILED else "\nall passed")
 sys.exit(1 if FAILED else 0)

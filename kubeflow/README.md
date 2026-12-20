@@ -88,8 +88,9 @@ prints when training starts) and update it after every restart.
 - **Threads:** the learner gets up to 4 CPU threads next to its actors, and up to 8 in CLUSTER_MODE (no actors
   next to it). Every actor gets 1. Without a CPU limit (Mac/Windows) nothing changes.
 - **Long runs:** if the notebook gets stopped (node maintenance, idle culling, memory limit), the training stops
-  too and continues from the autosave when started again. For runs that should survive this on their own, the
-  next step would be a Kubernetes Job with the same setup.
+  too. Press **Resume** in the dashboard to finish that run from its autosave (same run id, settings and episode
+  count); **Start Train** would start a new run and move the autosave to `old_runs/`. For runs that should survive
+  this on their own, the next step would be a Kubernetes Job with the same setup.
 - **After a run:** the *Health* preset in the dashboard's metrics shows the UTD ratio, the learner's time per
   update and its waiting share over the whole run (from `metrics/runs/<run>/learner.csv`, a row every 30 s).
   A stretch where UTD drops below the cap while the time per update rises = the shared GPU was busy.
@@ -109,8 +110,9 @@ prints when training starts) and update it after every restart.
   know are plain TCP.
 - **Network test times out or is refused with the right address:** the namespace blocks pod-to-pod traffic. Ask
   the cluster admins to allow TCP port 5555 between the namespace's notebooks (Istio AuthorizationPolicy).
-- **Learner notebook restarts:** the workers notice within 30 s, stop their actors and wait. Start the training
-  in the dashboard again; it continues from the autosave and the workers join by themselves.
+- **Learner notebook restarts:** the workers notice within 30 s, stop their actors and wait. Press **Resume** in
+  the dashboard; it continues the run from its autosave and the workers join by themselves (after a `git pull`,
+  restart them too).
 - **Worker notebook disappears:** after 60 s without heartbeat the learner counts its actors as gone. Episodes
   they were playing are lost (their replay data until then is kept). If one of them was an eval-only actor
   (`EVAL_ACTORS`), the next actor that joins takes over that role.

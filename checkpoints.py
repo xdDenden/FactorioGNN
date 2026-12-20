@@ -6,6 +6,15 @@ Autosaves of the learner: what is written, how it's kept from filling the disk, 
     autosave_buffer/priorities.pth   ... and the buffer's replay priorities, oldest sequence first
     autosave_u<updates>_<time>.pth   networks + optimizer, rolling (NUM_AUTOSAVES), ~20 MB each
     jimbo_dqn_weights[_u...].pth     policy weights only, rolling (NUM_WEIGHTAUTOSAVE)
+    autosave_run.json                which run the autosave belongs to (run id, updates, when), small enough for the
+                                     dashboard to read on every refresh
+
+Starting a run and resuming one are two different things since Dec 20 2026 (dashboard: Start Train / Resume,
+train_dqn.py --resume). Start Train always starts fresh with the settings of the moment and moves the autosave of
+the run before into old_runs/<its run id>/ (archive_autosaves; nothing is deleted). Resume finishes the run the
+autosave belongs to: its weights, replay buffer, run id, settings and episode count (autosave_info,
+train_dqn.resume_plan). Before, Start Train quietly continued from whatever autosave was lying around, so a new
+run could be a continuation and a crashed run could restart from zero without anyone noticing.
 
 Every file is written to <name>.tmp first and renamed, so a crash mid-save never corrupts the last good one.
 (A leftover *.pth.tmp or autosave_buffer.tmp/ is such an interrupted save. Nothing reads it, it's safe to delete.)
@@ -19,6 +28,7 @@ metric (every 30 s) never saw the spike, it was at 18 GiB. In parts the extra RA
 Older autosave.pth files with the buffer inside ('memory') still load.
 """
 import glob
+import json
 import os
 import shutil
 import time
@@ -147,12 +157,14 @@ def save_checkpoint(base_path, policy_net, target_net, optimizer, memory, total_
     """
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     stem, ext = os.path.splitext(base_path)
+    run_id = os.environ.get("FACTORIO_RUN_ID", "")
     nets = {
         'policy_net': policy_net.state_dict(),
         'target_net': target_net.state_dict(),
         'optimizer': optimizer.state_dict(),
         'total_steps_ingested': total_steps_ingested,
         'updates_done': updates_done,
+        'run_id': run_id,
     }
 
     # 1. Rolling small checkpoints (no buffer)
@@ -194,7 +206,77 @@ def save_checkpoint(base_path, policy_net, target_net, optimizer, memory, total_
     except Exception as e:
         print(f"[Autosave] WARNING: weights export failed: {e}")
 
+    # 4. Which run this is (Resume, the dashboard). Last, so it never names a run whose files aren't written yet
+    _write_run_note(base_path, {"run_id": run_id, "updates_done": updates_done,
+                                "total_steps_ingested": total_steps_ingested,
+                                "saved": time.strftime("%Y-%m-%dT%H:%M:%S")})
+
     print("[Autosave] Rolling autosave & weights export complete.\n")
+
+
+def _run_note_path(base_path):
+    return f"{os.path.splitext(base_path)[0]}_run.json"
+
+
+def _write_run_note(base_path, note):
+    path = _run_note_path(base_path)
+    try:
+        with open(path + ".tmp", "w") as f:
+            json.dump(note, f, indent=2)
+        os.replace(path + ".tmp", path)
+    except OSError as e:
+        print(f"[Autosave] WARNING: could not write {path}: {e}")
+
+
+def _autosave_files(base_path, weights_path):
+    """Every file and folder an autosave consists of (see the module docstring), interrupted .tmp ones included."""
+    stem, ext = os.path.splitext(base_path)
+    w_stem, w_ext = os.path.splitext(weights_path)
+    paths = [base_path, _buffer_dir(base_path), _run_note_path(base_path), weights_path]
+    paths += glob.glob(f"{stem}_u*{ext}") + glob.glob(f"{w_stem}_u*{w_ext}")
+    paths += glob.glob(f"{stem}*.tmp") + glob.glob(f"{w_stem}*.tmp") + [_buffer_dir(base_path) + ".tmp"]
+    return [p for p in dict.fromkeys(paths) if os.path.exists(p)]
+
+
+def autosave_info(base_path):
+    """
+    What Resume would continue: {"run_id", "updates_done", "total_steps_ingested", "saved"} from the autosave's
+    run note, or None when there is no autosave. Autosaves from before the run note (Dec 20 2026) have
+    run_id None: their weights and buffer resume fine, which run they were is unknown.
+    """
+    stem, ext = os.path.splitext(base_path)
+    if not (os.path.exists(base_path) or glob.glob(f"{stem}_u*{ext}")):
+        return None
+    try:
+        with open(_run_note_path(base_path)) as f:
+            note = json.load(f)
+    except (OSError, ValueError):
+        newest = max([base_path] * os.path.exists(base_path) + glob.glob(f"{stem}_u*{ext}"), key=os.path.getmtime)
+        note = {"run_id": None, "updates_done": None, "total_steps_ingested": None,
+                "saved": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(os.path.getmtime(newest)))}
+    note["run_id"] = note.get("run_id") or None
+    return note
+
+
+def archive_autosaves(base_path, weights_path, archive_root="old_runs"):
+    """
+    A fresh run: moves the previous run's autosave (networks, buffer, rolling copies, exported weights) into
+    archive_root/<its run id>/ (or autosave_<time saved> when the run is unknown). Moved, never deleted: the
+    weights stay playable from there. Returns the folder, or None when there was nothing to move.
+    """
+    files = _autosave_files(base_path, weights_path)
+    if not files:
+        return None
+    info = autosave_info(base_path) or {}
+    name = info.get("run_id") or "autosave_" + (info.get("saved") or time.strftime("%Y-%m-%dT%H:%M:%S")).replace(
+        "-", "").replace(":", "").replace("T", "_")
+    dest = os.path.join(archive_root, name)
+    if os.path.exists(dest):  # the same run archived before (resumed, then started fresh again)
+        dest = f"{dest}_{time.strftime('%Y%m%d_%H%M%S')}"
+    os.makedirs(dest, exist_ok=True)
+    for path in files:
+        shutil.move(path, os.path.join(dest, os.path.basename(path)))
+    return dest
 
 
 def load_checkpoint(base_path, policy_net, target_net, optimizer, memory):

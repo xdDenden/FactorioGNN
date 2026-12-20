@@ -138,7 +138,8 @@ Two things tell the agent where it is, both hand-written domain knowledge and bo
 researched. He still has to place it and connect his machines with poles. Until then everything that only makes
 sense with power or beyond the drill to furnace chain is locked in the masks (`ActionMasking.LOCKED_UNTIL_STAGE3`:
 poles, assemblers, electric drills, inserters, belts). Boilers, steam engines, pumps, pipes and labs stay locked in
-every stage for now (`LOCKED_FOR_NOW`).
+every stage for now (`LOCKED_FOR_NOW`), and so are stone bricks (`LOCKED_ORES`: no stone into furnaces, no drills
+on stone). Stone is still mined by hand for furnaces and drills.
 
 A later stage's goal also finishes the earlier ones (automating without the stockpile is fine). The headline
 number is **`stage2_done`**: the share of greedy episodes that automate iron and copper from nothing.
@@ -352,8 +353,15 @@ Good signs: `Server is ONLINE and responding`, then `Episode N done` lines.
 
 - Stop with the dashboard's **Stop** button, `Ctrl+C`, or by creating the file `.stop_train` in the repo folder.
   Every actor finishes cleanly and removes its container; the learner writes a final autosave.
-- Starting again **continues from the newest autosave** (networks, optimizer and, if it was saved, the replay
-  buffer). Delete `autosave*.pth` to start from scratch.
+- **Start Train always starts a new run** with the settings in *Startup Parameters*. If an autosave of an earlier
+  run is there, it is moved to `old_runs/<its run id>/` first (nothing is deleted; its weights stay pickable in
+  *Play*).
+- **Resume finishes the run the autosave belongs to** (after a crash or a Stop): its networks, optimizer, replay
+  buffer, run id (the same metrics folder), settings (from its `run_info.json`, except what belongs to this
+  machine) and episode count, so it ends at its `RUN_TOTAL_EPISODES`. The button says which run it would continue
+  and how far it got. Without the dashboard: `python launcher.py --mode train --resume`.
+- Learning between the last autosave (hourly, `AUTOSAVE_INTERVAL_SEC`) and a crash is lost; the episodes played in
+  that time still count, because the episode count comes from the run's metrics folder.
 
 ### 7. What you get
 
@@ -362,6 +370,8 @@ Good signs: `Server is ONLINE and responding`, then `Episode N done` lines.
 | `metrics/runs/<run_id>/` | `episodes_actor_<i>.csv`, `eval_actor_0.csv`, `learner.csv`, `run_info.json` |
 | `autosave.pth` | newest full checkpoint (with replay buffer) |
 | `autosave_u<updates>_<time>.pth` | rolling small checkpoints (`NUM_AUTOSAVES`) |
+| `autosave_run.json` | which run the autosave belongs to (what Resume continues) |
+| `old_runs/<run_id>/` | the autosave of an earlier run, moved there by Start Train |
 | `jimbo_dqn_weights.pth` (+ rolling copies) | policy weights only |
 
 ### 8. Watching Jimbo play
@@ -478,7 +488,7 @@ servers are online, check
 bash ~/FactorioGNN/kubeflow/usage.sh
 ```
 
-then stop, go to 16, then 28. Training continues from the autosave each time. Watch for:
+then stop, go to 16, then 28 (Resume continues the same run each time). Watch for:
 
 - **CPU throttled** above ~20% of periods means too many actors for the CPU limit.
 - **Memory** near the limit so Kubernetes kills the whole notebook there. Keep 10–15% free.
@@ -582,8 +592,8 @@ admins to allow TCP port 5555 between the namespace's notebooks (Istio Authoriza
   `train_dqn.py` reads the real cgroup limit and gives each actor 1 thread and the learner a handful.
 - **Settings without editing files:** any `FGNN_<FIELD>=value` environment variable overrides that `Config`
   field for the dashboard, the training and every actor (e.g. `FGNN_NUM_ACTORS=28`).
-- **Long runs:** if the notebook is stopped (maintenance, idle culling, memory limit), training stops too and
-  continues from the autosave when started again.
+- **Long runs:** if the notebook is stopped (maintenance, idle culling, memory limit), training stops too. Press
+  **Resume** (not Start Train) to finish that run from its autosave.
 - **Logs:** `~/FactorioGNN/logs/dashboard.log` and `~/FactorioGNN/logs/worker.log`.
 
 ---
