@@ -21,10 +21,11 @@ from GNNtoFactorio import translateGNNtoFactorio
 from OrePatchDetector import OrePatchDetector
 from features import transform_entities, map_items, compute_bounds, unnormalize_coord
 from parsers import parse_entity, Entity
-from stages import StageTracker, N_STAGES, ASSEMBLERS, POWER_SOURCE, POWER_STAGE
-from ActionMasking import RECIPE_MACHINES, FUEL_ITEMS, SMELTABLE, FURNACES, LOCKED_ORES, is_powered
+from stages import StageTracker, N_STAGES, ASSEMBLERS, POWER_SOURCE, POWER_STAGE, METALS, SMELTED, STAGE2
+from ActionMasking import (RECIPE_MACHINES, FUEL_ITEMS, SMELTABLE, FURNACES, LOCKED_ORES, is_powered,
+                           is_player_near_ore_patch_center)
 from mappings import (ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVETO, MINE, CRAFT, BUILD, INSERT_INTO,
-                      WAIT, CHANGE_RECIPE, DECONSTRUCT)
+                      TAKE, WAIT, CHANGE_RECIPE, DECONSTRUCT)
 
 
 # ============================================================================================================
@@ -53,7 +54,7 @@ from mappings import (ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVE
 #   chain bonuses      2 for the first burner drill he crafts, 3 for the first automated product (once each)
 #   production         0.05 .. 0.5 per finished product (a quarter of that from hand-fed machines)
 #   milestones         <= ~6.5 in total, once per item
-#   stages             4 per stage for progress inside it (records) + 4 / 8 / 8 once for finishing it: 32 in all
+#   stages             4 / 8 / 4 for progress inside a stage (records) + 4 / 8 / 8 once for finishing it: 36 in all
 #
 # Reweighted Dec 2026 after run 20261202_202110_linux (38 actors, 1.17M steps): the less random the agent acted,
 # the fewer machines ran (0.50 -> 0.28 on average) and the fewer it built, while the largest spread between
@@ -115,6 +116,13 @@ from mappings import (ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVE
 # stone went into the furnaces 10 at a time: 23 bricks and 131 stone mined per 1000 steps, and a third of the
 # episodes never smelted an iron plate. Since then bricks are locked (ActionMasking.LOCKED_ORES): no stone into
 # furnaces, no drills on stone, and a drill that still ends up on stone is never automation.
+# After run 20261220_221000_linux (bricks locked, else the same): the best one so far. Stage 1 in 63% and automated
+# iron in 50-60% of the late episodes, still rising, but copper in 4% of those, flat for 6M steps although it was
+# found 48 times (iron went from 3% to 85% of the stage-1 episodes after about as many). Going for copper didn't
+# pay, wasn't shown (the goal said coal while any drill stood dry) and has a long unpaid walk in front of it. Since
+# then: stage 2 pays in rungs per metal, the goal moves on to copper once iron runs, and a metal that has its
+# plates pays half until the other one has them too (REWARD STAGES). New columns goal_steps_ / goal_hits_ say
+# whether he follows the goal. Returns not comparable.
 # ============================================================================================================
 REWARD = {
     # --------------------------------------------------------------------------------------------------------
@@ -315,10 +323,23 @@ REWARD = {
     # taken back (burning the coal or spending the plates on a drill doesn't lower it, and getting them again
     # doesn't pay again), buildings count the same held or built (so pick-up / rebuild changes nothing), and
     # every part is capped at the stage's goal. What a kit brings is the
-    # baseline (see reset). Config.STAGE_REWARDS = False switches both off.
+    # baseline (see reset). Config.STAGE_REWARDS = False switches all of it off.
+    # Stage 2 is worth 8 instead of 4 since Dec 21 2026: 0.8 for two drills, 3.6 per metal in four rungs (0.72 for
+    # standing at the ore with drill, furnace and fuel, 0.72 for a drill that mines it, 0.72 for the link, 1.44 for
+    # the plates, see stages._metal). Before, nothing paid between leaving the iron and a working copper chain.
+    #
+    # ahead_factor: once ONE metal has stage 2's plates, its automated machines and plates pay half until the other
+    # metal has them too, then everything pays in full again.
+    # Why: run 20261220_221000_linux learned iron (0% -> 60% of the episodes) and stayed there. Copper was found in
+    # 48 episodes and never caught on (4% of the iron episodes, flat for 6M steps), because going for it didn't pay:
+    # those episodes earned 6 LESS than the ones that stayed (95% interval -15 .. +3), the iron income he gave up
+    # was more than the bonus he got.
+    # Why it can't backfire at plate 9: only making plates pays, and that takes him past 10 by itself. Hand-fed
+    # smelting isn't touched, he needs it for the second drill.
     # --------------------------------------------------------------------------------------------------------
-    "stage_progress": (4.0, 4.0, 4.0),
+    "stage_progress": (4.0, 8.0, 4.0),
     "stage_bonus": (4.0, 8.0, 8.0),
+    "ahead_factor": 0.5,
 }
 assert N_STAGES + 1 == N_STAGE_SLOTS and len(REWARD["stage_progress"]) == len(REWARD["stage_bonus"]) == N_STAGES
 
@@ -414,6 +435,9 @@ GAIN_TRACKED = ("wood", "coal", "stone", "iron-ore", "copper-ore", "iron-plate",
 FIRST_GAIN_TRACKED = ("stone", "coal", "iron-ore", "iron-plate", "stone-furnace", "burner-mining-drill")
 CRAFT_TRACKED = ("stone-furnace", "iron-gear-wheel", "burner-mining-drill", "boiler", "electronic-circuit")
 AUTO_PRODUCT_TRACKED = ("iron-plate", "copper-plate", "stone-brick")
+# The next missing items (stages.py) that get their own goal_steps_ / goal_hits_ columns, the rest as "other"
+GOAL_TRACKED = ("stone", "stone-furnace", "coal", "iron-ore", "iron-plate", "copper-ore", "copper-plate",
+                "burner-mining-drill")
 # Buildings whose successful BUILDs are counted one by one (the starter kit + the power chain), the rest as "other"
 TRACKED_BUILDS = ("burner-mining-drill", "stone-furnace", "burner-inserter", "transport-belt", "splitter",
                   "small-electric-pole", "assembling-machine-1", "offshore-pump", "boiler", "steam-engine")
@@ -459,6 +483,10 @@ class FactorioEnv:
         self.crafts = Counter()       # successful CRAFTs per item
         self.auto_products_by_recipe = Counter()  # automated products per recipe
         self.auto_products_by_machine = Counter()  # ... and per kind of machine that made them (stage 3: assemblers)
+        self.metal_done_step = {}          # plate -> the step it reached stage 2's automated plates at
+        self.goal_steps = Counter()        # steps he was told to go for this item (GOAL_TRACKED, the rest "other")
+        self.goal_hits = Counter()         # ... and really worked on it (_works_on)
+        self._step_gains = {}              # what this step added to his inventory
         self.fuel_drill_linked_steps = 0          # working drill-steps of linked drills mining fuel (coal, wood)
         self.production_total = 0.0   # weighted value of everything machines finished this episode
         self._finished = {}           # (machine, x, y) -> last seen products_finished
@@ -1092,7 +1120,15 @@ class FactorioEnv:
             elif walk in ('arrived', 'idle') or self.move_state['timer'] >= MOVE_TIMEOUT_STEPS:
                 self.move_state['active'] = False
 
+        goal = self.stages.goal  # what he was told when he decided
+        self._step_gains = {}
         reward = self._compute_reward(action_failed or move_failed, action_idx, item_idx, idle_wait)
+        if goal:
+            tracked = goal if goal in GOAL_TRACKED else "other"
+            self.goal_steps[tracked] += 1
+            self.goal_hits[tracked] += (not action_failed
+                                        and self._works_on(goal, action_idx, ID_TO_ITEM.get(item_idx, ""),
+                                                           self._step_gains))
         self._write_task(next_obs)  # after the reward: it's the stage this step ended in that he decides from next
 
         info = {
@@ -1131,6 +1167,8 @@ class FactorioEnv:
         None (the baseline at reset) values everything in full.
         """
         value, count, recipes, auto_count = 0.0, 0, set(), 0
+        ahead = self._ahead_metal()
+        self._ahead_cut = 0.0  # what ahead_factor takes off the pay (the value itself stays, it's a metric too)
         for e in self._last_raw_entities:
             finished = self._int(e.get('products_finished'))
             key = (e.get('machine_name', ''), e.get('x'), e.get('y'))
@@ -1151,6 +1189,8 @@ class FactorioEnv:
                 worth = REWARD["production"].get(recipe, REWARD["production_default"])
                 if automated is None or self._is_automated(e, automated):
                     auto_count += new
+                    if ahead and recipe == ahead:
+                        self._ahead_cut += new * worth * (1.0 - REWARD["ahead_factor"])
                     if automated is not None:
                         self.auto_products_by_recipe[recipe if recipe in AUTO_PRODUCT_TRACKED else "other"] += new
                         self.auto_products_by_machine[e.get('machine_name', '')] += new
@@ -1215,15 +1255,18 @@ class FactorioEnv:
         # 4. Machines working right now (hand-fed ones at hand_fed_factor), new products, and firsts
         automated = self._automated_keys()
         paid_auto = paid_hand = 0
+        auto_pay = 0.0  # paid_auto, with the machines of a metal that's ahead at ahead_factor
+        ahead = self._ahead_metal()
         for e in self._last_raw_entities:
             if e.get('machine_name', '') in PAID_WORKING and self._int(e.get('status')) == STATUS_WORKING:
                 if self._is_automated(e, automated):
                     paid_auto += 1
+                    auto_pay += REWARD["ahead_factor"] if ahead and self._machine_plate(e) == ahead else 1.0
                 else:
                     paid_hand += 1
         if paid_auto or paid_hand:
             reward += self._add("working_reward", REWARD["working_step"] *
-                                (paid_auto + REWARD["hand_fed_factor"] * paid_hand))
+                                (auto_pay + REWARD["hand_fed_factor"] * paid_hand))
         elif idle_wait:  # waited, and nothing was running (not walking, no craft queued: see step)
             reward += self._add("idle_wait", REWARD["idle_wait"])
         self._note_telemetry()
@@ -1234,13 +1277,16 @@ class FactorioEnv:
 
         value, count, recipes, auto_count = self._new_production(automated)
         if count:
-            reward += self._add("production_reward", value)
+            reward += self._add("production_reward", value - self._ahead_cut)
             self.production_total += value
             self.raw_products += count
             self.automated_products += auto_count
             if auto_count and self.first_auto_product_step is None:
                 self.first_auto_product_step = self.steps
                 reward += self._add("chain_bonus", REWARD["first_auto_product"])
+            for _, plate in METALS:
+                if self.auto_products_by_recipe[plate] >= STAGE2["auto_plates"]:
+                    self.metal_done_step.setdefault(plate, self.steps)
 
         for name in (self._working_types() & PRODUCTION_ENTITIES) - {"offshore-pump"} - self.first_working:
             reward += self._add("first_reward", REWARD["first_working"].get(name, REWARD["first_working_default"]))
@@ -1264,10 +1310,12 @@ class FactorioEnv:
             # A picked-up building and what was inside it were his already: not a gain (no milestone, no gained_*).
             # The whole step is skipped, so a hand craft finishing in the same step isn't counted either (rare)
             picked_up = action_idx == DECONSTRUCT and not action_failed
+            self._step_gains = {}
             for name, count in ([] if picked_up else inventory.items()):
                 gain = count - self._inv_prev.get(name, 0)
                 if gain <= 0:
                     continue
+                self._step_gains[name] = gain
                 self.gained[name] += gain
                 self.first_gain_step.setdefault(name, self.steps)
                 if name not in self.milestones:
@@ -1306,11 +1354,59 @@ class FactorioEnv:
         if self._inv_prev is not None:
             self._inv_prev[POWER_SOURCE] = self._inv_prev.get(POWER_SOURCE, 0) + 1
 
+    def _machine_plate(self, e):
+        """Which plate this machine is there for: a drill by the ore it mines, a furnace by what it smelts (last)."""
+        if e.get('machine_name') in DRILLS:
+            return next((plate for ore, plate in METALS if ore == e.get('mining_target')), None)
+        recipe = e.get('recipe_name') or ''
+        return self._last_recipe.get(self._entity_key(e.get('machine_name'), e.get('x'), e.get('y')), recipe) \
+            if recipe in NO_RECIPE else recipe
+
+    def _ahead_metal(self):
+        """The plate that has stage 2's automated plates while the other metal doesn't (REWARD ahead_factor), or None."""
+        if self.stages.stage >= POWER_STAGE or not getattr(self.cfg, "STAGE_REWARDS", True):
+            return None
+        done = [plate for _, plate in METALS if self.auto_products_by_recipe[plate] >= STAGE2["auto_plates"]]
+        return done[0] if len(done) == 1 else None
+
+    @staticmethod
+    def _works_on(goal, action_idx, item_name, gains):
+        """
+        Did this step work on the goal item (telemetry only)? Crafting, building or inserting it, putting its ore
+        into a furnace, any fuel for "coal", and mining or taking some of it. Walking towards it doesn't count.
+        """
+        if action_idx in (CRAFT, BUILD):
+            return item_name == goal
+        if action_idx == INSERT_INTO:
+            return item_name == goal or SMELTED.get(goal) == item_name or (goal == "coal" and item_name in FUEL_ITEMS)
+        return action_idx in (MINE, TAKE) and gains.get(goal, 0) > 0
+
+    def _chain_state(self):
+        """on_ore / mining / built / running of stages.StageTracker.update: his drills and the furnaces they feed."""
+        by_key = {self._entity_key(e.get('machine_name'), e.get('x'), e.get('y')): e for e in self._last_raw_entities}
+        fuelled = lambda e: self._int(e.get('fuel_count')) > 0
+        drills = {k: e for k, e in by_key.items() if k[0] in DRILLS}
+        built, running = set(), set()
+        for edge in self._functional_edges:
+            if edge.get('relation_type'):  # power isn't an item
+                continue
+            drill = drills.get(self._entity_key(edge.get('from_name'), edge.get('from_x'), edge.get('from_y')))
+            furnace = by_key.get(self._entity_key(edge.get('to_name'), edge.get('to_x'), edge.get('to_y')))
+            if drill is None or furnace is None or furnace.get('machine_name') not in FURNACES:
+                continue
+            built.add(drill.get('mining_target'))
+            if fuelled(drill) and fuelled(furnace):
+                running.add(drill.get('mining_target'))
+        return {"on_ore": {e.get('mining_target') for e in drills.values()},
+                "mining": {e.get('mining_target') for k, e in drills.items() if k in self._worked},
+                "built": built, "running": running}
+
     def _stage_state(self, automated):
         """What stages.StageTracker.update looks at, from the last scan. automated: _automated_keys()."""
         placed = Counter(e.get('machine_name', '') for e in self._last_raw_entities)
         furnaces = [e for e in self._last_raw_entities if e.get('machine_name') in FURNACES]
         assemblers = [e for e in self._last_raw_entities if e.get('machine_name') in ASSEMBLERS]
+        pos = self._last_raw_player.get('pos')
         linked = {e.get('mining_target') for e in self._last_raw_entities if e.get('machine_name') in DRILLS
                   and self._entity_key(e.get('machine_name'), e.get('x'), e.get('y')) in automated}
         return {
@@ -1322,12 +1418,9 @@ class FactorioEnv:
             "auto": self.auto_products_by_recipe,
             "linked": linked,
             "assembler_powered": any(is_powered(e) for e in assemblers),
-            # a drill that has run, or a furnace in an automated chain, with an empty fuel slot (stages: "coal")
-            "unfuelled": any(self._int(e.get('fuel_count')) == 0 and (
-                (e.get('machine_name') in DRILLS and key in self._worked) or (e.get('machine_name') in FURNACES
-                                                                              and key in automated))
-                for e in self._last_raw_entities
-                for key in [self._entity_key(e.get('machine_name'), e.get('x'), e.get('y'))]),
+            **self._chain_state(),
+            "at_ore": {p['ore_type'] for p in self.current_patches
+                       if pos and is_player_near_ore_patch_center(pos.get('x', 0), pos.get('y', 0), [p])},
             "assembler_worked": any(k[0] in ASSEMBLERS for k in self._worked),
             "assembler_auto": sum(self.auto_products_by_machine[a] for a in ASSEMBLERS),
         }
@@ -1412,6 +1505,13 @@ class FactorioEnv:
             "assembler_auto_products": sum(self.auto_products_by_machine[a] for a in ASSEMBLERS),
             **{f"stage{k + 1}_done_step": self.stages.done_step[k] for k in range(N_STAGES)},
             **{f"stage{k + 1}_progress": round(self.stages.reached(k), 4) for k in range(N_STAGES)},
+            # Stage 2 metal by metal: how far its chain got (0..1, stages._metal) and when it had its plates
+            **{f"stage2_{plate.split('-')[0]}": round(self.stages.best[1][1 + i] / 0.45, 4)
+               for i, (_, plate) in enumerate(METALS)},
+            **{f"{plate.split('-')[0]}_done_step": self.metal_done_step.get(plate) for _, plate in METALS},
+            # Does he follow the goal? Steps he was told to go for an item, and how many of them worked on it
+            **{f"goal_steps_{g}": self.goal_steps[g] for g in GOAL_TRACKED + ("other",)},
+            **{f"goal_hits_{g}": self.goal_hits[g] for g in GOAL_TRACKED + ("other",)},
             "ticks_per_step_mean": float(ticks.mean()) if ticks.size else None,
             "ticks_per_step_std": float(ticks.std()) if ticks.size else None,
             "ticks_per_step_min": int(ticks.min()) if ticks.size else None,

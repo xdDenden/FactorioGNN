@@ -24,9 +24,11 @@ def check(name, ok, detail=""):
 
 
 def state(inv=None, placed=None, busy=False, fuelled=False, auto=None, linked=(), powered=False, worked=False,
-          made=0):
+          made=0, at_ore=(), on_ore=(), mining=(), built=(), running=()):
     return {"inv": Counter(inv or {}), "placed": Counter(placed or {}), "furnace_busy": busy,
             "furnace_fuelled": fuelled, "auto": Counter(auto or {}), "linked": set(linked),
+            "at_ore": set(at_ore), "on_ore": set(on_ore), "mining": set(mining), "built": set(built),
+            "running": set(running),
             "assembler_powered": powered, "assembler_worked": worked, "assembler_auto": made}
 
 
@@ -76,20 +78,52 @@ check("iron and coal full, stone one short: not done", f == [] and t.stage == 0 
 g, f = step(t, state({"coal": 40, "iron-plate": 36, "stone": 35}, {"stone-furnace": 1}))
 check("stage 1 done", f == [0] and t.stage == 1 and abs(t.reached(0) - 1.0) < 1e-9, f"{f} best {t.best}")
 check("stage 2 starts with the drill, which he can craft", t.goal == "burner-mining-drill", t.goal)
+near = lambda x, y: abs(x - y) < 1e-6
+FE, CU = "iron-ore", "copper-ore"
 g, f = step(t, state({"coal": 40, "burner-mining-drill": 2, "iron-plate": 18, "stone": 25}, {"stone-furnace": 1}))
-check("2 drills: 20% of stage 2, next a second furnace", abs(t.reached(1) - 0.2) < 1e-9
-      and t.goal == "stone-furnace", f"{t.best[1]} {t.goal}")
-s2 = dict(inv={"coal": 10}, placed={"stone-furnace": 2, "burner-mining-drill": 2})
-step(t, state(**s2))
-check("everything built -> automated iron", t.goal == "iron-plate", t.goal)
-step(t, dict(state(**s2), unfuelled=True))
-check("a drill of his ran dry -> coal, even with coal in hand", t.goal == "coal", t.goal)
-step(t, state(**s2))
-g, _ = step(t, state(**s2, linked={"iron-ore"}))
-check("a linked iron drill pays", abs(g - 0.4 * 0.5) < 1e-6, f"{g}")
-g, _ = step(t, state(**s2, linked={"iron-ore"}, auto={"iron-plate": 10}))
-check("10 automated iron plates -> copper", abs(g - 0.4 * 0.5) < 1e-6 and t.goal == "copper-plate" and t.stage == 1,
+check("2 drills: 10% of stage 2, next a furnace to go with them", near(t.reached(1), 0.1) and t.goal == "stone-furnace",
+      f"{t.best[1]} {t.goal}")
+kit = {"coal": 40, "burner-mining-drill": 2, "stone-furnace": 2}
+g, _ = step(t, state(kit))
+check("the whole kit in hand -> iron, nothing paid for just holding it", t.goal == "iron-plate" and g == 0, f"{t.goal} {g}")
+step(t, state({**kit, "coal": 1}))
+check("... with 1 coal it isn't a kit yet -> coal", t.goal == "coal", t.goal)
+g, _ = step(t, state(kit, at_ore={FE}))
+check("standing at the iron with the kit: first rung", near(g, 0.45 * 0.2), f"{g}")
+one = {"burner-mining-drill": 1, "stone-furnace": 1}  # what's left in his hands once the iron chain stands
+s2 = dict(placed=one)
+g, _ = step(t, state({**one, "coal": 38}, **s2, at_ore={FE}, on_ore={FE}))
+check("the drill stands, not running: no pay yet, its furnace is next", g == 0 and t.goal == "stone-furnace", f"{g} {t.goal}")
+g, _ = step(t, state({**one, "coal": 38}, **s2, on_ore={FE}, built={FE}))
+check("furnace under it, no fuel -> coal", t.goal == "coal" and g == 0, f"{g} {t.goal}")
+g, _ = step(t, state({**one, "coal": 28}, **s2, on_ore={FE}, built={FE}, running={FE}, mining={FE}))
+check("it mines: second rung, and while iron runs the goal is copper already", near(g, 0.45 * 0.2)
+      and t.goal == "copper-plate", f"{g} {t.goal}")
+g, _ = step(t, state({**one, "coal": 28}, **s2, on_ore={FE}, built={FE}, running={FE}, mining={FE}, linked={FE}))
+check("linked: third rung", near(g, 0.45 * 0.2), f"{g}")
+iron = dict(on_ore={FE}, mining={FE}, linked={FE}, built={FE}, auto={"iron-plate": 10})
+g, _ = step(t, state({**one, "coal": 28}, **s2, **iron, running={FE}))
+check("10 automated iron plates: the last 40%", near(g, 0.45 * 0.4) and t.goal == "copper-plate" and t.stage == 1,
       f"{g} {t.goal}")
+step(t, state({**one, "coal": 28}, **s2, **iron))
+check("the iron chain runs dry after its plates: still copper (it said coal in run 20261220_221000)",
+      t.goal == "copper-plate", t.goal)
+step(t, state({"coal": 28, "iron-plate": 9, "stone": 5}, **s2, **iron))
+check("no second drill in his hands -> craft one", t.goal == "burner-mining-drill", t.goal)
+step(t, state({"burner-mining-drill": 1, "coal": 28}, **s2, **iron))
+check("... no furnace and no stone for one -> stone", t.goal == "stone", t.goal)
+g, _ = step(t, state({**one, "coal": 28}, **s2, **iron, at_ore={CU}))
+check("at the copper with the kit: pays before anything is built there", near(g, 0.45 * 0.2), f"{g}")
+g, _ = step(t, state({"coal": 28}, dict(s2["placed"], **{"burner-mining-drill": 2, "stone-furnace": 2}),
+                     on_ore={FE, CU}, mining={FE, CU}, linked={FE}, built={FE, CU}, auto={"iron-plate": 10}))
+check("copper drill has mined, its chain is dry -> coal, for THIS chain", near(g, 0.45 * 0.2) and t.goal == "coal",
+      f"{g} {t.goal}")
+# started with copper: finish that first
+tc = StageTracker()
+step(tc, state({"burner-mining-drill": 50, "stone-furnace": 50, "coal": 500}))
+step(tc, state({"burner-mining-drill": 1, "stone-furnace": 1, "coal": 9}, on_ore={CU}))
+check("copper started first: its furnace comes before iron", tc.goal == "stone-furnace" and tc.stage == 1, tc.goal)
+s2 = dict(inv={"coal": 10}, placed={"stone-furnace": 2, "burner-mining-drill": 2})
 done2 = {"iron-plate": 12, "copper-plate": 10}
 g, f = step(t, state(**s2, auto=done2))
 check("stage 2 done; he has no interface yet, so first what an assembler is made of", f == [1] and t.stage == 2

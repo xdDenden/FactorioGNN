@@ -62,6 +62,8 @@ STAGE3 = {"assembler_products": 10}
 
 SMELTED = {"iron-plate": "iron-ore", "copper-plate": "copper-ore", "stone-brick": "stone"}  # plate <- ore
 RAW = {"iron-ore", "copper-ore", "stone", "coal", "wood"}                                   # MINE gives these
+METALS = (("iron-ore", "iron-plate"), ("copper-ore", "copper-plate"))  # stage 2 wants a chain for each
+KIT_FUEL = 2  # coal a new chain needs at least: one for the drill, one for the furnace
 FUEL_VALUE = {"coal": 1.0, "wood": 0.5}  # in coal (4 MJ vs 2 MJ)
 ASSEMBLERS = {"assembling-machine-1", "assembling-machine-2"}
 INSERTERS = {"burner-inserter", "inserter", "long-handed-inserter", "fast-inserter"}
@@ -123,7 +125,11 @@ class StageTracker:
         placed            {building: count} of his buildings on the map
         furnace_busy      a furnace of his holds ore or plates right now
         furnace_fuelled   a furnace of his holds fuel right now
-        unfuelled         a drill of his that has worked, or a furnace one feeds, is out of fuel right now
+        at_ore            ores he could place a drill on from where he stands (the build mask's own distance)
+        on_ore            ores with a drill of his standing on them (running or not)
+        mining            ores a drill of his has really mined this episode
+        built             ores with a drill of his dropping into a furnace (fuelled or not)
+        running           ... where the drill and the furnace have fuel right now
         auto              {recipe: plates} made by automated machines this episode (iron-plate, copper-plate)
         linked            ores ("iron-ore", ...) with a drill of his whose output reaches a machine that worked
         assembler_powered an assembler of his has power right now
@@ -174,15 +180,32 @@ class StageTracker:
             return [0.6 * min(1.0, iron / IRON_NEED), 0.2 * min(1.0, self._stone(s) / STONE_NEED),
                     0.2 * min(1.0, self._fuel(s) / STAGE1["fuel"])]
         if k == 1:
-            n = STAGE2["auto_plates"]
-            metal = lambda ore, plate: (0.5 * (ore in s["linked"] or s["auto"].get(plate, 0) > 0)
-                                        + 0.5 * min(1.0, s["auto"].get(plate, 0) / n))
-            return [0.2 * min(1.0, self._owned(s, "burner-mining-drill") / STAGE2["drills"]),
-                    0.4 * metal("iron-ore", "iron-plate"), 0.4 * metal("copper-ore", "copper-plate")]
+            return [0.1 * min(1.0, self._owned(s, "burner-mining-drill") / STAGE2["drills"])] + [
+                0.45 * self._metal(ore, plate, s) for ore, plate in METALS]
         # stage 3: the power source stands, an assembler has power, it has made something, it makes things alone
         return [0.1 * (s["placed"].get(POWER_SOURCE, 0) > 0), 0.2 * bool(s["assembler_powered"]),
                 0.2 * bool(s["assembler_worked"]),
                 0.5 * min(1.0, s["assembler_auto"] / STAGE3["assembler_products"])]
+
+    def _has_kit(self, s):
+        """Everything for a new chain in his inventory: a drill, a furnace and fuel for both."""
+        return (s["inv"].get("burner-mining-drill", 0) > 0 and s["inv"].get("stone-furnace", 0) > 0
+                and self._fuel(s) >= KIT_FUEL)
+
+    def _metal(self, ore, plate, s):
+        """
+        How far the chain for one metal is, 0..1, in rungs: he stands at the ore with everything for a chain (0.2),
+        a drill of his mines it (0.2), the drill feeds a furnace that smelts (0.2), the plates (0.4). A later rung
+        includes the earlier ones (placing the drill takes it out of the kit).
+        Until run 20261220_221000_linux the first thing that paid was the working link. Iron and copper are 71 tiles
+        apart (median of our 50 maps, his view is 17 wide), and of the episodes with automated iron 21% got to
+        copper where it was closer than 40 tiles, 1.5% where it was further than 80.
+        """
+        plates = min(1.0, s["auto"].get(plate, 0) / STAGE2["auto_plates"])
+        linked = plates > 0 or ore in s["linked"]
+        mining = linked or ore in s["mining"]
+        ready = mining or (ore in s["at_ore"] and self._has_kit(s))
+        return 0.2 * ready + 0.2 * mining + 0.2 * linked + 0.4 * plates
 
     def _record(self, k, s):
         """Raises stage k's records to what he has now; returns how much they went up in total."""
@@ -224,6 +247,23 @@ class StageTracker:
             return item
         return self._smelt(missing, s) if missing in SMELTED else missing
 
+    def _metal_goal(self, ore, plate, s):
+        """
+        What to get next for a chain that makes this plate. The plate itself = go to its ore and place the chain.
+        "coal" only when THIS chain needs it: until Dec 21 2026 any drill of his without fuel turned the goal to
+        coal, an abandoned one on the iron patch too, and it went before copper. In run 20261220_221000_linux ~2 of
+        his drills stood dry on average after the first automated plate, so he was hardly ever told to go for copper.
+        """
+        if ore in s["built"]:
+            return plate if ore in s["running"] else "coal"
+        if ore not in s["on_ore"] and s["inv"].get("burner-mining-drill", 0) == 0:
+            return self._craft("burner-mining-drill", s)
+        if s["inv"].get("stone-furnace", 0) == 0:
+            return self._craft("stone-furnace", s)
+        if self._fuel(s) < KIT_FUEL:
+            return "coal"
+        return "stone-furnace" if ore in s["on_ore"] else plate  # the drill stands: now its furnace
+
     def _goal(self, k, s):
         if k >= N_STAGES:
             return None
@@ -234,18 +274,15 @@ class StageTracker:
                 return "stone"
             return "coal"
         if k == 1:
-            n = STAGE2["auto_plates"]
-            if self._owned(s, "burner-mining-drill") < STAGE2["drills"]:
-                return self._craft("burner-mining-drill", s)
-            if self._owned(s, "stone-furnace") < 2:
-                return self._craft("stone-furnace", s)
-            if self._fuel(s) == 0 or s.get("unfuelled"):  # get some, or put what he has where it's missing
-                return "coal"
-            return "iron-plate" if s["auto"].get("iron-plate", 0) < n else "copper-plate"
+            missing = [m for m in METALS if s["auto"].get(m[1], 0) < STAGE2["auto_plates"]]
+            # A chain that runs gets to its plates by itself: on to the other metal meanwhile. Of the ones that
+            # don't run, first the one he has started, else iron
+            todo = sorted((m for m in missing if m[0] not in s["running"]), key=lambda m: m[0] not in s["on_ore"])
+            return self._metal_goal(*todo[0], s) if todo else missing[0][1]
         # stage 3: place the power source, get and place an assembler, wire it up, feed it with an inserter
         if s["placed"].get(POWER_SOURCE, 0) == 0 and s["inv"].get(POWER_SOURCE, 0) > 0:
             return POWER_SOURCE
-        if s.get("unfuelled"):  # the plates for the assembler come from his burner chains
+        if "iron-ore" in s["built"] and "iron-ore" not in s["running"]:  # the assembler's plates come from there
             return "coal"
         if not any(s["placed"].get(a, 0) for a in ASSEMBLERS):
             if any(s["inv"].get(a, 0) for a in ASSEMBLERS):

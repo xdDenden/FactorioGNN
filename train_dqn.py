@@ -157,6 +157,15 @@ def dump_actor_state(link, actor_id, current_map, epsilon, step, episode_reward,
         print(f"[Actor {actor_id}] Could not report status: {e}")
 
 
+def plays_fixed(turn, share):
+    """
+    Is an actor's eval number `turn` one with fixed weights? Spreads `share` of them evenly over the turns: 0.5 = every
+    other one, 0 = never, 1 = always. turn = actor id + eval number, so in a sweep half of the actors play fixed.
+    """
+    share = min(1.0, max(0.0, float(share)))
+    return int((turn + 1) * share) > int(turn * share)
+
+
 class LocalLink:
     """
     An actor's connection to the learner on the same machine (Mac, Windows, one pod): the experience mp.Queue,
@@ -262,11 +271,13 @@ def actor_epsilon(cfg, actor_id, actor_steps):
 
 
 def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
-                epsilon_fn, collect=True, on_step=None, kit="empty"):
+                epsilon_fn, collect=True, on_step=None, kit="empty", hold_weights=False, sweep_snapshot=False):
     """
     Plays one episode on `target_save`, starting with the kit rcon_bridge.KITS[kit] (default: nothing).
     collect=True : training episode, steps are cut into replay sequences and sent to the learner.
     collect=False: evaluation episode, nothing is sent (pass epsilon_fn=lambda t: EVAL_EPSILON).
+    hold_weights=True: one version of the network plays the whole episode (Config.EVAL_FIXED_SHARE), the newest one
+    or, with sweep_snapshot, the eval sweep's. Otherwise the newest weights are pulled every SYNC_INTERVAL steps.
     Returns (steps, episode_reward, last_epsilon, task_metrics) or None if the episode could not start.
     """
     actor.load_map(os.path.join(cfg.SAVES_POOL, target_save))
@@ -296,7 +307,10 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
             link.send(pickle.dumps(pending, protocol=pickle.HIGHEST_PROTOCOL))
             pending, pending_steps = [], 0
 
-    link.sync(local_policy)
+    if hold_weights and sweep_snapshot:
+        link.sync_sweep(local_policy)
+    else:
+        link.sync(local_policy)
     steps_since_sync = 0
     episode_reward = 0.0
     valid_items = []
@@ -314,7 +328,7 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
         if t > 0:
             obs = env._last_obs
 
-        if steps_since_sync >= cfg.SYNC_INTERVAL:
+        if steps_since_sync >= cfg.SYNC_INTERVAL and not hold_weights:
             link.sync(local_policy)
             steps_since_sync = 0
 
@@ -512,10 +526,14 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None, episodes
                                          episodes_completed=episodes_completed)
                         log["time"], log["steps"] = now, cur
 
+                fixed = False
                 if is_eval:
+                    fixed = plays_fixed(actor_id + (last_sweep if eval_kind == "sweep" else evals_played),
+                                        getattr(cfg, "EVAL_FIXED_SHARE", 0.5))
                     result = run_episode(actor_id, actor, local_policy, link, device, cfg,
                                          target_save, epsilon_fn=lambda t: eval_epsilon, collect=False,
-                                         on_step=on_step, kit=kit)
+                                         on_step=on_step, kit=kit, hold_weights=fixed,
+                                         sweep_snapshot=eval_kind == "sweep")
                 else:
                     result = run_episode(actor_id, actor, local_policy, link, device, cfg,
                                          target_save,
@@ -543,13 +561,17 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None, episodes
                     "total_actor_steps": actor_steps,
                     "epsilon": round(epsilon, 4),
                     "episode_reward": round(episode_reward, 4),
-                    # eval rows only: which kind of eval, which sweep, and which weights played it
+                    # eval rows only: which kind of eval, which sweep, and which weights played it: one version all
+                    # episode (eval_fixed 1, in a sweep that's the saved file) or the newest ones (0, then
+                    # weights_version is the last of them)
                     **({"eval_kind": eval_kind, "eval_sweep": last_sweep if eval_kind == "sweep" else "",
-                        "eval_index": evals_played + 1, "weights_version": getattr(link, "version", "")}
+                        "eval_index": evals_played + 1, "weights_version": getattr(link, "version", ""),
+                        "eval_fixed": int(fixed)}
                        if is_eval else {}),
                     **metrics,
                 }, "eval" if is_eval else "episodes")
-                tag = (f"EVAL {eval_kind} (greedy, held-out map, kit {kit})" if is_eval
+                tag = (f"EVAL {eval_kind} (greedy, held-out map, kit {kit}, "
+                       f"{'fixed' if fixed else 'newest'} weights)" if is_eval
                        else f"Episode {episodes_completed + 1} (kit {kit})")
                 print(f"[Actor {actor_id}] {tag} done: reward={episode_reward:.2f}, "
                       f"working={metrics['working_machines_final']}, edges={metrics['functional_edges_final']}, "

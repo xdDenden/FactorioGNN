@@ -57,7 +57,8 @@ LOCAL_FIELDS = {
 # Top-level files that aren't part of training: may differ between learner and worker
 # (dashboard/ and tools/ aren't hashed at all, only the repo's top level is)
 NOT_TRAINING_CODE = {"launcher.py", "worker.py"}
-WORKER_API = ["hello", "join_actor", "heartbeat", "put_chunk", "get_weights", "start_episode", "episode_aborted",
+WORKER_API = ["hello", "join_actor", "heartbeat", "put_chunk", "get_weights", "get_sweep_weights",
+              "start_episode", "episode_aborted",
               "eval_status", "report_episode", "report_state", "actor_done", "bye"]
 
 
@@ -191,6 +192,7 @@ class Hub:
         self.episodes_done = 0
         self.next_actor = 0
         self.resume_steps = 0     # a resumed run: where the first actors continue the epsilon decay (resume())
+        self.sweep_weights = (0, 0, None)  # (eval sweep, weights version, blob): what its fixed evals play
         self.workers = {}         # worker_id -> {"host", "actors", "joined", "last_seen", "slots": {actor_id}}
         self.actors = {}          # actor_id -> {"worker", "steps", "running", "eval_role"}
         self.n_eval_actors = int(getattr(cfg, "EVAL_ACTORS", 0) or 0)
@@ -209,6 +211,7 @@ class Hub:
             self.started = self.episodes_done = int(episodes)
             self.next_actor = max(self.next_actor, int(next_actor))
             self.resume_steps = int(actor_steps)
+            self.sweep_weights = (self._sweep(), 0, None)  # the sweeps so far had their snapshot
 
     def set_weights(self, blob):
         with self.lock:
@@ -324,7 +327,35 @@ class Hub:
             if self.stop or self.budget_reached():
                 return False
             self.started += 1
-            return True
+            sweep = self._sweep()
+            version, blob = self.weights
+            due = sweep > self.sweep_weights[0] and blob is not None
+            if due:  # this episode makes an eval sweep due: freeze the network for its fixed evals
+                self.sweep_weights = (sweep, version, blob)
+        if due:
+            self._save_sweep_weights(sweep, version, blob)
+        return True
+
+    def _save_sweep_weights(self, sweep, version, blob):
+        """
+        sweep_weights/<run id>/sweep_<n>_v<version>.pth: exactly the network half of the sweep's evals play
+        (eval_fixed = 1, eval_sweep = n in eval_actor_*.csv), so every file has its own score. ~4 MB each. In a folder
+        of its own, not next to the autosaves: deleting or archiving those doesn't take the run's history along.
+        """
+        folder = os.path.join("sweep_weights", self.run_id)
+        path = os.path.join(folder, f"sweep_{sweep:02d}_v{version}.pth")
+        try:
+            os.makedirs(folder, exist_ok=True)
+            with open(path + ".tmp", "wb") as f:
+                f.write(blob)  # weights_to_bytes is a torch.save of the state dict, i.e. already a weights file
+            os.replace(path + ".tmp", path)
+            print(f"[Hub] Eval sweep {sweep}: weights version {version} saved to {path}")
+        except OSError as e:
+            print(f"[Hub] WARNING: could not save the weights of eval sweep {sweep}: {e}")
+
+    def get_sweep_weights(self):
+        """(sweep, weights version, blob) of the newest eval sweep; blob None before the first one."""
+        return self.sweep_weights
 
     def episode_aborted(self, actor_id):
         """A training episode that could not be played (map/server failure): give it back to the budget."""
@@ -451,6 +482,18 @@ class RemoteLink:
         if blob is not None:
             model.load_state_dict(weights_from_bytes(blob))
             self.version = version
+
+    def sync_sweep(self, model):
+        """
+        Loads the newest eval sweep's snapshot (Hub.sweep_weights), or the newest weights if there is none yet.
+        self.version goes back to the snapshot's, so the next sync() brings the newest weights again.
+        """
+        _, version, blob = self.hub.get_sweep_weights()
+        if blob is None:
+            self.sync(model)
+            return
+        model.load_state_dict(weights_from_bytes(blob))
+        self.version = version
 
     def start_episode(self, actor_id):
         return self.hub.start_episode(actor_id)

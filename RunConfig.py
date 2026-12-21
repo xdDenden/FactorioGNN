@@ -83,6 +83,12 @@ class Config:
     # nothing; training never shows it (epsilon breaks the loop). With an empty kit, spawn offers little but
     # moveto/wait, so it would hit the from-scratch evals hardest. 0.01 = ~20 random steps per episode, 0 = greedy
     EVAL_EPSILON: float = 0.01
+    # Share of the greedy evals played by ONE fixed version of the network (column eval_fixed). The others pull the
+    # learner's newest weights every SYNC_INTERVAL steps, as all evals did until Dec 21 2026: late in run
+    # 20261218_025326_linux ~14 versions played one 4000-step eval, so that curve shows the training as it moves
+    # along, not a network you could save and play. In an eval sweep the fixed ones all play the sweep's snapshot,
+    # which is also saved: sweep_weights/<run id>/ (cluster.Hub). Half and half, so new runs still compare to old
+    EVAL_FIXED_SHARE: float = 0.5
     # Starting kit per training episode (rcon_bridge.KITS, curriculum.py): "<run progress>:<kit>=<weight>,...;..."
     # interpolated linearly between anchors. Greedy evals play every kit of the schedule in turn.
     # Default since Dec 18 2026: always the empty kit, the stages below take over (stages.py). The kit curriculum

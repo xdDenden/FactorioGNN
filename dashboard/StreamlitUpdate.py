@@ -322,6 +322,7 @@ with st.sidebar:
     # Exported weights first (newest on top); autosaves work too but load slowly (they hold the replay buffer)
     # (old_runs/<run>/: what Start Train archived, see checkpoints.archive_autosaves)
     weight_files = sorted(glob.glob("jimbo_dqn_weights*.pth"), key=os.path.getmtime, reverse=True) + \
+        sorted(glob.glob(os.path.join("sweep_weights", "*", "*.pth")), key=os.path.getmtime, reverse=True) + \
         sorted(glob.glob(os.path.join("old_runs", "*", "jimbo_dqn_weights.pth")), key=os.path.getmtime,
                reverse=True) + \
         sorted(glob.glob("autosave*.pth"), key=os.path.getmtime, reverse=True) + \
@@ -561,6 +562,11 @@ with main_tabs[1]:
             eval_eps = st.number_input("EVAL_EPSILON", min_value=0.0, max_value=1.0, value=float(cfg.EVAL_EPSILON),
                                        format="%.3f", help="Random actions during greedy evals, so a WAIT loop can't "
                                                            "last the whole episode (0 = fully greedy).")
+            eval_fixed = st.number_input("EVAL_FIXED_SHARE", min_value=0.0, max_value=1.0, step=0.25,
+                                         value=float(getattr(cfg, "EVAL_FIXED_SHARE", 0.5)), format="%.2f",
+                                         help="Share of the greedy evals that keep one version of the network for the "
+                                              "whole episode (in a sweep: the one saved in sweep_weights/). The rest "
+                                              "follows the learner's newest weights, like all evals before 21 Dec 2026.")
             kit_schedule = st.text_input("KIT_SCHEDULE", value=cfg.KIT_SCHEDULE,
                                          help="Starting kit per training episode over the run's progress: "
                                               "'<progress>:<kit>=<weight>,...;...' with kits empty, stone, materials, "
@@ -623,6 +629,7 @@ with main_tabs[1]:
             cfg.EVAL_ACTORS = int(eval_actors)
             cfg.EVAL_SWEEP_EVERY = int(eval_sweep)
             cfg.EVAL_EPSILON = float(eval_eps)
+            cfg.EVAL_FIXED_SHARE = float(eval_fixed)
             cfg.KIT_SCHEDULE = kit_schedule.strip()
             cfg.STAGE_FEATURES = bool(stage_features)
             cfg.STAGE_REWARDS = bool(stage_rewards)

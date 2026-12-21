@@ -107,6 +107,14 @@ LABELS = {
     "pre_drill_crafts": ("Unpaid crafts before the first drill", ".1f"),
     "power_tier_step": ("Stage 3 started (energy interface given) at step", ".0f"),
     "assembler_auto_products": ("Items made by automated assemblers", ".1f"),
+    # from 21 Dec 2026
+    "stage2_iron": ("Stage 2: iron chain, how far", ".0%"),
+    "stage2_copper": ("Stage 2: copper chain, how far", ".0%"),
+    "iron_done_step": ("10 automated iron plates at step", ".0f"),
+    "copper_done_step": ("10 automated copper plates at step", ".0f"),
+    "goal_rate": ("Steps that work on the goal item", ".1%"),
+    **{f"goal_rate_{g}": (f"Works on it when the goal is {g}", ".1%")
+       for g in ("stone", "stone-furnace", "coal", "iron-ore", "burner-mining-drill")},
 }
 PRESETS = {
     "Overview": ["episode_reward", "reward_core", "automated_machines_mean", "hand_fed_machines_mean",
@@ -135,6 +143,10 @@ PRESETS = {
     "Stages": ["stages_done", "stage1_done", "stage2_done", "stage3_done", "stage1_progress", "stage2_progress",
                "stage3_progress", "stage1_done_step", "stage2_done_step", "assembler_auto_products",
                "reward_stage_progress", "reward_stage_bonus"],
+    # Stage 2 metal by metal, and whether he does what the goal says (from 21 Dec 2026)
+    "Copper & goal": ["stage2_iron", "stage2_copper", "auto_products_iron-plate", "auto_products_copper-plate",
+                      "iron_done_step", "copper_done_step", "goal_rate", "goal_rate_stone-furnace", "goal_rate_coal",
+                      "goal_rate_iron-ore", "goal_rate_burner-mining-drill", "goal_steps_copper-plate"],
     "Learning": ["learner_loss", "learner_loss_act", "learner_loss_item", "learner_loss_map", "learner_loss_rot",
                  "learner_grad_norm", "learner_grad_clipped_share", "learner_q_taken", "learner_td_abs_p95",
                  "learner_priority_p99", "learner_sample_age_min", "learner_buffer_span_min"],
@@ -171,7 +183,12 @@ HELP = {"reward_core": "Failures, crafting, milestones and production only, so r
                        "From 18 Dec 2026.",
         "stage2_done": "Share of episodes that made 10 iron and 10 copper plates with automated drill -> furnace "
                        "chains, starting from nothing. THE number to watch from 18 Dec 2026.",
-        "reward_stage_progress": "Pay for new records inside a stage (up to 4 per stage). From 18 Dec 2026.",
+        "reward_stage_progress": "Pay for new records inside a stage (up to 4 / 8 / 4). From 18 Dec 2026.",
+        "stage2_copper": "0.2 for standing at the copper with drill, furnace and coal, 0.4 once a drill mines it, "
+                         "0.6 once it feeds a furnace, 1 with 10 automated plates. THE number to watch from "
+                         "21 Dec 2026.",
+        "goal_rate": "Of the steps he was told to go for an item, how many crafted, built, inserted, mined or took "
+                     "it. Walking there doesn't count, so 100% isn't possible. From 21 Dec 2026.",
         "reward_stage_bonus": "Once per finished stage: 4 / 8 / 8. From 18 Dec 2026."}
 # learner.csv column -> episode column. Each episode gets the learner's values from when it finished.
 LEARNER_COLUMNS = {"utd_ratio": "utd_ratio", "update_ms": "learner_update_ms", "waiting_share": "learner_waiting_share",
@@ -191,6 +208,8 @@ NOT_METRICS = {"actor_id", "episode", "total_actor_steps", "global_steps", "run_
 # Starting kits (rcon_bridge.KITS), deepest first. Runs before Dec 16 2026 have no kit column: always the full kit
 # (then with poles, splitters and assemblers)
 KITS = ["empty", "stone", "materials", "vanilla", "full"]
+# Which episodes a curve shows (column "source")
+SOURCES = {"train": "Training", "eval": "Greedy eval", "eval_fixed": "Saved network"}
 X_AXES = {"Training steps (all actors)": "global_steps", "Time": "timestamp", "Episodes finished": "episode_no"}
 
 
@@ -203,7 +222,9 @@ def label(col):
                          ("auto_products_", "Automated products"), ("builds_", "Built"),
                          ("inserts_", "Inserted"), ("greedy_actions_", "Greedy choices"),
                          ("sampled_share_", "Trained-on share, kit"), ("buffer_share_", "Buffer share, kit"),
-                         ("priority_mean_", "Mean replay priority, kit"), ("deconstructs_", "Picked up")):
+                         ("priority_mean_", "Mean replay priority, kit"), ("deconstructs_", "Picked up"),
+                         ("goal_steps_", "Steps with the goal"), ("goal_hits_", "Steps that worked on the goal"),
+                         ("goal_rate_", "Works on the goal")):
         if col.startswith(prefix):
             return f"{text}: {col[len(prefix):].replace('_', ' ')}"
     return col.replace("_", " ").capitalize()
@@ -367,7 +388,10 @@ def _load_folder(folder, metrics_dir, signature):
             continue
         d = _read_csv(path, mtime, size)
         if len(d):
-            frames.append(d.assign(source="train" if name.startswith("episodes") else "eval"))
+            source = "train" if name.startswith("episodes") else "eval"
+            if source == "eval" and "eval_fixed" in d:  # one network all episode (from 21 Dec 2026), its own curve
+                source = ["eval_fixed" if v == 1 else "eval" for v in d["eval_fixed"]]
+            frames.append(d.assign(source=source))
     if not frames:
         return pd.DataFrame()
     d = _with_learner(_assign_runs(pd.concat(frames, ignore_index=True)), folder)
@@ -407,6 +431,14 @@ def _combine(signatures, metrics_dir):
     for k in (1, 2, 3):
         if f"stage{k}_done_step" in df and "stages_done" in df:
             df[f"stage{k}_done"] = df[f"stage{k}_done_step"].notna().astype(float).where(df["stages_done"].notna())
+
+    steps = [c for c in df if c.startswith("goal_steps_")]
+    if steps:
+        hits = [c.replace("goal_steps_", "goal_hits_") for c in steps]
+        told = df[steps].sum(axis=1, min_count=1)
+        df["goal_rate"] = df[hits].sum(axis=1, min_count=1) / told.where(told > 0)
+        for c, h in zip(steps, hits):
+            df[c.replace("goal_steps_", "goal_rate_")] = df[h] / df[c].where(df[c] > 0)
 
     parts = [c for c in SHAPING if c in df]
     if parts:
@@ -489,7 +521,10 @@ def _finish(fig, mode, height):
 
 
 def trend_panels(df, runs, names, metrics, x, window, band, points, mode):
-    """One panel per metric (each with its own scale, shared x zoom). Colour = run, dashed = greedy eval."""
+    """
+    One panel per metric (each with its own scale, shared x zoom). Colour = run, dotted with diamonds = greedy eval
+    on the newest weights, dashed with squares = greedy eval of one saved network.
+    """
     cols = 1 if len(metrics) == 1 else 2 if len(metrics) <= 6 else 3
     rows = -(-len(metrics) // cols)
     height = 420 if len(metrics) == 1 else 60 + 250 * rows
@@ -501,18 +536,19 @@ def trend_panels(df, runs, names, metrics, x, window, band, points, mode):
         fmt = number_format(m)
         for run in runs:
             color = PALETTE[mode][list(names).index(run) % len(PALETTE[mode])]
-            for source in ("train", "eval"):
+            for source in SOURCES:
                 g = df[(df["run"] == run) & (df["source"] == source)]
                 if m not in g or g[m].notna().sum() == 0:
                     continue
-                name = names[run].split(" · ")[0] + (" · greedy eval" if source == "eval" else " · training")
+                name = names[run].split(" · ")[0] + " · " + SOURCES[source].lower()
                 show = name not in seen
                 seen.add(name)
-                if source == "eval":
+                if source != "train":
                     s = g[[x, m]].dropna()
+                    dash, symbol = ("dash", "square") if source == "eval_fixed" else ("dot", "diamond")
                     fig.add_trace(go.Scatter(x=s[x], y=s[m], name=name, legendgroup=name, showlegend=show,
-                                             mode="lines+markers", line=dict(color=color, width=2, dash="dot"),
-                                             marker=dict(size=9, symbol="diamond", line=dict(width=2, color=SURFACE[mode])),
+                                             mode="lines+markers", line=dict(color=color, width=2, dash=dash),
+                                             marker=dict(size=9, symbol=symbol, line=dict(width=2, color=SURFACE[mode])),
                                              hovertemplate=f"%{{y:{fmt}}}"), **pos)
                     continue
                 r = rolling(g, m, x, window)
@@ -637,8 +673,13 @@ def render_metrics(metrics_dir=METRICS_DIR):
                        help="Rolling mean over this many finished episodes, all actors together.")
     with st.expander("More filters"):
         m1, m2, m3 = st.columns([2, 2, 3])
-        sources = m1.pills("Episodes", ["train", "eval"], default=["train", "eval"], selection_mode="multi",
-                           format_func={"train": "Training", "eval": "Greedy eval"}.get, key="mv_sources")
+        # Only the training curves at first: the evals are single points per episode and bury them
+        sources = m1.pills("Episodes", list(SOURCES), default=["train"], selection_mode="multi",
+                           format_func=SOURCES.get, key="mv_sources",
+                           help="Greedy eval: plays the learner's newest weights as they change, ~14 versions per "
+                                "episode (all evals before 21 Dec 2026). Saved network: one version plays the whole "
+                                "episode, in a sweep the file in sweep_weights/. That's how good a network is that "
+                                "you save and play.")
         eps = m2.slider("Epsilon of the episode", 0.0, 1.0, (0.0, 1.0), 0.01, key="mv_eps",
                         help="Each actor explores differently. Lower the top end to see only the actors that mostly exploit.")
         maps = m3.multiselect("Maps", map_options, placeholder="All maps", key="mv_maps")
