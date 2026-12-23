@@ -188,7 +188,8 @@ class SequenceReplay:
     tree: a batch is split over the kits by their share of the buffer (what uniform replay would do), and only
     WITHIN a kit the priorities decide. So a surprise counts against the same kit's sequences, never against
     another kit's reward scale. P(i) = (n_kit / N) * p_i ** alpha / sum over the kit, which is what the importance
-    weights correct. Sequences without a kit are one more group of their own.
+    weights correct. Sequences without a kit are one more group of their own. Since Dec 23 2026 the sequences of
+    restarts are grouped the same way, by the rung they started from (restarts.GROUP_BASE).
 
     NEW sequences get the highest priority among the sequences of their kit that have been TRAINED on, so each
     one comes up soon. Until Dec 2026 it was the highest in the whole buffer, newcomers included: one that hadn't
@@ -207,7 +208,8 @@ class SequenceReplay:
         self.priorities = np.zeros(self.capacity, dtype=np.float64)   # raw priorities (before ** alpha)
         self.trained = np.zeros(self.capacity, dtype=np.bool_)        # sampled at least once (or loaded with one)
         self.reward_sums = np.zeros(self.capacity, dtype=np.float64)  # telemetry: what a sequence paid
-        self.kits = np.full(self.capacity, -1, dtype=np.int8)         # its kit level (-1 = unknown)
+        self.kits = np.full(self.capacity, -1, dtype=np.int8)         # its kit level (-1 = unknown), or for a
+        #                                                               restart 10 + its rung (restarts.GROUP_BASE)
         # telemetry: when a sequence got here (time.time()), for ages in real minutes. Loaded ones get the load
         # time, so right after a resume the buffer looks younger than it is
         self.push_time = np.zeros(self.capacity, dtype=np.float64)
@@ -377,6 +379,15 @@ class SequenceBuilder:
     def set_action(self, action, reward):
         self.states[-1]["action"] = tuple(int(a) for a in action)
         self.states[-1]["reward"] = float(reward)
+
+    def tail(self, k):
+        """
+        The last (up to) k states he acted on, packed, and the LSTM state before the first of them. Goes along with a
+        saved game state (restarts.py), so the next one to play it can warm up its LSTM (train_dqn.warm_up).
+        """
+        last = [st for st in self.states if st["action"] is not None][-k:]
+        return {"h": last[0]["h"], "c": last[0]["c"], "states": [(st["nodes"], st["H"]) for st in last]} \
+            if last else None
 
     def _emit(self, k, end):
         start = max(0, k * self.L - self.B)

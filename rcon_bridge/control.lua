@@ -1670,6 +1670,21 @@ commands.add_command("power_tier", "", function(event)
 end)
 
 -- ============================================================
+-- /save_state <name>: the server writes the running game to saves/<name>.zip, buildings, character, research and all.
+-- Another episode can start from that file later (restarts.py). It takes ~0.1 s and also works while the game is
+-- paused; the reply comes before the file is done (Actor.save_game waits for it)
+-- ============================================================
+commands.add_command("save_state", "", function(event)
+    local name = (event.parameter or ""):match("^[%w_%-]+$")
+    if not name then
+        rcon.print("ERROR: usage /save_state <name>")
+        return
+    end
+    game.server_save(name)
+    rcon.print("OK: saving " .. name)
+end)
+
+-- ============================================================
 -- Fixed game time per agent step (used when TICKS_PER_STEP > 0)
 -- /tick_mode <n>  : n > 0 pauses the game between agent steps, n = 0 runs freely (old behaviour)
 -- /advance <n>    : run exactly n ticks, then pause again

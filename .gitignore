@@ -8,6 +8,7 @@
 *_buffer.old/
 uploaded_weights/
 sweep_weights/
+restart_saves/
 goal_probe_*/
 
 # Per-actor Factorio server folders and run output

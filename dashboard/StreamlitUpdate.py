@@ -292,7 +292,7 @@ with st.sidebar:
         info = read_run_info(run_id) if run_id else None
         budget = int(((info or {}).get("config") or {}).get("RUN_TOTAL_EPISODES") or 0)
         progress = run_progress(run_id) if info else None
-        played = progress["episodes"] if progress else None
+        played = round(progress["episodes"]) if progress else None  # not a whole number with restarts
         finished = bool(info) and run_finished(progress, info.get("config") or {}, cfg.NUM_ACTORS)
         if run_id is None:
             what = f"an autosave from before run tracking ({saved.get('saved', '?')}), as a new run"
@@ -572,6 +572,15 @@ with main_tabs[1]:
                                               "'<progress>:<kit>=<weight>,...;...' with kits empty, stone, materials, "
                                               "vanilla, full. '0:empty=1' = always from nothing (the default "
                                               "since the stages), '0:full=1' = always the full kit. See curriculum.py.")
+            restart_share = st.number_input("RESTART_SHARE", min_value=0.0, max_value=1.0, step=0.1, format="%.2f",
+                                            value=float(getattr(cfg, "RESTART_SHARE", 0.5)),
+                                            help="Restarts (restarts.py): how much of the training steps may start "
+                                                 "from saved game states he reached himself instead of from nothing, at "
+                                                 "most. Early in a run it's far less. 0 = off, every episode from "
+                                                 "nothing.")
+            restart_steps = st.number_input("RESTART_STEPS", min_value=1, value=int(getattr(cfg, "RESTART_STEPS", 1500)),
+                                            step=100, help="Steps of an episode that starts from a saved game state. It "
+                                                           "counts as RESTART_STEPS / MAX_TIMESTEPS of an episode.")
             stage_features = st.checkbox("STAGE_FEATURES", value=bool(getattr(cfg, "STAGE_FEATURES", True)),
                                          help="The stage, its progress and the next missing item are part of the "
                                               "observation (stages.py). Off = ablation, the block stays zero.")
@@ -631,6 +640,8 @@ with main_tabs[1]:
             cfg.EVAL_EPSILON = float(eval_eps)
             cfg.EVAL_FIXED_SHARE = float(eval_fixed)
             cfg.KIT_SCHEDULE = kit_schedule.strip()
+            cfg.RESTART_SHARE = float(restart_share)
+            cfg.RESTART_STEPS = int(restart_steps)
             cfg.STAGE_FEATURES = bool(stage_features)
             cfg.STAGE_REWARDS = bool(stage_rewards)
             cfg.TARGET_UPDATE = int(target_update)
@@ -667,7 +678,13 @@ refresh_interval = cfg.UPDATE_INTERVAL_SEC if auto_refresh else None
 CHART_REFRESH_SEC = 30
 
 
-def actor_table(actor_ids, max_timesteps):
+def episode_length(actor_state, hparams):
+    """Steps of the episode this actor is playing: a restart from a saved game state is shorter (restarts.py)."""
+    full = hparams.get("MAX_TIMESTEPS", cfg.MAX_TIMESTEPS)
+    return min(full, hparams.get("RESTART_STEPS", full)) if actor_state.get("start") else full
+
+
+def actor_table(actor_ids, hparams):
     """One row per actor (what used to be a tab each: 80 tabs = 80 charts + tables redrawn every refresh)."""
     rows, now = [], time.time()
     for i in actor_ids:
@@ -677,14 +694,31 @@ def actor_table(actor_ids, max_timesteps):
             age = now - os.path.getmtime(path)
         except OSError:
             age = None
-        rows.append({"Actor": i, "Map": a.get("current_map"), "Episode": a.get("episode"),
-                     "Step": max(0.0, min(a.get("step", 0) / max_timesteps, 1.0)) if a else None,
+        rows.append({"Actor": i, "Map": a.get("current_map"), "Starts from": (a.get("start") or "nothing") if a else None,
+                     "Episode": a.get("episode"),
+                     "Step": max(0.0, min(a.get("step", 0) / episode_length(a, hparams), 1.0)) if a else None,
                      "Reward so far": a.get("episode_reward"), "Epsilon": a.get("epsilon"),
                      "Steps / s": a.get("steps_per_sec"), "Updated (s ago)": age})
     return pd.DataFrame(rows)
 
 
-def actor_detail(i, max_timesteps, episodes_per_actor, cluster_info):
+def restart_table(rungs):
+    """The reverse curriculum right now (restarts.RestartPool.status): where training episodes start, and why."""
+    st.header("Restarts")
+    if len(rungs) < 2:
+        st.info("No saved game states yet: the first one comes with the first training episode that finishes stage 1.")
+        return
+    st.dataframe(pd.DataFrame([{"Starts from": r["rung"], "Saves": r["saves"], "Maps": r["maps"],
+                                "Episodes so far": r["tries"], "Got further": r["further"],
+                                "Share of the steps": r["share"]} for r in rungs]),
+                 hide_index=True, width="stretch", column_config={
+                     "Got further": st.column_config.NumberColumn(format="percent"),
+                     "Share of the steps": st.column_config.ProgressColumn(min_value=0.0, max_value=1.0, format="percent")})
+    st.caption("Where the next training episodes start. Got further: of the last 60 that started there, how many reached "
+               "a later rung. The less often that happens, the more it's practised (restarts.py).")
+
+
+def actor_detail(i, hparams, episodes_per_actor, cluster_info):
     actor_state = load_json(f"actor_{i}_state.json")
     if not actor_state:
         st.info(f"Waiting for actor {i} to start exploring and report in...")
@@ -700,11 +734,15 @@ def actor_detail(i, max_timesteps, episodes_per_actor, cluster_info):
     if cluster_info:
         ep1.metric("Episode of this actor", f"{actor_state.get('episode', 1)}")
     else:
-        ep1.metric("Episode", f"{min(actor_state.get('episode', 1), episodes_per_actor)} / {episodes_per_actor}")
+        # (restarts count for less than one, so there can be more episodes than NUM_EPISODES)
+        ep1.metric("Episode", f"{actor_state.get('episode', 1)}",
+                   help=f"Counted so far: {actor_state.get('episodes_completed', 0):g} of {episodes_per_actor}")
     ep2.metric("Current Episode Reward", round(actor_state.get("episode_reward", 0.0), 3))
 
-    progress_val = max(0.0, min(current_step / max_timesteps, 1.0))
-    st.progress(progress_val, text=f"Episode Progress (Step {current_step} / {max_timesteps})")
+    length = episode_length(actor_state, hparams)
+    progress_val = max(0.0, min(current_step / length, 1.0))
+    st.progress(progress_val, text=f"Episode Progress (Step {current_step} / {length}"
+                                   + (f", started from {actor_state['start']})" if actor_state.get("start") else ")"))
 
     reward_breakdown = actor_state.get("reward_breakdown")
     if reward_breakdown:
@@ -737,8 +775,8 @@ def render_live_telemetry():
         actor_ids = list(cluster_info.get("actor_ids", []))
         num_actors = len(actor_ids)
         total_episodes = int(cluster_info.get("budget", 0))
-        episodes_done = int(cluster_info.get("episodes_done", 0))
-        progress_units = float(episodes_done)
+        episodes_done = float(cluster_info.get("episodes_done", 0))  # restarts count for less than one
+        progress_units = episodes_done
         for i in actor_ids:
             a = load_json(f"actor_{i}_state.json") or {}
             progress_units += max(0.0, min(a.get("step", 0) / max_timesteps, 1.0))
@@ -767,7 +805,7 @@ def render_live_telemetry():
 
         st.progress(
             min(overall_fraction, 1.0),
-            text=f"{episodes_done} / {total_episodes} episodes completed "
+            text=f"{round(episodes_done)} / {total_episodes} episodes completed "
                  f"({overall_fraction * 100:.1f}%) across {num_actors} actors"
         )
 
@@ -790,7 +828,7 @@ def render_live_telemetry():
         st.divider()
     elif cluster_info:
         st.header("Run")
-        st.metric("Training episodes played", f"{episodes_done:,}",
+        st.metric("Training episodes played", f"{round(episodes_done):,}",
                   help="RUN_TOTAL_EPISODES = 0: the run lasts until you press Stop.")
 
     if cluster_info:
@@ -804,6 +842,10 @@ def render_live_telemetry():
         else:
             st.info("No worker has joined yet. In a CPU notebook run `bash kubeflow/worker.sh start <address>` "
                     "(see kubeflow/README.md).")
+        st.divider()
+
+    if state.get("restarts"):
+        restart_table(state["restarts"])
         st.divider()
 
     if state:
@@ -864,7 +906,7 @@ def render_live_telemetry():
 
     if actor_ids:
         st.header("Actors")
-        table = actor_table(actor_ids, max_timesteps)
+        table = actor_table(actor_ids, hparams)
         st.dataframe(table, hide_index=True, width="stretch", height=min(400, 38 + 35 * len(table)),
                      column_config={
                          "Step": st.column_config.ProgressColumn("Step", min_value=0.0, max_value=1.0, format="percent"),
@@ -874,7 +916,7 @@ def render_live_telemetry():
         if st.session_state.get("live_actor") not in actor_ids:  # that actor left the run
             st.session_state.pop("live_actor", None)
         picked = st.selectbox("Details for actor", actor_ids, key="live_actor")
-        actor_detail(picked, max_timesteps, episodes_per_actor, cluster_info)
+        actor_detail(picked, hparams, episodes_per_actor, cluster_info)
 
 
 # Own fragment, so a telemetry refresh doesn't redraw the charts (and a chart refresh doesn't re-read the actors)

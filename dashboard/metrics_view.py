@@ -5,6 +5,8 @@ Live view of metrics/*.csv for the Streamlit dashboard (aggregated across all ac
 
 Data:   one CSV row per finished episode, per actor (run_metrics.append_episode_metrics).
         episodes_actor_*.csv = training, eval_actor_*.csv = greedy evaluation, *_old_* = archived earlier files.
+        Training episodes that began at a saved game state (start_save, restarts.py) are a source of their own: they
+        start further up, so mixed in they would make every curve look better than he is from nothing.
 Runs:   each training run writes to its own folder, metrics/runs/<run_id>/, with a run_info.json (machine,
         device, settings). Export a run = copy its folder (or "Export selected runs" below the run picker);
         import = put the folder anywhere below metrics/ on the other machine. The old flat metrics/*.csv
@@ -44,6 +46,12 @@ SURFACE = {"light": "#ffffff", "dark": "#0e1117"}
 GRID = {"light": "rgba(0,0,0,0.08)", "dark": "rgba(255,255,255,0.10)"}
 
 ACTIONS = ["moveto", "mine", "craft", "build", "insert_into", "take", "change_recipe", "wait", "deconstruct"]
+
+# The rungs a restart can begin at (restarts.RUNGS without "nothing", in that order)
+RUNGS = {"stage1": "stage 1 done", "first_metal": "10 automated iron plates", "second_ore": "at the copper with a kit",
+         "second_linked": "copper drill feeds a furnace", "stage2": "stage 2 done", "powered": "assembler has power",
+         "assembler_ran": "assembler has worked", "stage3": "stage 3 done"}
+START_RUNGS = ["nothing", *RUNGS]  # start_level / best_level are indices into this
 
 # column -> (label, plotly tick format)
 LABELS = {
@@ -115,6 +123,12 @@ LABELS = {
     "goal_rate": ("Steps that work on the goal item", ".1%"),
     **{f"goal_rate_{g}": (f"Works on it when the goal is {g}", ".1%")
        for g in ("stone", "stone-furnace", "coal", "iron-ore", "burner-mining-drill")},
+    # restarts (restarts.py, from 23 Dec 2026)
+    "best_level": ("Best rung reached (0 nothing - 8 stage 3)", ".2f"),
+    **{f"reached_{r}": (f"Episodes that reach: {n}", ".1%") for r, n in RUNGS.items()},
+    **{f"further_from_{r}": (f"Got further from: {n}", ".0%") for r, n in RUNGS.items() if r != "stage3"},
+    "sampled_share_restarts": ("Trained-on share: restarts", ".0%"),
+    "buffer_share_restarts": ("Buffer share: restarts", ".0%"),
 }
 PRESETS = {
     "Overview": ["episode_reward", "reward_core", "automated_machines_mean", "hand_fed_machines_mean",
@@ -147,6 +161,9 @@ PRESETS = {
     "Copper & goal": ["stage2_iron", "stage2_copper", "auto_products_iron-plate", "auto_products_copper-plate",
                       "iron_done_step", "copper_done_step", "goal_rate", "goal_rate_stone-furnace", "goal_rate_coal",
                       "goal_rate_iron-ore", "goal_rate_burner-mining-drill", "goal_steps_copper-plate"],
+    # Reverse curriculum (from 23 Dec 2026): how far he gets from nothing, and how often he gets further from each rung
+    "Restarts": ["reached_first_metal", "reached_second_ore", "reached_stage2", "best_level"]
+                + [f"further_from_{r}" for r in RUNGS if r != "stage3"] + ["buffer_share_restarts"],
     "Learning": ["learner_loss", "learner_loss_act", "learner_loss_item", "learner_loss_map", "learner_loss_rot",
                  "learner_grad_norm", "learner_grad_clipped_share", "learner_q_taken", "learner_td_abs_p95",
                  "learner_priority_p99", "learner_sample_age_min", "learner_buffer_span_min"],
@@ -187,6 +204,9 @@ HELP = {"reward_core": "Failures, crafting, milestones and production only, so r
         "stage2_copper": "0.2 for standing at the copper with drill, furnace and coal, 0.4 once a drill mines it, "
                          "0.6 once it feeds a furnace, 1 with 10 automated plates. THE number to watch from "
                          "21 Dec 2026.",
+        "best_level": "How far up the ladder of restarts.py an episode got: 0 nothing, 1 stage 1, 2 one metal automated, "
+                      "3 at the other ore with a kit, 4 its drill feeds a furnace, 5 stage 2, 6 assembler has power, "
+                      "7 it has worked, 8 stage 3. From 23 Dec 2026.",
         "goal_rate": "Of the steps he was told to go for an item, how many crafted, built, inserted, mined or took "
                      "it. Walking there doesn't count, so 100% isn't possible. From 21 Dec 2026.",
         "reward_stage_bonus": "Once per finished stage: 4 / 8 / 8. From 18 Dec 2026."}
@@ -203,13 +223,18 @@ LEARNER_COLUMNS = {"utd_ratio": "utd_ratio", "update_ms": "learner_update_ms", "
                    "loss_mean": "learner_loss",
                    # kit curriculum (Dec 2026): each kit's share of the buffer and of what the learner trained on
                    **{f"{w}_{k}": f"{w}_{k}" for w in ("sampled_share", "buffer_share", "priority_mean")
-                      for k in ("empty", "stone", "materials", "vanilla", "full")}}
-NOT_METRICS = {"actor_id", "episode", "total_actor_steps", "global_steps", "run_id", "kit_level"}
+                      for k in ("empty", "stone", "materials", "vanilla", "full")},
+                   # restarts (Dec 23 2026): all rungs together, and the mean priority per rung they began at
+                   **{f"{w}_restarts": f"{w}_restarts" for w in ("sampled_share", "buffer_share")},
+                   **{f"priority_mean_from_{r}": f"priority_mean_from_{r}" for r in RUNGS if r != "stage3"}}
+NOT_METRICS = {"actor_id", "episode", "total_actor_steps", "global_steps", "run_id", "kit_level", "start_level",
+               "episode_share"}
 # Starting kits (rcon_bridge.KITS), deepest first. Runs before Dec 16 2026 have no kit column: always the full kit
 # (then with poles, splitters and assemblers)
 KITS = ["empty", "stone", "materials", "vanilla", "full"]
 # Which episodes a curve shows (column "source")
-SOURCES = {"train": "Training", "eval": "Greedy eval", "eval_fixed": "Saved network"}
+SOURCES = {"train": "Training", "restart": "Restarts", "eval": "Greedy eval", "eval_fixed": "Saved network"}
+TRAINING = ("train", "restart")  # both count into the run's steps and episodes
 X_AXES = {"Training steps (all actors)": "global_steps", "Time": "timestamp", "Episodes finished": "episode_no"}
 
 
@@ -252,7 +277,7 @@ def _read_csv(path, mtime, size):
         return pd.DataFrame()
     df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", format="ISO8601")
     for c in df.columns.difference(["timestamp", "run_id", "experiment", "map", "top_failure_reasons", "kit",
-                                    "eval_kind"]):
+                                    "eval_kind", "start_rung", "best_rung", "start_save"]):
         df[c] = pd.to_numeric(df[c], errors="coerce")
     return df.dropna(subset=["timestamp", "actor_id", "steps"])
 
@@ -389,6 +414,8 @@ def _load_folder(folder, metrics_dir, signature):
         d = _read_csv(path, mtime, size)
         if len(d):
             source = "train" if name.startswith("episodes") else "eval"
+            if source == "train" and "start_save" in d:  # began at a saved game state (from 23 Dec 2026)
+                source = ["restart" if isinstance(v, str) and v else "train" for v in d["start_save"]]
             if source == "eval" and "eval_fixed" in d:  # one network all episode (from 21 Dec 2026), its own curve
                 source = ["eval_fixed" if v == 1 else "eval" for v in d["eval_fixed"]]
             frames.append(d.assign(source=source))
@@ -430,7 +457,20 @@ def _combine(signatures, metrics_dir):
     # column (runs without stages stay empty)
     for k in (1, 2, 3):
         if f"stage{k}_done_step" in df and "stages_done" in df:
-            df[f"stage{k}_done"] = df[f"stage{k}_done_step"].notna().astype(float).where(df["stages_done"].notna())
+            # (a restart from after that stage says nothing about it: it was done before the save, at step 0)
+            before = (df["source"] == "restart") & (df[f"stage{k}_done_step"] == 0)
+            df[f"stage{k}_done"] = df[f"stage{k}_done_step"].notna().astype(float).where(
+                df["stages_done"].notna() & ~before)
+
+    # The ladder of restarts.py: did he reach this rung (only episodes that started below it), did he get further
+    # than where he started (one column per starting rung)
+    if "start_level" in df and "best_level" in df:
+        for k, rung in enumerate(START_RUNGS):
+            if k:
+                df[f"reached_{rung}"] = (df["best_level"] >= k).astype(float).where(df["start_level"] < k)
+            if rung != "stage3" and k:
+                df[f"further_from_{rung}"] = (df["best_level"] > k).astype(float).where(
+                    (df["start_level"] == k) & (df["source"] == "restart"))
 
     steps = [c for c in df if c.startswith("goal_steps_")]
     if steps:
@@ -449,22 +489,27 @@ def _combine(signatures, metrics_dir):
     for _, g in df.groupby("run"):
         g = g.sort_values("timestamp", kind="stable").copy()
         # Evaluation episodes don't train, so they don't advance either counter
-        is_train = g["source"] == "train"
+        is_train = g["source"].isin(TRAINING)
         g["global_steps"] = g["steps"].where(is_train, 0).cumsum()
-        g["episode_no"] = is_train.cumsum()
+        g["episode_no"] = _episode_share(g).where(is_train, 0).cumsum()
         out.append(g)
     return pd.concat(out, ignore_index=True) if out else pd.DataFrame()
+
+
+def _episode_share(g):
+    """What an episode counts of the run's episodes: 1, a restart less (restarts.py: it's shorter)."""
+    return g["episode_share"].fillna(1.0) if "episode_share" in g else pd.Series(1.0, index=g.index)
 
 
 def run_labels(df):
     """{run: label}, newest first."""
     info = []
     for run, g in df.groupby("run"):
-        n = int((g["source"] == "train").sum())
+        n = round(_episode_share(g)[g["source"].isin(TRAINING)].sum())
         exp = str(g["experiment"].iloc[0]) if "experiment" in g else ""
         origin = str(g["origin"].iloc[0]) if "origin" in g else ""
         exp = f"{origin} · {exp}" if origin else exp
-        info.append((g["timestamp"].min(), run, n, exp, g.loc[g["source"] == "train", "steps"].sum()))
+        info.append((g["timestamp"].min(), run, n, exp, g.loc[g["source"].isin(TRAINING), "steps"].sum()))
     return {run: f"{t:%d %b %H:%M} · {exp} · {n} ep · {steps / 1000:,.0f}k steps"
             for t, run, n, exp, steps in sorted(info, reverse=True)}
 
@@ -522,8 +567,9 @@ def _finish(fig, mode, height):
 
 def trend_panels(df, runs, names, metrics, x, window, band, points, mode):
     """
-    One panel per metric (each with its own scale, shared x zoom). Colour = run, dotted with diamonds = greedy eval
-    on the newest weights, dashed with squares = greedy eval of one saved network.
+    One panel per metric (each with its own scale, shared x zoom). Colour = run, dash-dotted = restarts from saved
+    game states, dotted with diamonds = greedy eval on the newest weights, dashed with squares = greedy eval of one
+    saved network.
     """
     cols = 1 if len(metrics) == 1 else 2 if len(metrics) <= 6 else 3
     rows = -(-len(metrics) // cols)
@@ -543,7 +589,7 @@ def trend_panels(df, runs, names, metrics, x, window, band, points, mode):
                 name = names[run].split(" · ")[0] + " · " + SOURCES[source].lower()
                 show = name not in seen
                 seen.add(name)
-                if source != "train":
+                if source not in TRAINING:
                     s = g[[x, m]].dropna()
                     dash, symbol = ("dash", "square") if source == "eval_fixed" else ("dot", "diamond")
                     fig.add_trace(go.Scatter(x=s[x], y=s[m], name=name, legendgroup=name, showlegend=show,
@@ -553,7 +599,7 @@ def trend_panels(df, runs, names, metrics, x, window, band, points, mode):
                     continue
                 r = rolling(g, m, x, window)
                 # The band is per episode, so it doesn't fit around a rate pooled over attempts
-                if band and m not in POOLED:
+                if band and m not in POOLED and source == "train":
                     for edge, fill in (("hi", None), ("lo", "tonexty")):
                         fig.add_trace(go.Scatter(x=r["x"], y=r[edge], mode="lines", line=dict(width=0), fill=fill,
                                                  fillcolor=_rgba(color, 0.15), legendgroup=name, showlegend=False,
@@ -563,7 +609,8 @@ def trend_panels(df, runs, names, metrics, x, window, band, points, mode):
                                                marker=dict(size=4, color=_rgba(color, 0.35)), showlegend=False,
                                                hoverinfo="skip"), **pos)
                 fig.add_trace(go.Scatter(x=r["x"], y=r["mean"], name=name, legendgroup=name, showlegend=show,
-                                         mode="lines" if len(r) > 1 else "markers", line=dict(color=color, width=2),
+                                         mode="lines" if len(r) > 1 else "markers",
+                                         line=dict(color=color, width=2, dash="solid" if source == "train" else "dashdot"),
                                          hovertemplate=f"%{{y:{fmt}}}"), **pos)
         fig.update_yaxes(tickformat=".0%" if is_rate(m) else None, **pos)
     fig.update_xaxes(matches="x")
@@ -673,10 +720,13 @@ def render_metrics(metrics_dir=METRICS_DIR):
                        help="Rolling mean over this many finished episodes, all actors together.")
     with st.expander("More filters"):
         m1, m2, m3 = st.columns([2, 2, 3])
-        # Only the training curves at first: the evals are single points per episode and bury them
-        sources = m1.pills("Episodes", list(SOURCES), default=["train"], selection_mode="multi",
-                           format_func=SOURCES.get, key="mv_sources",
-                           help="Greedy eval: plays the learner's newest weights as they change, ~14 versions per "
+        # Only the training curves at first: the evals are single points per episode and bury them. (Set here and not
+        # as the pills' default, because the Restarts preset switches its episodes on: apply_preset)
+        if "mv_sources" not in st.session_state:
+            st.session_state["mv_sources"] = ["train"]
+        sources = m1.pills("Episodes", list(SOURCES), selection_mode="multi", format_func=SOURCES.get, key="mv_sources",
+                           help="Training: from nothing (or a starting kit). Restarts: training episodes that began at "
+                                "a saved game state, so further up (from 23 Dec 2026). Greedy eval: plays the learner's newest weights as they change, ~14 versions per "
                                 "episode (all evals before 21 Dec 2026). Saved network: one version plays the whole "
                                 "episode, in a sweep the file in sweep_weights/. That's how good a network is that "
                                 "you save and play.")
@@ -751,11 +801,15 @@ def render_metrics(metrics_dir=METRICS_DIR):
     view = st.segmented_control("View", ["Trends", "Compare shapes", "Action mix", "Failure reasons", "Table"],
                                 default="Trends", key="mv_view", label_visibility="collapsed") or "Trends"
 
-    numeric = [c for c in data.columns if pd.api.types.is_numeric_dtype(data[c])
-               and c not in NOT_METRICS | {"episode_no"} and data[c].notna().any()]
+    # (the Restarts preset is offered as soon as a picked run has restarts, also while they aren't shown)
+    scope = df[df["run"].isin(runs)]
+    numeric = [c for c in data.columns if pd.api.types.is_numeric_dtype(data[c]) and c not in NOT_METRICS | {"episode_no"}
+               and (data[c].notna().any() or (c in PRESETS["Restarts"] and scope[c].notna().any()))]
     if view in ("Trends", "Compare shapes"):
         def apply_preset():
             p = st.session_state.get("mv_preset")
+            if p == "Restarts" and "restart" not in (st.session_state.get("mv_sources") or []):
+                st.session_state["mv_sources"] = ["restart", *(st.session_state.get("mv_sources") or [])]
             if p:
                 st.session_state["mv_metrics"] = [m for m in PRESETS[p]
                                                   if m in st.session_state["mv_options"]][:MAX_PANELS]
@@ -808,7 +862,7 @@ def render_metrics(metrics_dir=METRICS_DIR):
             st.info("No failures logged in this selection.")
     else:
         table = data.sort_values("timestamp", ascending=False).drop(columns=["run_id"], errors="ignore")
-        front = ["timestamp", "source", "actor_id", "episode", "map", "episode_reward"]
+        front = ["timestamp", "source", "actor_id", "episode", "map", "start_rung", "best_rung", "episode_reward"]
         table = table[[c for c in front if c in table] + [c for c in table if c not in front]]
         st.dataframe(table, width="stretch", hide_index=True, height=420, key="mv_table")
         st.download_button("Download as CSV", lambda: table.to_csv(index=False), "metrics_selection.csv", "text/csv",

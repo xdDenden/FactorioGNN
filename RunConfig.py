@@ -100,6 +100,14 @@ class Config:
     # off for an ablation. The stage tracking and its columns in the CSVs stay on either way.
     STAGE_FEATURES: bool = True  # the stage, its progress and the next missing item are part of the observation
     STAGE_REWARDS: bool = True   # progress inside a stage pays on a new record, finishing a stage pays a bonus
+    # Restarts from saved game states, with a reverse curriculum (restarts.py). Late in run 20261221_163551_linux 4% of
+    # the episodes ever stood at the copper with a kit and 1% finished stage 2, so the later parts were hardly ever
+    # practised. RESTART_SHARE: the training steps that may start from a save instead of from nothing, at most (early
+    # in a run it's far less). 0 = off, every episode from nothing: the setting to compare against
+    RESTART_SHARE: float = 0.5
+    RESTART_STEPS: int = 1500  # steps of such an episode. It counts as RESTART_STEPS / MAX_TIMESTEPS of an episode in
+    #                            RUN_TOTAL_EPISODES, so a run has the same number of steps with and without restarts
+    RESTART_KEEP: int = 3  # saves kept per rung and map, the newest ones
     TARGET_UPDATE: int = 200  # gradient steps between target-net updates (also when the actors get new weights)
     MAX_REPLAY_RATIO: float = 8.0  # max trained steps per new actor step; the learner waits beyond it (0 = no cap)
     EMPTY_CACHE_EVERY: int = 100  # release PyTorch's cached-but-unused GPU memory every N updates (0 = never)

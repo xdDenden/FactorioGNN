@@ -115,8 +115,9 @@ def run_progress(run_id):
     How far a run got, from its metrics folder (what the actors reported, so episodes after the last autosave
     count too): {"episodes": training episodes in total, "per_actor": {actor id: episodes},
     "steps": {actor id: its last total_actor_steps}, "max_actor": highest actor id seen (-1: none)}.
+    Episodes are counted like RUN_TOTAL_EPISODES counts them: a restart by its episode_share (restarts.py).
     """
-    out = {"episodes": 0, "per_actor": {}, "steps": {}, "max_actor": -1}
+    out = {"episodes": 0.0, "per_actor": {}, "steps": {}, "max_actor": -1}
     folder = os.path.join("metrics", "runs", run_id or "")
     for kind in ("episodes_actor", "eval_actor"):
         for path in glob.glob(os.path.join(folder, f"{kind}_*.csv")):
@@ -129,14 +130,23 @@ def run_progress(run_id):
                 continue
             with open(path, newline="") as f:
                 rows = list(csv.DictReader(f))
-            out["per_actor"][aid] = len(rows)
-            out["episodes"] += len(rows)
+            played = sum(_share(r) for r in rows)
+            out["per_actor"][aid] = played
+            out["episodes"] += played
             if rows:
                 try:
                     out["steps"][aid] = int(float(rows[-1].get("total_actor_steps") or 0))
                 except ValueError:
                     pass
     return out
+
+
+def _share(row):
+    """What a training episode's CSV row counted of the run's episodes: 1, or less for a restart."""
+    try:
+        return float(row.get("episode_share") or 1.0)
+    except (TypeError, ValueError):
+        return 1.0
 
 
 def run_finished(progress, settings, num_actors):
@@ -147,10 +157,10 @@ def run_finished(progress, settings, num_actors):
     """
     if settings.get("CLUSTER_MODE"):
         budget = int(settings.get("RUN_TOTAL_EPISODES") or 0)
-        return bool(budget) and progress["episodes"] >= budget
+        return bool(budget) and progress["episodes"] >= budget - 1e-6
     per = int(settings.get("NUM_EPISODES") or 0)
     actors = int(settings.get("NUM_ACTORS") or num_actors)
-    return per > 0 and all(progress["per_actor"].get(i, 0) >= per for i in range(actors))
+    return per > 0 and all(progress["per_actor"].get(i, 0) >= per - 1e-6 for i in range(actors))
 
 
 def append_episode_metrics(actor_id, row, kind="episodes"):

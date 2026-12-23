@@ -63,6 +63,7 @@ STAGE3 = {"assembler_products": 10}
 SMELTED = {"iron-plate": "iron-ore", "copper-plate": "copper-ore", "stone-brick": "stone"}  # plate <- ore
 RAW = {"iron-ore", "copper-ore", "stone", "coal", "wood"}                                   # MINE gives these
 METALS = (("iron-ore", "iron-plate"), ("copper-ore", "copper-plate"))  # stage 2 wants a chain for each
+METAL_SHARE = 0.45  # of stage 2's progress, for each metal's chain (the other 0.1: having the drills)
 KIT_FUEL = 2  # coal a new chain needs at least: one for the drill, one for the furnace
 FUEL_VALUE = {"coal": 1.0, "wood": 0.5}  # in coal (4 MJ vs 2 MJ)
 ASSEMBLERS = {"assembling-machine-1", "assembling-machine-2"}
@@ -145,6 +146,7 @@ class StageTracker:
         self.best = [[0.0] * len(self._parts(k, None)) for k in range(N_STAGES)]
         self.done_step = [None] * N_STAGES  # the step each stage was finished at
         self.goal = None                    # the next missing item (a name), None once everything is done
+        self.now = self._parts(0, None)     # the current stage's parts as they are right now, not the records
         self.progress = 0.0                 # of the current stage, 0..1 (reached(stage): what has been paid)
 
     # -------------------------------------------------------------- what he has
@@ -181,7 +183,7 @@ class StageTracker:
                     0.2 * min(1.0, self._fuel(s) / STAGE1["fuel"])]
         if k == 1:
             return [0.1 * min(1.0, self._owned(s, "burner-mining-drill") / STAGE2["drills"])] + [
-                0.45 * self._metal(ore, plate, s) for ore, plate in METALS]
+                METAL_SHARE * self._metal(ore, plate, s) for ore, plate in METALS]
         # stage 3: the power source stands, an assembler has power, it has made something, it makes things alone
         return [0.1 * (s["placed"].get(POWER_SOURCE, 0) > 0), 0.2 * bool(s["assembler_powered"]),
                 0.2 * bool(s["assembler_worked"]),
@@ -318,5 +320,21 @@ class StageTracker:
                     if gain:
                         gains.append((self.stage, gain))
         self.progress = self.reached(self.stage) if self.stage < N_STAGES else 1.0
+        self.now = self._parts(self.stage, s) if self.stage < N_STAGES else []
         self.goal = self._goal(self.stage, s)
         return gains, finished
+
+    # a saved game state takes the tracker along (restarts.py)
+    def export(self):
+        """What a saved game state needs to go on from here: the stage and the records, i.e. what has been paid."""
+        return {"stage": self.stage, "best": [list(b) for b in self.best],
+                "done": [d is not None for d in self.done_step]}
+
+    def restore(self, saved):
+        """
+        Goes on where export() was called, in a new episode. Stages finished back then count as finished at step 0.
+        Goal, progress and `now` come with the first update().
+        """
+        self.stage = int(saved["stage"])
+        self.best = [list(b) for b in saved["best"]]
+        self.done_step = [0 if d else None for d in saved["done"]]

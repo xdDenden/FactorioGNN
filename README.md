@@ -59,7 +59,8 @@ without Docker). Both use the same files, flags and mods. Each actor gets its ow
 
 Each episode loads a random map from `SAVES_POOL/` (50 prepared "AiPlayground" maps), resets the character with
 an empty inventory (the starting kits in `rcon_bridge/rcon_bridge.py` are shelved, see *Stages* and *Starting kits*
-below), and plays `MAX_TIMESTEPS` agent steps. With `TICKS_PER_STEP = 50`, every step is exactly
+below), and plays `MAX_TIMESTEPS` agent steps. Some training episodes go on from a saved game state instead (see
+*Restarts*). With `TICKS_PER_STEP = 50`, every step is exactly
 50 game ticks, so game time per step is the same on fast and slow machines. This can be adjusted up or down but with caution. Lower values mean each step gets learned on faster and batching is less effective but this will reduce speed significantly. Higher values will increase the gap between a tick ingame and the learner, learning on that data. The discount function we have accounts for this but we havent done research on what the perfect middleground is. We have decided on a default of 50 for now.
 
 ### 2. What the agent sees
@@ -152,6 +153,43 @@ A later stage's goal also finishes the earlier ones (automating without the stoc
 number is **`stage2_done`**: the share of greedy episodes that automate iron and copper from nothing.
 `python tools/test_stages.py` checks all of this without a game.
 
+#### Restarts (a reverse curriculum)
+
+An episode from nothing has to do the whole chain, so the later a part comes, the less he gets to practise it: late in
+run 20261221_163551 half of the episodes had iron running by itself, 4% ever stood at the copper with a kit, 1%
+finished stage 2. Since Dec 23 2026 (`restarts.py`) some training episodes start further up, from game states he
+reached himself:
+
+- **Saving:** when a training episode reaches a new rung of the ladder below, the server saves the game right there
+  (`/save_state`, ~0.1 s, ~370 KB). The newest `RESTART_KEEP` (3) saves per rung and map are kept in
+  `restart_saves/<run id>/` on the learner, for all actors of the run.
+- **Starting from a save:** such an episode is `RESTART_STEPS` (1500) steps long. What was paid before the save doesn't
+  pay again, what comes after it pays as always, and the LSTM is warmed up on the last 16 to 20 observations from
+  before the save. With the same actions it pays exactly the same as the original episode, step by step.
+- **Which rung** follows how often he gets further from it (the last 60 episodes that started there). A rung he mostly
+  fails from is practised a lot, a mastered one only now and then, so the practice moves to wherever the chain breaks.
+- **At least half of the steps start from nothing** (`RESTART_SHARE` 0.5 is the most restarts can get, early in a run
+  it's far less). Greedy evals always start from nothing, and nothing is saved on the held-out maps.
+
+| Rung | He has just ... |
+|---|---|
+| 1 `stage1` | finished stage 1 |
+| 2 `first_metal` | got 10 plates of one metal (nearly always iron) from an automated chain |
+| 3 `second_ore` | come to the other ore with a drill, a furnace and coal |
+| 4 `second_linked` | got a drill there that feeds a working furnace |
+| 5 `stage2` | finished stage 2, the energy interface is in his inventory |
+| 6 `powered` | connected an assembler to power |
+| 7 `assembler_ran` | got an assembler to make something |
+
+A restart counts as `RESTART_STEPS / MAX_TIMESTEPS` (0.3) of an episode in `RUN_TOTAL_EPISODES`, so a run has the same
+number of steps with and without them. In the metrics, restarts have `start_save` set and the rung they began at in
+`start_rung`; the dashboard draws them as curves of their own (off at first, the *Restarts* preset switches them on),
+so the normal training curves are still episodes from nothing and compare to runs without restarts. In the replay each
+starting rung is a priority group of its own, like the kits were. `RESTART_SHARE = 0` switches all of it off.
+
+`python tools/test_restarts.py` checks this without a game, `python tools/test_restarts.py --live` on a real server
+(~1 min): it saves the game halfway, loads it on a fresh server, and the same actions have to pay exactly the same.
+
 #### Starting kits (shelved)
 
 The kits below were the first attempt at the same problem (Dec 16-17 2026) and still work: set `KIT_SCHEDULE` back
@@ -217,6 +255,7 @@ copied to another machine as a whole.
 |---|---|
 | `train_dqn.py` | Entry point for training: the actor loop, the learner loop, start-up |
 | `stages.py` | The three stages: what finishes each, progress, and the planner for the next missing item |
+| `restarts.py` | Restarts from saved game states: the ladder, the pool of saves, which rung to practise |
 | `curriculum.py` | Starting kit schedule (`KIT_SCHEDULE`) for training episodes, kit rotation for evals (shelved) |
 | `replay.py` | What a replay sequence looks like: sparse packing, `SequenceBuilder`, `SequenceReplay` |
 | `dqn_update.py` | One learner step: batching, LSTM unroll, masked n-step double DQN |
@@ -243,11 +282,13 @@ copied to another machine as a whole.
 | `tools/bench_ticks.py` | What `TICKS_PER_STEP` costs: times every part of an agent step on a real server |
 | `tools/goal_probe.py` | Does he follow the goal? Greedy episodes with a weights file, goal adherence, goal-swap test |
 | `tools/test_stages.py` | Checks the stages (`stages.py`) on a made-up episode, without Factorio |
+| `tools/test_restarts.py` | Checks the restarts (`restarts.py`), with `--live` on a real server |
 | `tools/play.py` | Watch trained weights play on their own server (the dashboard's Play section) |
 | `tools/graph_export.py` | Exports a running server's factory as a yEd graph (GraphML with icons) |
 | `docs/` | The diagrams in this README (Graphviz sources + SVGs) and the building icons |
 
 Created at runtime (not part of the repo): `factorio_data/` (per-actor servers), `metrics/runs/`,
+`restart_saves/<run_id>/` (saved game states, up to ~0.4 GB per run, not needed anymore once a run is over),
 `autosave*.pth` and `jimbo_dqn_weights*.pth` (checkpoints), `user_config.json` (your saved settings),
 `dashboard_state.json` and `actor_*_state.json` (live dashboard data).
 
@@ -381,6 +422,7 @@ Good signs: `Server is ONLINE and responding`, then `Episode N done` lines.
 | `autosave_run.json` | which run the autosave belongs to (what Resume continues) |
 | `old_runs/<run_id>/` | the autosave of an earlier run, moved there by Start Train |
 | `sweep_weights/<run_id>/` | the network at every eval sweep (~4 MB each), with its own score in `eval_actor_*.csv` |
+| `restart_saves/<run_id>/` | the saved game states that restarts begin from, and how the episodes from each rung ended (`outcomes_*.csv`) |
 | `jimbo_dqn_weights.pth` (+ rolling copies) | policy weights only |
 
 ### 8. Watching Jimbo play
@@ -632,6 +674,7 @@ The ones you'll touch most:
 | `EVAL_FIXED_SHARE` | share of the greedy evals played by one fixed version of the network (default 0.5) |
 | `EVAL_EPSILON` | random actions in greedy evals (default 0.01, so one WAIT loop can't eat a whole eval episode) |
 | `KIT_SCHEDULE` | starting kit mix over the run's progress, e.g. `0:full=1` = always the full kit (see *Starting kits*) |
+| `RESTART_SHARE`, `RESTART_STEPS`, `RESTART_KEEP` | restarts from saved game states: most of the steps they can get (0 = off), their length, saves kept per rung and map |
 | `AUTOSAVE_INTERVAL_SEC`, `NUM_AUTOSAVES` | how often the learner saves, and how many rolling checkpoints are kept |
 | `CLUSTER_MODE`, `RUN_TOTAL_EPISODES`, `LEARNER_ADDRESS`, `WORKER_ACTORS` | cluster mode |
 

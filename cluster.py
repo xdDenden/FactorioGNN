@@ -24,6 +24,8 @@ What changes for a run when actors can come and go (compared with one machine):
     disappears, the next actor to join takes over its role (EVAL_ACTORS 0: one actor interleaves them every
     EVAL_EVERY_EPISODES, like on one machine). On top of that, every EVAL_SWEEP_EVERY training episodes of the run
     every training actor plays one greedy episode (an eval sweep), see Hub.eval_status.
+  - Restarts (restarts.py): the saved game states live on the learner (restart_saves/<run id>/). Workers send theirs in
+    and get told where each training episode starts, so a state one actor reached is practised by all of them.
   - Code check: a worker whose training code differs from the learner's is refused (git pull on both).
     Comments and docstrings don't count, only the code itself (see code_fingerprint).
 """
@@ -40,6 +42,8 @@ import time
 from multiprocessing.managers import BaseManager
 
 import torch
+
+import restarts
 
 GOLDEN = 0.6180339887498949  # (sqrt(5) - 1) / 2, see train_dqn.actor_epsilon
 HEARTBEAT_SEC = 5.0
@@ -58,7 +62,7 @@ LOCAL_FIELDS = {
 # (dashboard/ and tools/ aren't hashed at all, only the repo's top level is)
 NOT_TRAINING_CODE = {"launcher.py", "worker.py"}
 WORKER_API = ["hello", "join_actor", "heartbeat", "put_chunk", "get_weights", "get_sweep_weights",
-              "start_episode", "episode_aborted",
+              "start_episode", "episode_aborted", "put_start", "get_start", "start_failed",
               "eval_status", "report_episode", "report_state", "actor_done", "bye"]
 
 
@@ -188,8 +192,11 @@ class Hub:
         self.weights = (0, None)
         self.ready = threading.Event()  # set once the learner has published its first weights
         self.stop = False
-        self.started = 0          # training episodes handed out (minus aborted ones)
-        self.episodes_done = 0
+        # Training episodes handed out (minus aborted ones) and finished. Not whole numbers: a restart is shorter
+        # and counts for less (RestartPool.cost), so RUN_TOTAL_EPISODES keeps meaning the same number of steps
+        self.started = 0.0
+        self.episodes_done = 0.0
+        self.pool = restarts.pool_for(cfg, run_id)  # the run's saved game states, None = restarts are off
         self.next_actor = 0
         self.resume_steps = 0     # a resumed run: where the first actors continue the epsilon decay (resume())
         self.sweep_weights = (0, 0, None)  # (eval sweep, weights version, blob): what its fixed evals play
@@ -208,7 +215,7 @@ class Hub:
         the run's old ones (their CSVs stay apart), and the first ones continue the epsilon decay at `actor_steps`.
         """
         with self.lock:
-            self.started = self.episodes_done = int(episodes)
+            self.started = self.episodes_done = float(episodes)
             self.next_actor = max(self.next_actor, int(next_actor))
             self.resume_steps = int(actor_steps)
             self.sweep_weights = (self._sweep(), 0, None)  # the sweeps so far had their snapshot
@@ -231,7 +238,7 @@ class Hub:
             return sum(1 for a in self.actors.values() if a["running"] and self._alive(a["worker"], now))
 
     def budget_reached(self):
-        return self.budget > 0 and self.started >= self.budget
+        return self.budget > 0 and self.started >= self.budget - 1e-6  # sums of 0.3s aren't exact
 
     def all_done(self):
         """The run's episodes are all played (budget reached and no actor still playing one)."""
@@ -248,7 +255,7 @@ class Hub:
                 "joined": time.strftime("%H:%M", time.localtime(w["joined"])),
             } for wid, w in self.workers.items()]
             running = [aid for aid, a in self.actors.items() if a["running"] and self._alive(a["worker"], now)]
-        return {"budget": self.budget, "started": self.started, "episodes_done": self.episodes_done,
+        return {"budget": self.budget, "started": round(self.started, 1), "episodes_done": round(self.episodes_done, 1),
                 "actors_running": len(running), "actor_ids": sorted(running), "workers": workers,
                 "evaluators": sorted(aid for aid in running if self.actors[aid]["eval_role"]),
                 "eval_sweep": self._sweep(), "stopping": self.stop}
@@ -322,11 +329,17 @@ class Hub:
         return (version, blob) if version > have_version else (version, None)
 
     def start_episode(self, actor_id):
-        """May this actor start another TRAINING episode? Counts it against RUN_TOTAL_EPISODES."""
+        """
+        May this actor start another TRAINING episode, and where? None = no, the run is over. Otherwise
+          "start"  None (from nothing) or the saved game state to go on from (RestartPool.draw; its bytes: get_start)
+          "cost"   what it counts against RUN_TOTAL_EPISODES, 1 or less for a restart
+        """
+        start = self.pool.draw() if self.pool is not None else None  # reads the disk, so not while holding the lock
+        cost = self.pool.cost if start is not None else 1.0
         with self.lock:
             if self.stop or self.budget_reached():
-                return False
-            self.started += 1
+                return None
+            self.started += cost
             sweep = self._sweep()
             version, blob = self.weights
             due = sweep > self.sweep_weights[0] and blob is not None
@@ -334,7 +347,7 @@ class Hub:
                 self.sweep_weights = (sweep, version, blob)
         if due:
             self._save_sweep_weights(sweep, version, blob)
-        return True
+        return {"start": start, "cost": cost}
 
     def _save_sweep_weights(self, sweep, version, blob):
         """
@@ -357,10 +370,22 @@ class Hub:
         """(sweep, weights version, blob) of the newest eval sweep; blob None before the first one."""
         return self.sweep_weights
 
-    def episode_aborted(self, actor_id):
+    def episode_aborted(self, actor_id, cost=1.0):
         """A training episode that could not be played (map/server failure): give it back to the budget."""
         with self.lock:
-            self.started = max(0, self.started - 1)
+            self.started = max(0.0, self.started - cost)
+
+    def put_start(self, level, map_name, blob, actor_id):
+        """A saved game state from a worker's training episode (train_dqn.save_start), for everyone to start from."""
+        if self.pool is not None:
+            self.pool.add(level, map_name, blob, actor_id)
+
+    def get_start(self, save_id):
+        return self.pool.load(save_id) if self.pool is not None else None
+
+    def start_failed(self, save_id):
+        if self.pool is not None:
+            self.pool.failed(save_id)
 
     def _sweep(self):
         """
@@ -369,8 +394,9 @@ class Hub:
         """
         if self.sweep_every <= 0:
             return 0
-        n = self.started // self.sweep_every
-        return n + 1 if self.budget_reached() and self.started % self.sweep_every else n
+        over = self.budget_reached()  # the last episode handed out can go a bit past the budget
+        n = int((self.budget if over else self.started) // self.sweep_every)
+        return n + 1 if over and self.budget % self.sweep_every else n
 
     def eval_status(self, actor_id):
         """
@@ -386,10 +412,12 @@ class Hub:
     def report_episode(self, actor_id, row, kind):
         with self.lock:
             if kind == "episodes":
-                self.episodes_done += 1
+                self.episodes_done += float(row.get("episode_share") or 1)
                 if actor_id in self.actors:
                     self.actors[actor_id]["steps"] = int(row.get("total_actor_steps", 0) or 0)
             self.write_episode(actor_id, row, kind)
+        if kind == "episodes" and self.pool is not None:
+            self.pool.note_row(row)  # how far he got from where: that's what the curriculum goes by
 
     def report_state(self, actor_id, state):
         self.write_state(actor_id, state)
@@ -498,8 +526,17 @@ class RemoteLink:
     def start_episode(self, actor_id):
         return self.hub.start_episode(actor_id)
 
-    def episode_aborted(self, actor_id):
-        self.hub.episode_aborted(actor_id)
+    def episode_aborted(self, actor_id, cost=1.0):
+        self.hub.episode_aborted(actor_id, cost)
+
+    def put_start(self, level, map_name, blob, actor_id):
+        self.hub.put_start(level, map_name, blob, actor_id)
+
+    def get_start(self, save_id):
+        return self.hub.get_start(save_id)
+
+    def start_failed(self, save_id):
+        self.hub.start_failed(save_id)
 
     def report_episode(self, actor_id, row, kind):
         self.hub.report_episode(actor_id, row, kind)

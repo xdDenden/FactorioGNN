@@ -5,6 +5,7 @@ done, info), plus the masks' inputs (mask_kwargs) and the unshaped task metrics 
 An observation is (node features [N, 233], incidence matrix [N, grid hyperedges + functional hyperedges])
 The reward is defined right below, in one place, with the reasoning behind every part of it.
 """
+import copy
 import math
 import re
 import time
@@ -15,13 +16,15 @@ import torch
 
 import Edging
 import rcon_bridge.rcon_bridge as bridge
+import restarts
 from FactorioHGNN import (preprocess_features_for_gnn, create_functional_hypergraph, create_grid_hypergraph,
                           write_task_block, N_STAGE_SLOTS)
 from GNNtoFactorio import translateGNNtoFactorio
 from OrePatchDetector import OrePatchDetector
 from features import transform_entities, map_items, compute_bounds, unnormalize_coord
 from parsers import parse_entity, Entity
-from stages import StageTracker, N_STAGES, ASSEMBLERS, POWER_SOURCE, POWER_STAGE, METALS, SMELTED, STAGE2
+from stages import (StageTracker, N_STAGES, ASSEMBLERS, METAL_SHARE, POWER_SOURCE, POWER_STAGE, METALS, SMELTED,
+                    STAGE2)
 from ActionMasking import (RECIPE_MACHINES, FUEL_ITEMS, SMELTABLE, FURNACES, LOCKED_ORES, is_powered,
                            is_player_near_ore_patch_center)
 from mappings import (ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVETO, MINE, CRAFT, BUILD, INSERT_INTO,
@@ -123,6 +126,10 @@ from mappings import (ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVE
 # then: stage 2 pays in rungs per metal, the goal moves on to copper once iron runs, and a metal that has its
 # plates pays half until the other one has them too (REWARD STAGES). New columns goal_steps_ / goal_hits_ say
 # whether he follows the goal. Returns not comparable.
+# After run 20261221_163551_linux (copper fix, twice as long: 30M steps): copper still in 4% of the iron episodes, and
+# everything flat from 12-15M steps on. 4.4% of the late episodes ever stood at the copper with a kit, so there was
+# hardly anything to learn it from. Since then some training episodes start from saved game states (restarts.py).
+# The rewards are the same, and episodes from nothing still compare to that run's.
 # ============================================================================================================
 REWARD = {
     # --------------------------------------------------------------------------------------------------------
@@ -453,6 +460,16 @@ class PatchNode:
 
 
 class FactorioEnv:
+    # What a saved game state brings along (export_state / restore, restarts.py). The rule: whatever decides what
+    # still pays, what he sees and what is masked goes on as if there had been no break. Everything else that
+    # _reset_episode_state sets starts fresh: counters and telemetry (a restart's row in the metrics only counts what
+    # happened in it) and caches. tools/test_restarts.py fails if a new attribute is in none of the lists
+    CARRIED = ("milestones", "auto_products_by_recipe", "auto_products_by_machine", "_last_recipe", "first_working",
+               "first_products", "max_edges", "successful_crafts", "move_state", "_worked", "drill_crafted",
+               "drill_seen")
+    CARRIED_STEPS = ("failed_walks", "recipe_changes", "placed_at")   # {key: step}, moved to the new episode's step 0
+    CARRIED_ONCE = ("first_auto_product_step", "power_tier_step")     # step or None: "already happened" becomes 0
+
     def __init__(self, config, rcon_port=None, actor_id=0):
         """config: the run's Config. rcon_port: this actor's server (default: config.RCON_PORT)."""
         self.cfg = config
@@ -551,6 +568,16 @@ class FactorioEnv:
         self.surplus_mines = 0             # MINEs that paid surplus_mine
         self.deconstructs = Counter()      # picked-up buildings (TRACKED_BUILDS, the rest as "other")
 
+        # How far up the ladder of restarts.py he got (RUNGS): where the episode started, the best rung so far, and the
+        # step each new one was reached at. The _base ones: automated products and milestones a saved state brought
+        # along, which its row in the metrics leaves out
+        self.start_level = 0
+        self.level = 0
+        self.level_steps = {}
+        self._recipe_base = Counter()
+        self._machine_base = Counter()
+        self._milestone_base = 0
+
         # Game time per agent step
         self._last_tick = None
         self.tick_deltas = []
@@ -596,28 +623,8 @@ class FactorioEnv:
             time.sleep(5.0)  # give the world a moment after /reset
             self.receiver.set_tick_mode(self.ticks_per_step)
 
-            # Resources don't move, so they're scanned once per episode
-            raw_ores = self.receiver.scan_ore()
-
+            self._scan_resources()
             time.sleep(2.0)
-            if raw_ores:
-                # Trees: exact tiles for the mine mask (a forest's convex hull is mostly empty ground)
-                self.tree_tiles = {
-                    (math.floor(float(o['x'])), math.floor(float(o['y'])))
-                    for o in raw_ores
-                    if o.get('type') == 'tree' or 'tree' in str(o.get('name', ''))
-                }
-                detector = OrePatchDetector(raw_ores)
-                patches = detector.process_patches()
-
-                for p in patches:
-                    center = p['center']
-                    self.patch_nodes.append(
-                        PatchNode(p['ore_type'], center[0], center[1])
-                    )
-
-                print(f"[actor {self.actor_id}] Processed {len(raw_ores)} ore entities into {len(self.patch_nodes)} patch centers.")
-                self.current_patches = patches
 
             obs = self.get_observation()
             self._last_obs = obs
@@ -636,11 +643,93 @@ class FactorioEnv:
             if "tick" in self._last_raw_player:
                 self.stages.update(self._stage_state(self._automated_keys()), 0)
                 self._open_power_tier()  # a kit that already covers stage 2 (none does today)
+            self.start_level = self.level = restarts.level_now(self.stages)
             self._write_task(obs)
 
             return obs
         except Exception as e:
             print(f"Connection failed: {e}")
+            return None
+
+    def _scan_resources(self):
+        """Ore patches and trees. Resources don't move, so they're scanned once per episode."""
+        raw_ores = self.receiver.scan_ore()
+        if raw_ores:
+            # Trees: exact tiles for the mine mask (a forest's convex hull is mostly empty ground)
+            self.tree_tiles = {
+                (math.floor(float(o['x'])), math.floor(float(o['y'])))
+                for o in raw_ores
+                if o.get('type') == 'tree' or 'tree' in str(o.get('name', ''))
+            }
+            detector = OrePatchDetector(raw_ores)
+            patches = detector.process_patches()
+
+            for p in patches:
+                center = p['center']
+                self.patch_nodes.append(
+                    PatchNode(p['ore_type'], center[0], center[1])
+                )
+
+            print(f"[actor {self.actor_id}] Processed {len(raw_ores)} ore entities into {len(self.patch_nodes)} patch centers.")
+            self.current_patches = patches
+
+    # saved game states (restarts.py)
+    def export_state(self):
+        """
+        What has to go along with a save of the game (Actor.save_game) so that another episode can go on from it:
+        everything the game itself doesn't know, i.e. what has been paid and what is locked. See CARRIED.
+        """
+        return {
+            "kit": self.kit,
+            "level": self.level,
+            "stages": self.stages.export(),
+            "carried": {k: copy.deepcopy(getattr(self, k)) for k in self.CARRIED},
+            "steps": {k: {key: s - self.steps for key, s in getattr(self, k).items()} for k in self.CARRIED_STEPS},
+            "once": [k for k in self.CARRIED_ONCE if getattr(self, k) is not None],
+            "metal_done": sorted(self.metal_done_step),
+        }
+
+    def restore(self, saved):
+        """
+        Like reset(), but the server has loaded a saved game state (Actor.load_game) and `saved` is the export_state()
+        that belongs to it. No /reset (his character, buildings and research are in the save) and no new baselines:
+        what paid before the save doesn't pay again, what didn't still does. Checked on a real server: the same actions
+        pay the same step by step as without the break, and he sees the same (only the energy interface shows up in the
+        inventory one step earlier if the save is from the step that finished stage 2).
+        Returns the observation, or None if that save can't be played.
+        """
+        self.kit = saved["kit"]
+        self._reset_episode_state()
+        for k, v in saved["carried"].items():
+            setattr(self, k, copy.deepcopy(v))
+        for k, v in saved["steps"].items():
+            setattr(self, k, dict(v))
+        for k in saved["once"]:
+            setattr(self, k, 0)
+        self.metal_done_step = {plate: 0 for plate in saved["metal_done"]}
+        self._recipe_base = Counter(self.auto_products_by_recipe)
+        self._machine_base = Counter(self.auto_products_by_machine)
+        self._milestone_base = len(self.milestones)
+        self.stages.restore(saved["stages"])
+
+        try:
+            self.receiver.connect()
+            self.receiver.set_tick_mode(self.ticks_per_step)
+            self._scan_resources()
+            obs = self.get_observation()
+            self._last_obs = obs
+            if "tick" not in self._last_raw_player:
+                raise RuntimeError("no character in the saved game")
+            self._record_tick()
+            self._note_placed(baseline=True)
+            self._new_production()  # only notes the products_finished counters, nothing is paid
+            self._inv_prev = self._inventory_counts()
+            self.stages.update(self._stage_state(self._automated_keys()), 0)
+            self.start_level = self.level = saved["level"]
+            self._write_task(obs)
+            return obs
+        except Exception as e:
+            print(f"[actor {self.actor_id}] Couldn't go on from the saved game state: {e}")
             return None
 
     def close(self):
@@ -1130,6 +1219,7 @@ class FactorioEnv:
                                         and self._works_on(goal, action_idx, ID_TO_ITEM.get(item_idx, ""),
                                                            self._step_gains))
         self._write_task(next_obs)  # after the reward: it's the stage this step ended in that he decides from next
+        self._note_level()
 
         info = {
             "reward_breakdown": self.reward_breakdown,
@@ -1139,6 +1229,13 @@ class FactorioEnv:
         # No early termination: episodes are truncated at MAX_TIMESTEPS, and done=False keeps the learner
         # bootstrapping from the last state (the factory didn't "end", we just stopped watching).
         return next_obs, reward, False, info
+
+    def _note_level(self):
+        """A new best rung (restarts.py). Several at once count as reached in this step."""
+        level = restarts.level_now(self.stages)
+        for k in range(self.level + 1, level + 1):
+            self.level_steps[k] = self.steps
+        self.level = max(self.level, level)
 
     # ------------------------------------------------------------------ reward pieces
     def _working_machines(self):
@@ -1458,7 +1555,7 @@ class FactorioEnv:
                 1 for e in self._last_raw_entities if e.get('machine_name', '') in PAID_WORKING)), 3),
             "production_weighted": round(self.production_total, 3),
             "products_finished": self.raw_products,
-            "milestones": len(self.milestones),
+            "milestones": len(self.milestones) - self._milestone_base,
             "failed_action_rate": self.failed_actions / max(self.steps, 1),
             "graph_rebuilds": self.graph_rebuilds,
             # Steps where the game's exact build check failed and the rough centre-tile mask was used instead
@@ -1489,7 +1586,8 @@ class FactorioEnv:
             **{f"gained_{k}": self.gained[k] for k in GAIN_TRACKED},
             **{f"first_gain_step_{k}": self.first_gain_step.get(k, "") for k in FIRST_GAIN_TRACKED},
             **{f"crafts_{k}": self.crafts[k] for k in CRAFT_TRACKED + ("other",)},
-            **{f"auto_products_{k}": self.auto_products_by_recipe[k] for k in AUTO_PRODUCT_TRACKED + ("other",)},
+            **{f"auto_products_{k}": self.auto_products_by_recipe[k] - self._recipe_base[k]
+               for k in AUTO_PRODUCT_TRACKED + ("other",)},
             "fuel_drill_linked_steps": self.fuel_drill_linked_steps,
             # MINEs of something he already had a stack of (paid surplus_mine), and what he picked back up
             "surplus_mines": self.surplus_mines,
@@ -1502,13 +1600,20 @@ class FactorioEnv:
             "stages_done": self.stages.stage,
             # Stage 3: the step he got the energy interface at, and what assemblers made while automated
             "power_tier_step": self.power_tier_step,
-            "assembler_auto_products": sum(self.auto_products_by_machine[a] for a in ASSEMBLERS),
+            "assembler_auto_products": sum(self.auto_products_by_machine[a] - self._machine_base[a] for a in ASSEMBLERS),
             **{f"stage{k + 1}_done_step": self.stages.done_step[k] for k in range(N_STAGES)},
             **{f"stage{k + 1}_progress": round(self.stages.reached(k), 4) for k in range(N_STAGES)},
             # Stage 2 metal by metal: how far its chain got (0..1, stages._metal) and when it had its plates
-            **{f"stage2_{plate.split('-')[0]}": round(self.stages.best[1][1 + i] / 0.45, 4)
+            **{f"stage2_{plate.split('-')[0]}": round(self.stages.best[1][1 + i] / METAL_SHARE, 4)
                for i, (_, plate) in enumerate(METALS)},
             **{f"{plate.split('-')[0]}_done_step": self.metal_done_step.get(plate) for _, plate in METALS},
+            # The ladder of restarts.py: the rung this episode started on (0 = from nothing), the best one, and when
+            # each new one was reached. In a restart everything that was done before the save counts as step 0
+            "start_rung": restarts.RUNGS[self.start_level],
+            "start_level": self.start_level,
+            "best_rung": restarts.RUNGS[self.level],
+            "best_level": self.level,
+            **{f"rung_step_{rung}": self.level_steps.get(k, "") for k, rung in enumerate(restarts.RUNGS) if k},
             # Does he follow the goal? Steps he was told to go for an item, and how many of them worked on it
             **{f"goal_steps_{g}": self.goal_steps[g] for g in GOAL_TRACKED + ("other",)},
             **{f"goal_hits_{g}": self.goal_hits[g] for g in GOAL_TRACKED + ("other",)},

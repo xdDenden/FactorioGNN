@@ -35,6 +35,7 @@ import torch.optim as optim
 
 import Actor
 import cluster
+import restarts
 from ActionMasking import get_action_masks
 from FactorioHGNN import FactorioHGNN
 from RunConfig import Config
@@ -43,7 +44,7 @@ from curriculum import KitScheduler, eval_kit, parse_schedule, schedule_kits
 from dqn_update import sequence_update, UPDATE_STATS
 from mappings import BUILD, DECONSTRUCT, ID_TO_ACTION, cell_to_norm, get_available_items
 from rcon_bridge.rcon_bridge import KIT_LEVEL
-from replay import SequenceBuilder, SequenceReplay, pack_masks
+from replay import SequenceBuilder, SequenceReplay, pack_masks, unpack_into
 from run_metrics import (PodStats, read_run_info, run_progress, run_finished,
                          append_episode_metrics, append_learner_metrics, container_cpu_limit,
                          run_metrics_dir, shareable_settings, write_actor_state, write_dashboard_state,
@@ -53,6 +54,7 @@ from run_metrics import (PodStats, read_run_info, run_progress, run_finished,
 # on the CPU. Slower for that one op, but nobody has to hunt down every missing kernel :3
 os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
 
+N_GROUPS = restarts.GROUP_BASE + len(restarts.RUNGS)  # replay groups: the kits, then the rungs restarts begin at
 STOP_TRAIN_FILE = ".stop_train"   # the dashboard's Stop button (and worker.py) create this; every loop checks it
 MAX_CHUNKS_PER_LOOP = 40          # learner: replay chunks taken off the queue before it trains again
 
@@ -137,7 +139,7 @@ def select_action(model, node_feats, H, hidden_state, epsilon, device, masks, de
 
 
 def dump_actor_state(link, actor_id, current_map, epsilon, step, episode_reward, total_actor_steps, steps_per_sec,
-                     reward_breakdown=None, episode=1, episodes_completed=0):
+                     reward_breakdown=None, episode=1, episodes_completed=0, start=""):
     """Live status of one actor for the dashboard's actor tabs (written by the learner's side of `link`)."""
     state_dict = {
         "actor_id": actor_id,
@@ -146,6 +148,7 @@ def dump_actor_state(link, actor_id, current_map, epsilon, step, episode_reward,
         "step": step,
         "episode": episode,  # 1-based number of the episode currently being played
         "episodes_completed": episodes_completed,
+        "start": start,  # the rung a restart began at ("" = from nothing, or an eval)
         "episode_reward": episode_reward,
         "total_actor_steps": total_actor_steps,
         "steps_per_sec": round(steps_per_sec, 2),
@@ -173,8 +176,9 @@ class LocalLink:
     but goes over the network (CLUSTER_MODE: learner and actors in different pods).
     """
 
-    def __init__(self, exp_queue, shared_policy):
-        self.exp_queue, self.shared_policy = exp_queue, shared_policy
+    def __init__(self, exp_queue, shared_policy, pool=None):
+        """pool: the run's restarts.RestartPool (every actor gets a copy, they share its folder), None = no restarts."""
+        self.exp_queue, self.shared_policy, self.pool = exp_queue, shared_policy, pool
 
     def eval_role_of(self, actor_id):
         return "interleaved" if actor_id == 0 else ""  # actor 0 plays the greedy evaluation episodes
@@ -189,13 +193,28 @@ class LocalLink:
         model.load_state_dict(self.shared_policy.state_dict())
 
     def start_episode(self, actor_id):
-        return True  # each actor counts its own NUM_EPISODES
+        """Where the next training episode starts, see cluster.Hub.start_episode (each actor counts its NUM_EPISODES)."""
+        start = self.pool.draw() if self.pool else None
+        return {"start": start, "cost": self.pool.cost if start else 1.0}
 
-    def episode_aborted(self, actor_id):
+    def episode_aborted(self, actor_id, cost=1.0):
         pass
+
+    def put_start(self, level, map_name, blob, actor_id):
+        if self.pool:
+            self.pool.add(level, map_name, blob, actor_id)
+
+    def get_start(self, save_id):
+        return self.pool.load(save_id) if self.pool else None
+
+    def start_failed(self, save_id):
+        if self.pool:
+            self.pool.failed(save_id)
 
     def report_episode(self, actor_id, row, kind):
         append_episode_metrics(actor_id, row, kind)
+        if self.pool and kind == "episodes":
+            self.pool.note_row(row, writer=actor_id)
 
     def report_state(self, actor_id, state):
         write_actor_state(actor_id, state)
@@ -270,28 +289,72 @@ def actor_epsilon(cfg, actor_id, actor_steps):
     return max(floor, start - (start - floor) * (actor_steps / max(1, cfg.EPSILON_DECAY)))
 
 
+def save_start(actor_id, actor, link, builder, target_save):
+    """
+    Saves the game as it is right now, as a place for later training episodes to start from (restarts.py): the
+    server's own save, what the environment has to remember with it, and the last observations for the LSTM.
+    If it goes wrong, this episode plays on and there's one start less.
+    """
+    env = actor.env
+    rung = restarts.RUNGS[env.level]
+    try:
+        blob = pickle.dumps({"v": restarts.STATE_VERSION, "env": env.export_state(),
+                             "warm_up": builder.tail(restarts.WARM_UP), "save": actor.save_game()},
+                            protocol=pickle.HIGHEST_PROTOCOL)
+        link.put_start(env.level, target_save, blob, actor_id)
+        print(f"[Actor {actor_id}] Reached {rung} at step {env.steps}, saved as a start ({len(blob) // 1024} KB).")
+    except Exception as e:  # noqa: BLE001
+        print(f"[Actor {actor_id}] WARNING: could not save the game at {rung} ({e}), playing on.")
+
+
+def warm_up(model, tail, device):
+    """
+    The LSTM state a restart begins with: the current network runs over the observations from before the save,
+    starting from the LSTM state stored with them (the replay's burn in, only for acting). Starting from zero
+    instead would look like a fresh episode in the middle of a factory, a state he never gets into on his own.
+    """
+    hidden = (tail["h"].to(device), tail["c"].to(device))
+    with torch.no_grad():
+        for nodes, H in tail["states"]:
+            x, h = torch.zeros(nodes[0], nodes[1]), torch.zeros(H[0], H[1])
+            unpack_into(x, nodes)
+            unpack_into(h, H)
+            _, hidden, _ = model.encode(x.to(device), h.to(device), hidden)
+    return hidden
+
+
 def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
-                epsilon_fn, collect=True, on_step=None, kit="empty", hold_weights=False, sweep_snapshot=False):
+                epsilon_fn, collect=True, on_step=None, kit="empty", hold_weights=False, sweep_snapshot=False,
+                start=None):
     """
     Plays one episode on `target_save`, starting with the kit rcon_bridge.KITS[kit] (default: nothing).
     collect=True : training episode, steps are cut into replay sequences and sent to the learner.
     collect=False: evaluation episode, nothing is sent (pass epsilon_fn=lambda t: EVAL_EPSILON).
     hold_weights=True: one version of the network plays the whole episode (Config.EVAL_FIXED_SHARE), the newest one
     or, with sweep_snapshot, the eval sweep's. Otherwise the newest weights are pulled every SYNC_INTERVAL steps.
+    start: a saved game state (save_start's dict and its "level") to go on from, for RESTART_STEPS steps, instead of
+    an empty inventory. Training episodes save the game at every new rung they reach (restarts.py).
     Returns (steps, episode_reward, last_epsilon, task_metrics) or None if the episode could not start.
     """
-    actor.load_map(os.path.join(cfg.SAVES_POOL, target_save))
+    if start is None:
+        actor.load_map(os.path.join(cfg.SAVES_POOL, target_save))
+    else:
+        actor.load_game(start["save"])
     if should_stop():
         return None
 
     env = actor.env
-    obs = env.reset(kit)
+    obs = env.reset(kit) if start is None else env.restore(start["env"])
     if obs is None:
         return None
 
     hidden_state = (torch.zeros(1, cfg.LSTM_HIDDEN_DIM, device=device),
                     torch.zeros(1, cfg.LSTM_HIDDEN_DIM, device=device))
-    builder = SequenceBuilder(cfg.BURN_IN, cfg.SEQ_LEN, cfg.N_STEP, kit=KIT_LEVEL.get(kit)) if collect else None
+    group = KIT_LEVEL.get(kit) if start is None else restarts.GROUP_BASE + start["level"]
+    builder = SequenceBuilder(cfg.BURN_IN, cfg.SEQ_LEN, cfg.N_STEP, kit=group) if collect else None
+    max_steps = cfg.MAX_TIMESTEPS if start is None else min(int(cfg.RESTART_STEPS), cfg.MAX_TIMESTEPS)
+    saves_starts = collect and restarts.enabled(cfg)
+    saved_level = env.level
     pending, pending_steps = [], 0
 
     def send(seqs, force=False):
@@ -311,6 +374,8 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
         link.sync_sweep(local_policy)
     else:
         link.sync(local_policy)
+    if start is not None and start.get("warm_up"):
+        hidden_state = warm_up(local_policy, start["warm_up"], device)
     steps_since_sync = 0
     episode_reward = 0.0
     valid_items = []
@@ -320,7 +385,7 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
     # actor is mostly epsilon, this is the part that's the policy
     random_steps, greedy_actions = 0, Counter()
 
-    for t in range(cfg.MAX_TIMESTEPS):
+    for t in range(max_steps):
         if should_stop():
             print(f"[Actor {actor_id}] Stop signal detected. Aborting episode cleanly...")
             break
@@ -390,6 +455,10 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
         if next_obs is not None:
             if builder is not None:
                 builder.set_action((act, item, rot, map_idx), reward)
+                if saves_starts and env.level > saved_level:
+                    saved_level = env.level
+                    if saved_level < restarts.TOP:
+                        save_start(actor_id, actor, link, builder, target_save)
                 send(builder.pop_ready())
             hidden_state = next_hidden
 
@@ -473,12 +542,18 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None, episodes
     evals_played = 0
 
     actor_steps = initial_steps
+    # What it has played of its NUM_EPISODES. A restart is shorter than an episode from nothing and counts for less
+    # (restarts.RestartPool.cost), so the run keeps its number of steps
     episodes_completed = episodes_done
+    episodes_played = int(round(episodes_done))  # every training episode as one: only a number for the log and the CSV
     max_episodes = getattr(cfg, 'NUM_EPISODES', 2)  # per actor (the dashboard's progress bar assumes the same)
 
     try:
-        while (remote or episodes_completed < max_episodes) and not should_stop():
+        while (remote or episodes_completed < max_episodes - 1e-6) and not should_stop():
             counted = False  # this training episode was counted against the run's budget (cluster)
+            cost = 1.0       # ... as this much of an episode
+            start = None     # the saved game state it starts from (restarts.py), None: from nothing
+            began = [False]  # it has played at least one step
             eval_kind = ""
             try:
                 status = link.eval_status(actor_id)
@@ -494,12 +569,26 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None, episodes
                     eval_kind = "interleaved"
                 is_eval = bool(eval_kind)
                 if not is_eval:
-                    if not link.start_episode(actor_id):
+                    plan = link.start_episode(actor_id)
+                    if not plan:
                         print(f"[Actor {actor_id}] All episodes of the run are handed out. Done.")
                         break
-                    counted = True
-                target_save = (eval_scheduler if is_eval else map_scheduler).get_next_map()
-                if is_eval:
+                    counted, cost, start = True, plan["cost"], plan["start"]
+                if start is not None:
+                    blob = link.get_start(start["id"])
+                    state = pickle.loads(blob) if blob else {}  # none: a newer save has just taken its place
+                    if state.get("v") != restarts.STATE_VERSION:
+                        if blob:  # written by older code (git pull before resuming a run)
+                            link.start_failed(start["id"])
+                        link.episode_aborted(actor_id, cost)
+                        continue
+                    start.update(state)
+                    target_save = start["map"]
+                else:
+                    target_save = (eval_scheduler if is_eval else map_scheduler).get_next_map()
+                if start is not None:
+                    kit = start["env"]["kit"]
+                elif is_eval:
                     # each sweep: actor i plays kit (i + sweep) % kits, so every sweep has every kit ~equally often
                     kit = eval_kit(actor_id, last_sweep if eval_kind == "sweep" else evals_played, eval_kits)
                 else:
@@ -514,6 +603,7 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None, episodes
                 log = {"time": time.time(), "steps": actor_steps}
 
                 def on_step(t, epsilon, episode_reward, info, done):
+                    began[0] = True
                     # Live status for the dashboard every 50 steps (steps/s measured over those 50)
                     if t % 50 == 0 or done:
                         now = time.time()
@@ -522,8 +612,9 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None, episodes
                         steps_per_sec = (cur - log["steps"]) / elapsed if elapsed > 0 else 0.0
                         dump_actor_state(link, actor_id, target_save, epsilon, t, episode_reward, cur, steps_per_sec,
                                          reward_breakdown=info.get("reward_breakdown", {}),
-                                         episode=episodes_completed + 1,
-                                         episodes_completed=episodes_completed)
+                                         episode=episodes_played + 1,
+                                         episodes_completed=round(episodes_completed, 2),
+                                         start=start["rung"] if start else "")
                         log["time"], log["steps"] = now, cur
 
                 fixed = False
@@ -538,10 +629,12 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None, episodes
                     result = run_episode(actor_id, actor, local_policy, link, device, cfg,
                                          target_save,
                                          epsilon_fn=lambda t: actor_epsilon(cfg, actor_id, steps_at_start + t),
-                                         collect=True, on_step=on_step, kit=kit)
+                                         collect=True, on_step=on_step, kit=kit, start=start)
                 if result is None:
                     if counted:
-                        link.episode_aborted(actor_id)
+                        link.episode_aborted(actor_id, cost)
+                    if start is not None and not should_stop():
+                        link.start_failed(start["id"])
                     continue
                 steps, episode_reward, epsilon, metrics = result
 
@@ -555,7 +648,7 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None, episodes
                     "run_id": os.environ.get("FACTORIO_RUN_ID", ""),
                     "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
                     "actor_id": actor_id,
-                    "episode": episodes_completed + (0 if is_eval else 1),
+                    "episode": episodes_played + (0 if is_eval else 1),
                     "map": target_save,
                     "steps": steps,
                     "total_actor_steps": actor_steps,
@@ -567,12 +660,17 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None, episodes
                     **({"eval_kind": eval_kind, "eval_sweep": last_sweep if eval_kind == "sweep" else "",
                         "eval_index": evals_played + 1, "weights_version": getattr(link, "version", ""),
                         "eval_fixed": int(fixed)}
-                       if is_eval else {}),
+                       if is_eval else
+                       # training rows only: what it counted of the run's episodes, and the saved state it started
+                       # from ("" = from nothing; its rung is start_rung)
+                       {"episode_share": round(cost, 4), "start_save": start["id"] if start else ""}),
                     **metrics,
                 }, "eval" if is_eval else "episodes")
                 tag = (f"EVAL {eval_kind} (greedy, held-out map, kit {kit}, "
                        f"{'fixed' if fixed else 'newest'} weights)" if is_eval
-                       else f"Episode {episodes_completed + 1} (kit {kit})")
+                       else f"Episode {episodes_played + 1} (restart from {start['rung']}, got to "
+                            f"{metrics['best_rung']})" if start
+                       else f"Episode {episodes_played + 1} (kit {kit}, got to {metrics['best_rung']})")
                 print(f"[Actor {actor_id}] {tag} done: reward={episode_reward:.2f}, "
                       f"working={metrics['working_machines_final']}, edges={metrics['functional_edges_final']}, "
                       f"production={metrics['production_weighted']}, failed={metrics['failed_action_rate']:.2%}, "
@@ -584,18 +682,21 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None, episodes
                     if eval_kind == "interleaved":
                         train_episodes_since_eval = 0
                 else:
-                    episodes_completed += 1
-                    train_episodes_since_eval += 1
+                    episodes_played += 1
+                    episodes_completed += cost
+                    train_episodes_since_eval += cost
                 dump_actor_state(link, actor_id, target_save, epsilon, 0, 0.0, actor_steps, 0.0,
                                  reward_breakdown={},
-                                 episode=episodes_completed + 1,
-                                 episodes_completed=episodes_completed)
+                                 episode=episodes_played + 1,
+                                 episodes_completed=round(episodes_completed, 2))
 
             except Exception as e:
                 if counted:
-                    link.episode_aborted(actor_id)  # give the episode back to the run's budget
+                    link.episode_aborted(actor_id, cost)  # give the episode back to the run's budget
                 if should_stop():
                     break
+                if start is not None and not began[0]:
+                    link.start_failed(start["id"])  # the server didn't come up with it: maybe it's the save
                 if eval_kind == "interleaved":
                     train_episodes_since_eval = 0  # don't retry a crashing eval map forever
                 print(f"\n[Actor {actor_id}] CRASHED: {e}")
@@ -615,11 +716,12 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None, episodes
 
 
 # learning
-def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=None, resume=False):
+def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=None, resume=False, pool=None):
     """
     Trains on what the actors send. One machine: exp_queue is the actors' mp.Queue and the run ends when all
     actor processes have ended. Cluster (hub = cluster.Hub): exp_queue is hub.chunks, new weights are also
     published to the workers, and the run ends when RUN_TOTAL_EPISODES are played (or on Stop).
+    pool: the run's saved game states (restarts.RestartPool), only to show them on the dashboard.
 
     Each pass of the loop: take in what arrived -> one gradient step (if the replay is big enough and the replay
     ratio allows it) -> every TARGET_UPDATE steps hand new weights to the actors -> telemetry and autosave on
@@ -673,7 +775,7 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
     log = {"t": time.time(), "steps": total_steps_ingested, "rows": 0, "updates": 0, "update_s": 0.0, "waited": 0.0,
            "get_s": 0.0, "unpack_s": 0.0, "seqs": 0, "sampled": 0, "sampled_reward": 0.0, "weight_sum": 0.0,
            "loss_sum": 0.0, "stats": dict.fromkeys(UPDATE_STATS, 0.0), "grad_max": 0.0, "clipped": 0, "age_sum": 0,
-           "age_s_sum": 0.0, "kit_sampled": np.zeros(len(KIT_LEVEL), dtype=np.int64)}
+           "age_s_sum": 0.0, "kit_sampled": np.zeros(N_GROUPS, dtype=np.int64)}
     pod = PodStats()
 
     # Replay ratio cap: trained steps per NEW step from the actors. Without it the learner trains as fast as the
@@ -737,7 +839,7 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                 log["sampled"] += len(idx)
                 log["sampled_reward"] += float(memory.reward_sums[idx].sum())
                 kits = memory.kits[idx]
-                log["kit_sampled"] += np.bincount(kits[kits >= 0], minlength=len(KIT_LEVEL))[:len(KIT_LEVEL)]
+                log["kit_sampled"] += np.bincount(kits[kits >= 0], minlength=N_GROUPS)[:N_GROUPS]
                 log["weight_sum"] += float(is_weights.sum())
                 # loss.item() at the end of sequence_update waits for the GPU, so this includes the GPU's work
                 log["update_s"] += time.perf_counter() - t_update
@@ -809,6 +911,7 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                     "hyperparameters": hyperparameters,
                     "num_actors": hub.running_actors() if hub is not None else cfg.NUM_ACTORS,
                     "cluster": hub.status() if hub is not None else None,
+                    "restarts": pool.status() if pool is not None else None,
                 }
                 write_dashboard_state(cfg.STATE_FILE, state_dict)
                 last_json_update = current_time
@@ -874,7 +977,7 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                 log.update(t=current_time, steps=total_steps_ingested, rows=0, updates=0, update_s=0.0, waited=0.0,
                            get_s=0.0, unpack_s=0.0, seqs=0, sampled=0, sampled_reward=0.0, weight_sum=0.0,
                            loss_sum=0.0, stats=dict.fromkeys(UPDATE_STATS, 0.0), grad_max=0.0, clipped=0, age_sum=0,
-                           age_s_sum=0.0, kit_sampled=np.zeros(len(KIT_LEVEL), dtype=np.int64))
+                           age_s_sum=0.0, kit_sampled=np.zeros(N_GROUPS, dtype=np.int64))
 
             if updates_done > 0 and time.time() - last_autosave_time >= cfg.AUTOSAVE_INTERVAL_SEC:
                 save_checkpoint(
@@ -897,12 +1000,17 @@ def _kit_shares(memory, sampled):
     learner.csv: sampled_share_<kit> and buffer_share_<kit> (fixed columns, "" while unknown), and the mean priority
     of each kit's trained-on sequences (priority_mean_<kit>): how far apart the kits' TD errors are. With
     PRIORITY_PER_KIT that gap no longer decides the shares, without it the biggest one takes the batch.
+    The same for restarts (restarts.py): all of them together, and the mean priority per rung they started from.
     """
     in_buffer = memory.kits[:len(memory)]
     known = in_buffer[in_buffer >= 0]
-    buffered = np.bincount(known, minlength=len(KIT_LEVEL))[:len(KIT_LEVEL)] if known.size else None
+    buffered = np.bincount(known, minlength=N_GROUPS)[:N_GROUPS] if known.size else None
     prio = memory.kit_priority_means()
-    out = {}
+    first = restarts.GROUP_BASE
+    out = {"sampled_share_restarts": round(sampled[first:].sum() / sampled.sum(), 3) if sampled.sum() else "",
+           "buffer_share_restarts": round(buffered[first:].sum() / known.size, 3) if buffered is not None else ""}
+    for level, rung in list(enumerate(restarts.RUNGS))[1:restarts.TOP]:
+        out[f"priority_mean_from_{rung}"] = round(prio[first + level], 5) if first + level in prio else ""
     for kit, level in KIT_LEVEL.items():
         out[f"sampled_share_{kit}"] = round(sampled[level] / sampled.sum(), 3) if sampled.sum() else ""
         out[f"buffer_share_{kit}"] = round(buffered[level] / known.size, 3) if buffered is not None else ""
@@ -952,13 +1060,14 @@ def run_cluster_learner(cfg, shared_policy_net, gpu_device, resume=None):
     hub = cluster.Hub(cfg, os.environ["FACTORIO_RUN_ID"], append_episode_metrics, write_actor_state)
     if resume:
         steps = list(resume["progress"]["steps"].values())
+        # (episodes: restarts count for less than one, see run_progress. The saves are still in restart_saves/)
         hub.resume(resume["progress"]["episodes"], resume["progress"]["max_actor"] + 1,
                    int(sum(steps) / len(steps)) if steps else 0)
     cluster.start_server(hub, cfg.LEARNER_PORT, cluster.load_or_create_key(cfg))
     print("[Cluster] Run length: " + (f"{hub.budget} training episodes in total." if hub.budget
                                       else "until Stop (RUN_TOTAL_EPISODES = 0)."))
     try:
-        learner_loop(shared_policy_net, hub.chunks, gpu_device, cfg, [], hub=hub, resume=bool(resume))
+        learner_loop(shared_policy_net, hub.chunks, gpu_device, cfg, [], hub=hub, resume=bool(resume), pool=hub.pool)
         print("[Master] Learner finished.")
     except KeyboardInterrupt:
         print("\n[Master] Ctrl+C detected.")
@@ -1006,7 +1115,7 @@ def resume_plan(cfg):
             changed[key] = (getattr(cfg, key), value)
             setattr(cfg, key, value)
     if run_info is not None and run_finished(progress, vars(cfg), cfg.NUM_ACTORS):
-        print(f"[Resume] Run {run_id} has played all its episodes already ({progress['episodes']}): nothing to "
+        print(f"[Resume] Run {run_id} has played all its episodes already ({progress['episodes']:.0f}): nothing to "
               "finish. Use Start Train for a new run.")
         return None
     return {"run_id": run_id, "progress": progress, "changed": changed}
@@ -1048,7 +1157,7 @@ def main(resume=False):
     os.environ["FACTORIO_RUN_ID"] = run_id
     if plan:
         p = plan["progress"]
-        print(f"[Resume] Run {run_id}: {p['episodes']} training episodes played so far"
+        print(f"[Resume] Run {run_id}: {p['episodes']:.0f} training episodes played so far"
               + (f" of {cfg.RUN_TOTAL_EPISODES}" if getattr(cfg, "CLUSTER_MODE", False) and cfg.RUN_TOTAL_EPISODES
                  else "") + ".")
     limit_threads_to_container(learner_only=bool(getattr(cfg, "CLUSTER_MODE", False)))
@@ -1081,7 +1190,7 @@ def main(resume=False):
         return
 
     experience_queue = mp.Queue(maxsize=5000)
-    link = LocalLink(experience_queue, shared_policy_net)
+    link = LocalLink(experience_queue, shared_policy_net, restarts.pool_for(cfg, run_id))
 
     # Actors first, then the learner in this process (it waits for data anyway)
     actor_processes = []
@@ -1094,7 +1203,8 @@ def main(resume=False):
         actor_processes.append(p)
 
     try:
-        learner_loop(shared_policy_net, experience_queue, gpu_device, cfg, actor_processes, resume=bool(plan))
+        learner_loop(shared_policy_net, experience_queue, gpu_device, cfg, actor_processes, resume=bool(plan),
+                     pool=link.pool)
         print("[Master] Learner finished.")
     except KeyboardInterrupt:
         print("\n[Master] Ctrl+C detected. Signaling Actors to pack up and delete their containers...")

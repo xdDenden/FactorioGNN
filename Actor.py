@@ -12,9 +12,11 @@ import signal
 import subprocess
 import sys
 import time
+import zipfile
 from environment import FactorioEnv
 from RunConfig import Config
 TEMPLATE_PATH = os.path.abspath("./server-settings.json")
+SAVE_TIMEOUT_SEC = 30.0  # save_game: normally the file is there after ~0.1 s
 
 
 class ActorWorker:
@@ -34,9 +36,10 @@ class ActorWorker:
         self.server_proc = None  # process backend: the running Factorio server (subprocess.Popen)
         self.env = None
 
-    def spin_up_container(self):
+    def spin_up_container(self, new_game=True):
         """
         Starts this actor's Factorio server and waits until the rcon_bridge mod answers.
+        new_game=False: the save in the folder is a game to go on with (load_game), so nothing may /reset it.
         cfg.SERVER_BACKEND picks how:
           "docker"  - one factoriotools/factorio container per actor (Mac/Windows, Docker Desktop).
           "process" - the Factorio headless binary as a child process (Kubernetes pods, any Linux box without
@@ -77,7 +80,7 @@ class ActorWorker:
         else:
             self._start_docker()
 
-        self._wait_until_ready(cfg)
+        self._wait_until_ready(cfg, new_game)
 
     # ------------------------------------------------------------------ process backend
     def _start_process(self, cfg):
@@ -200,11 +203,13 @@ class ActorWorker:
                 return f"(no log: {e})"
         return self.container.logs().decode('utf-8')
 
-    def _wait_until_ready(self, cfg):
+    def _wait_until_ready(self, cfg, new_game=True):
         """
         Polls until the mod itself answers (/char_info returns JSON), which is later than "RCON accepts
         connections": the save has to be loaded and the mod initialised first. Raises with the server's last log
         lines if it doesn't get there in ~2.5 minutes or the server exits.
+        A fresh map has no character before the first /reset. A saved game (new_game=False) has one, and /reset
+        would kill it.
         """
         print(f"[actor {self.actor_id}] Waiting for Factorio server to boot...")
         time.sleep(8)  # never ready earlier than that, no point hammering it
@@ -228,8 +233,9 @@ class ActorWorker:
                 test_receiver.connect()
 
                 # The raw reply, not char_info(): we want to see what Factorio actually says while booting
-                test_receiver.reset()
-                time.sleep(2)
+                if new_game:
+                    test_receiver.reset()
+                    time.sleep(2)
                 raw_response = test_receiver._send_command_with_retry("/char_info")
 
                 # Empty reply / unknown command / not JSON yet: all normal while the save and the mod load
@@ -249,7 +255,8 @@ class ActorWorker:
 
                 server_ready = True
                 print(f"[actor {self.actor_id}] Server is ONLINE and responding.")
-                test_receiver.reset()
+                if new_game:
+                    test_receiver.reset()
                 break
 
             except Exception as e:
@@ -303,6 +310,46 @@ class ActorWorker:
         Starts a fresh server on this map: stops the previous episode's server, puts ONLY this map into the
         actor's saves folder (the server loads the newest save it finds) and opens a new FactorioEnv on it.
         """
+        self._empty_save_dir()
+        shutil.copy2(map_source_path, os.path.join(self.save_dir, os.path.basename(map_source_path)))
+        self.spin_up_container()
+        self.init_environment()
+
+    def load_game(self, save):
+        """
+        Like load_map, but the server goes on with a saved game state (restarts.py). save: the bytes save_game()
+        returned, from whichever actor. Next is env.restore(), not env.reset().
+        """
+        self._empty_save_dir()
+        with open(os.path.join(self.save_dir, "restart.zip"), "wb") as f:
+            f.write(save)
+        self.spin_up_container(new_game=False)
+        self.init_environment()
+
+    def save_game(self, name="saved_state"):
+        """
+        The running game as the bytes of a Factorio save. The game stands still between two agent steps
+        (TICKS_PER_STEP > 0), so the save is exactly the state the last observation shows. Waits for the server to
+        finish writing: no tick may pass before that.
+        """
+        path = os.path.join(self.save_dir, f"{name}.zip")
+        if os.path.exists(path):
+            os.remove(path)
+        reply = self.env.receiver.save_state(name)
+        if "OK" not in reply:
+            raise RuntimeError(f"/save_state failed: {reply.strip()[:100]}")
+        deadline = time.time() + SAVE_TIMEOUT_SEC
+        while not (os.path.exists(path) and zipfile.is_zipfile(path)):  # half a zip isn't one: the index comes last
+            if time.time() > deadline:
+                raise TimeoutError(f"no {name}.zip after {SAVE_TIMEOUT_SEC:.0f} s")
+            time.sleep(0.05)
+        with open(path, "rb") as f:
+            save = f.read()
+        os.remove(path)
+        return save
+
+    def _empty_save_dir(self):
+        """Stops the running server and leaves an empty saves folder for the next one."""
         # Close RCON and stop the old server BEFORE touching the save files it may still be writing
         if self.env is not None:
             try:
@@ -315,10 +362,6 @@ class ActorWorker:
         if os.path.exists(self.save_dir):
             shutil.rmtree(self.save_dir)
         os.makedirs(self.save_dir, exist_ok=True)
-        shutil.copy2(map_source_path, os.path.join(self.save_dir, os.path.basename(map_source_path)))
-
-        self.spin_up_container()
-        self.init_environment()
 
 
 # Resolved when the module loads, not in the child: after fork only async-signal-safe work is allowed, and an

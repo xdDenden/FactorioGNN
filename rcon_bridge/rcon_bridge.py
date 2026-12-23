@@ -266,6 +266,10 @@ class Rcon_reciever:
         """Stage 3 starts: assemblers and electric drills count as researched, and he gets one energy interface."""
         return self._send_command_with_retry("/power_tier") or ""
 
+    def save_state(self, name: str) -> str:
+        """The server saves the running game as saves/<name>.zip (Actor.save_game waits for the file)."""
+        return self._send_command_with_retry(f"/save_state {name}") or ""
+
     def rotate(self, x: float, y: float, direction: int) -> None:
         self._send_command_with_retry(f"/rotate {x} {y} {direction} ")
 
