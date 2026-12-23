@@ -123,6 +123,12 @@ LABELS = {
     "goal_rate": ("Steps that work on the goal item", ".1%"),
     **{f"goal_rate_{g}": (f"Works on it when the goal is {g}", ".1%")
        for g in ("stone", "stone-furnace", "coal", "iron-ore", "burner-mining-drill")},
+    # finding his way (environment._walk_places). The first one is made from older columns, so runs from 17 Dec 2026 have it
+    "found_ores": ("Finds stone, coal and iron ore within 1000 steps", ".0%"),
+    "walk_right_rate": ("His walks to an ore that go to the one he needs", ".0%"),
+    "walks_to_cell": ("Walks to a cell in view", ".1f"),
+    "walks_to_failed": ("Walks to a place that failed", ".2f"),
+    "walks_to_steps": ("Steps on the way to a place", ".0f"),
     # restarts (restarts.py, from 23 Dec 2026)
     "best_level": ("Best rung reached (0 nothing - 8 stage 3)", ".2f"),
     **{f"reached_{r}": (f"Episodes that reach: {n}", ".1%") for r, n in RUNGS.items()},
@@ -161,6 +167,10 @@ PRESETS = {
     "Copper & goal": ["stage2_iron", "stage2_copper", "auto_products_iron-plate", "auto_products_copper-plate",
                       "iron_done_step", "copper_done_step", "goal_rate", "goal_rate_stone-furnace", "goal_rate_coal",
                       "goal_rate_iron-ore", "goal_rate_burner-mining-drill", "goal_steps_copper-plate"],
+    # Does he find his way? Walks to a place by name are from 23 Dec 2026, the first two work for older runs too
+    "Walking": ["found_ores", "stage1_done", "walk_right_rate", "walks_to_stone", "walks_to_coal", "walks_to_iron-ore",
+                "walks_to_copper-ore", "walks_to_stone-furnace", "walks_to_burner-mining-drill", "walks_to_cell",
+                "walks_to_steps", "walks_to_failed"],
     # Reverse curriculum (from 23 Dec 2026): how far he gets from nothing, and how often he gets further from each rung
     "Restarts": ["reached_first_metal", "reached_second_ore", "reached_stage2", "best_level"]
                 + [f"further_from_{r}" for r in RUNGS if r != "stage3"] + ["buffer_share_restarts"],
@@ -178,7 +188,8 @@ SHAPING = ["reward_edge_shaping", "reward_working_shaping",                     
 KPIS = [("reward_core", "normal"), ("automated_machines_mean", "normal"), ("working_edges_final", "normal"),
         ("production_weighted", "normal"), ("products_per_machine", "normal"), ("failed_action_rate", "inverse")]
 # Failure rates are pooled (all failures / all attempts): {rate column: attempts column}
-POOLED = {"failed_action_rate": "steps", **{f"fail_rate_{a}": f"actions_{a}" for a in ACTIONS}}
+POOLED = {"failed_action_rate": "steps", **{f"fail_rate_{a}": f"actions_{a}" for a in ACTIONS},
+          "walk_right_rate": "ore_walks_told"}
 HELP = {"reward_core": "Failures, crafting, milestones and production only, so runs with different shaping are comparable.",
         "working_edges_final": "Connections between machines that have actually run (what the edge reward pays for). "
                                "Recorded from 2 Dec; older runs show –.",
@@ -207,6 +218,14 @@ HELP = {"reward_core": "Failures, crafting, milestones and production only, so r
         "best_level": "How far up the ladder of restarts.py an episode got: 0 nothing, 1 stage 1, 2 one metal automated, "
                       "3 at the other ore with a kit, 4 its drill feeds a furnace, 5 stage 2, 6 assembler has power, "
                       "7 it has worked, 8 stage 3. From 23 Dec 2026.",
+        "found_ores": "Share of the episodes from nothing in which he had mined stone, coal AND iron ore by step 1000. THE "
+                      "early number to watch from 23 Dec 2026, in Greedy eval and Saved network: at the first sweep (3M "
+                      "steps) the runs of 20, 21 and 23 Dec had 4%, 0% and 15%. Training episodes say little since "
+                      "random walks can go to an ore too.",
+        "walk_right_rate": "Of his own walks to an ore by name (not the random ones) while he was told to get one, how many "
+                           "went to that one. 25% would be chance. From 23 Dec 2026.",
+        "walks_to_steps": "Steps per episode he was on his way to a place he had picked by name. In greedy evals more than "
+                          "~1500 of 5000 means he's running in circles. From 23 Dec 2026.",
         "goal_rate": "Of the steps he was told to go for an item, how many crafted, built, inserted, mined or took "
                      "it. Walking there doesn't count, so 100% isn't possible. From 21 Dec 2026.",
         "reward_stage_bonus": "Once per finished stage: 4 / 8 / 8. From 18 Dec 2026."}
@@ -235,6 +254,8 @@ KITS = ["empty", "stone", "materials", "vanilla", "full"]
 # Which episodes a curve shows (column "source")
 SOURCES = {"train": "Training", "restart": "Restarts", "eval": "Greedy eval", "eval_fixed": "Saved network"}
 TRAINING = ("train", "restart")  # both count into the run's steps and episodes
+# What a preset switches on because it can't be read without it (walks: training has random walks to every ore in it)
+SHOWN_WITH = {"Restarts": ("restart",), "Walking": ("eval", "eval_fixed")}
 X_AXES = {"Training steps (all actors)": "global_steps", "Time": "timestamp", "Episodes finished": "episode_no"}
 
 
@@ -249,7 +270,7 @@ def label(col):
                          ("sampled_share_", "Trained-on share, kit"), ("buffer_share_", "Buffer share, kit"),
                          ("priority_mean_", "Mean replay priority, kit"), ("deconstructs_", "Picked up"),
                          ("goal_steps_", "Steps with the goal"), ("goal_hits_", "Steps that worked on the goal"),
-                         ("goal_rate_", "Works on the goal")):
+                         ("goal_rate_", "Works on the goal"), ("walks_to_", "Walks to the nearest")):
         if col.startswith(prefix):
             return f"{text}: {col[len(prefix):].replace('_', ' ')}"
     return col.replace("_", " ").capitalize()
@@ -479,6 +500,14 @@ def _combine(signatures, metrics_dir):
         df["goal_rate"] = df[hits].sum(axis=1, min_count=1) / told.where(told > 0)
         for c, h in zip(steps, hits):
             df[c.replace("goal_steps_", "goal_rate_")] = df[h] / df[c].where(df[c] > 0)
+
+    # Finding his way: the opening in one number, and whether a walk by name goes where he was told to go
+    first = [f"first_gain_step_{o}" for o in ("stone", "coal", "iron-ore")]
+    if all(c in df for c in first) and "gained_stone" in df:
+        df["found_ores"] = (df[first] <= 1000).all(axis=1).astype(float).where(
+            df["gained_stone"].notna() & (df["steps"] >= 1000) & (df["source"] != "restart"))
+    if "ore_walks_told" in df and "ore_walks_right" in df:
+        df["walk_right_rate"] = df["ore_walks_right"] / df["ore_walks_told"].where(df["ore_walks_told"] > 0)
 
     parts = [c for c in SHAPING if c in df]
     if parts:
@@ -808,8 +837,10 @@ def render_metrics(metrics_dir=METRICS_DIR):
     if view in ("Trends", "Compare shapes"):
         def apply_preset():
             p = st.session_state.get("mv_preset")
-            if p == "Restarts" and "restart" not in (st.session_state.get("mv_sources") or []):
-                st.session_state["mv_sources"] = ["restart", *(st.session_state.get("mv_sources") or [])]
+            shown = st.session_state.get("mv_sources") or []
+            more = [s for s in SHOWN_WITH.get(p, ()) if s not in shown and (scope["source"] == s).any()]
+            if more:
+                st.session_state["mv_sources"] = [*more, *shown]
             if p:
                 st.session_state["mv_metrics"] = [m for m in PRESETS[p]
                                                   if m in st.session_state["mv_options"]][:MAX_PANELS]

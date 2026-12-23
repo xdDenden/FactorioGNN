@@ -274,7 +274,8 @@ def get_action_masks(
         locked_pickups: Optional[Set[Tuple[float, float]]] = None,
         tree_tiles: Optional[Set[Tuple[int, int]]] = None,
         placeable: Optional[Dict[int, np.ndarray]] = None,
-        power_tier: bool = True
+        power_tier: bool = True,
+        walk_places: Optional[Dict[int, Tuple[float, float]]] = None
 ):
     """
     entities:        raw entity dicts from /scan_entities (machine_name, x, y, contents, recipe, ...)
@@ -293,13 +294,15 @@ def get_action_masks(
     placeable:       {item_id: [rotations, 289]} from the game's own placement check (None = centre-tile fallback)
     power_tier:      stage 3 has started (stages.py). False hides everything in LOCKED_UNTIL_STAGE3 from CRAFT and
                      BUILD. Default True: callers that don't know about stages get the masks as they were
+    walk_places:     {item_id: (x, y)} a MOVETO can go to by name right now (environment._walk_places). None or empty =
+                     only cells in view
 
     Returns (action_mask, item_mask, spatial_mask, item_spatial, item_rotations).
       action_mask  [n_actions]            legal actions
       item_mask    [n_actions, n_items]   legal items per action
       spatial_mask [n_actions, 289]       legal cells per action (union over items)
       item_spatial {(action, item): [289]} cells that are legal for that specific item
-                   (build: placement rules per building, insert: which machines accept that item).
+                   (build: placement rules per building, insert: which machines accept that item, moveto by name: one).
                    Falls back to spatial_mask[action] when a key is missing.
       item_rotations {item: [4, 289]} for buildings whose footprint depends on the rotation.
     """
@@ -311,6 +314,8 @@ def get_action_masks(
     action_mask = np.zeros(num_actions, dtype=np.float32)
     item_mask = np.zeros((num_actions, num_items), dtype=np.float32)
     spatial_mask = np.zeros((num_actions, grid_size), dtype=np.float32)
+    item_spatial: Dict[Tuple[int, int], np.ndarray] = {}
+    item_rotations: Dict[int, np.ndarray] = {}
 
     # Player position
     px = player_info.get('pos', {}).get('x', 0)
@@ -369,6 +374,17 @@ def get_action_masks(
                     spatial_mask[MOVETO, gy * grid_steps + gx] = 0.0
         if not spatial_mask[MOVETO].any():
             action_mask[MOVETO] = 0.0
+    # ... or to the nearest X by name. The item says where, so there is nothing left to choose for the cell head: exactly
+    # one cell is legal, his own (the env looks the place up again, it never uses that cell)
+    if walk_places and not (move_state and move_state.get('active')):
+        if not action_mask[MOVETO]:  # every cell in view is blocked, but the names still work
+            action_mask[MOVETO] = 1.0
+            item_mask[MOVETO, 0] = 0.0
+        own_cell = np.zeros(grid_size, dtype=np.float32)
+        own_cell[grid_steps // 2 * grid_steps + grid_steps // 2] = 1.0
+        for item_id in walk_places:
+            item_mask[MOVETO, item_id] = 1.0
+            item_spatial[(MOVETO, item_id)] = own_cell
 
     # MINE
     # Ore patches: convex hull (our maps have contiguous patches without holes, and the hull test is cheap).
@@ -438,8 +454,6 @@ def get_action_masks(
                     elif p['ore_type'] not in ('crude-oil', 'tree', *LOCKED_ORES) and has_miner:
                         miner_spatial_mask[flat_idx] = True
 
-    item_spatial: Dict[Tuple[int, int], np.ndarray] = {}
-    item_rotations: Dict[int, np.ndarray] = {}
     combined_spatial = np.zeros(grid_size, dtype=bool)
 
     for item_name, count in inventory.items():

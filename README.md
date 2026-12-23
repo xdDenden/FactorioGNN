@@ -86,7 +86,8 @@ pick an action **autoregressively**:
 1. **action** (9): `moveto, mine, craft, build, insert_into` (5 fuel or 10 of anything else per action),
    `take, change_recipe, wait, deconstruct` (picks one of his buildings back up, contents and all, but not one he
    placed in the last 100 steps)
-2. **item** (53), conditioned on the action
+2. **item** (53), conditioned on the action. For `moveto` it's where to go: "a cell in view", or the nearest stone, coal,
+   iron ore, copper ore or machine of his by name (see *Walking to a place*)
 3. **map cell** (17×17), scored per cell: every node's embedding is placed on the view cell it stands on, the
    [LSTM state, action, item] vector is added to every cell, and two 3×3 convolutions score each cell from what
    is on it and around it
@@ -95,6 +96,30 @@ pick an action **autoregressively**:
 `ActionMasking.py` removes everything the game would reject before the network chooses: only craftable
 recipes (intermediates included: 9 plates + 5 stone can craft a burner drill, the game makes the gears itself), only items a machine accepts, only cells where the building really fits (from `/placeable`), only
 rotations that fit on the chosen cell, and so on. The same masks are applied to the learning targets.
+
+#### Walking to a place
+
+Since Dec 23 2026 (`WALK_TO_PLACES`) `moveto` can go to **the nearest X**: one decision, and Factorio's own pathfinder brings
+him there.
+
+- **An ore field** (stone, coal, iron ore, copper ore), unless he already stands at it.
+- **One of his machines**, the nearest of those that need him most: a furnace with finished plates before one with only ore
+  in it, a burner drill that is out of coal or blocked before a running one. Not if one of those is in view already: what
+  is in view he can feed and empty from where he stands.
+- **A cell in view**, as before, for building and short moves.
+
+*When* to go and *where to* is still learned, *how to get there* isn't any more. Why: getting somewhere used to be about ten
+walks in a row, all in the same direction, each one decided anew and none of them paid. No network of any run learned
+that well. The saved networks of run 20261221_163551 reached an ore they were told to go to in 21-32% of the tries (test on
+47 maps), those of run 20261223_004638 in 5-18%: they walked back and forth between the ore fields. With the walks done for
+it, the last network of that run finished stage 1 on 8 of 12 maps instead of 1. Paying him for every tile closer didn't
+teach it in tests, an arrow to the target in the input only slowly (`docs/next_steps_v2.md`).
+
+It's an *option* (Sutton, Precup & Singh 1999), handwritten like the planner, and it doesn't tell him anything new: every
+field and machine is a node in his graph anyway. `EXPLORE_WALK_TO` (0.2) of the random walks go to a place, the rest to a
+random cell in view. `WALK_TO_PLACES = False` is exactly the old behaviour, for an ablation and for weights from before
+(`python tools/play.py --cells-only`). `python tools/test_walk.py` checks all of it without a game, with `--live` on a
+real server (~1 min).
 
 ### 4. Training
 
@@ -168,8 +193,8 @@ reached himself:
   before the save. With the same actions it pays exactly the same as the original episode, step by step.
 - **Which rung** follows how often he gets further from it (the last 60 episodes that started there). A rung he mostly
   fails from is practised a lot, a mastered one only now and then, so the practice moves to wherever the chain breaks.
-- **At least half of the steps start from nothing** (`RESTART_SHARE` 0.5 is the most restarts can get, early in a run
-  it's far less). Greedy evals always start from nothing, and nothing is saved on the held-out maps.
+- **`RESTART_SHARE` is the most they can get**, early in a run it's far less. The default is 0 (off) again since run
+  20261223_004638 (0.5), where the start of the game got lost while the later parts were practised. Greedy evals always start from nothing, and nothing is saved on the held-out maps.
 
 | Rung | He has just ... |
 |---|---|
@@ -283,6 +308,7 @@ copied to another machine as a whole.
 | `tools/goal_probe.py` | Does he follow the goal? Greedy episodes with a weights file, goal adherence, goal-swap test |
 | `tools/test_stages.py` | Checks the stages (`stages.py`) on a made-up episode, without Factorio |
 | `tools/test_restarts.py` | Checks the restarts (`restarts.py`), with `--live` on a real server |
+| `tools/test_walk.py` | Checks walking to a place by name (`WALK_TO_PLACES`), with `--live` on a real server |
 | `tools/play.py` | Watch trained weights play on their own server (the dashboard's Play section) |
 | `tools/graph_export.py` | Exports a running server's factory as a yEd graph (GraphML with icons) |
 | `docs/` | The diagrams in this README (Graphviz sources + SVGs) and the building icons |
@@ -674,7 +700,8 @@ The ones you'll touch most:
 | `EVAL_FIXED_SHARE` | share of the greedy evals played by one fixed version of the network (default 0.5) |
 | `EVAL_EPSILON` | random actions in greedy evals (default 0.01, so one WAIT loop can't eat a whole eval episode) |
 | `KIT_SCHEDULE` | starting kit mix over the run's progress, e.g. `0:full=1` = always the full kit (see *Starting kits*) |
-| `RESTART_SHARE`, `RESTART_STEPS`, `RESTART_KEEP` | restarts from saved game states: most of the steps they can get (0 = off), their length, saves kept per rung and map |
+| `WALK_TO_PLACES`, `EXPLORE_WALK_TO` | `moveto` can go to the nearest X by name (off = only cells in view), and how many of the random walks do that |
+| `RESTART_SHARE`, `RESTART_STEPS`, `RESTART_KEEP` | restarts from saved game states: most of the steps they can get (0 = off, the default), their length, saves kept per rung and map |
 | `AUTOSAVE_INTERVAL_SEC`, `NUM_AUTOSAVES` | how often the learner saves, and how many rolling checkpoints are kept |
 | `CLUSTER_MODE`, `RUN_TOTAL_EPISODES`, `LEARNER_ADDRESS`, `WORKER_ACTORS` | cluster mode |
 

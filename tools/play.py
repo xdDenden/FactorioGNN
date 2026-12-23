@@ -8,6 +8,8 @@ Same episode code as training's greedy evaluation (train_dqn.run_episode with co
 is the agent in the eval curves. Nothing goes to the replay buffer, the autosave or metrics/runs/.
 --epsilon 0 is exactly the eval; the default 0.02 adds a random action now and then, so a greedy agent that got
 stuck repeating a failing action gets out of it (the old Play script did the same).
+--cells-only for weights from before Dec 23 2026: they never learned to walk to a place by name (Config.WALK_TO_PLACES)
+and would pick one at random.
 
 Watching (Docker backend, Mac/Windows): Factorio > Multiplayer > Connect to address > localhost:<port>, the port is
 printed at the start (GAME_PORT + 999). With the process backend (Kubeflow) nobody can join the server (it only
@@ -98,9 +100,12 @@ def main(argv=None):
     ap.add_argument("--map", help="one map from SAVES_POOL, e.g. 3.zip (default: all maps in turn)")
     ap.add_argument("--episodes", type=int, default=0, help="episodes to play (default 0 = until Stop)")
     ap.add_argument("--epsilon", type=float, default=0.02, help="random-action rate (0 = the greedy eval)")
+    ap.add_argument("--cells-only", action="store_true", help="weights from before Dec 23 2026: no walks by name")
     args = ap.parse_args(argv)
 
     cfg = Config()
+    if args.cells_only:
+        cfg.WALK_TO_PLACES = False
     weights = args.weights or newest_weights()
     if not weights or not os.path.exists(weights):
         raise SystemExit(f"[Play] No weights file ({weights or 'none found'}). Train first or pass --weights.")

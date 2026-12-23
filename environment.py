@@ -27,8 +27,8 @@ from stages import (StageTracker, N_STAGES, ASSEMBLERS, METAL_SHARE, POWER_SOURC
                     STAGE2)
 from ActionMasking import (RECIPE_MACHINES, FUEL_ITEMS, SMELTABLE, FURNACES, LOCKED_ORES, is_powered,
                            is_player_near_ore_patch_center)
-from mappings import (ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVETO, MINE, CRAFT, BUILD, INSERT_INTO,
-                      TAKE, WAIT, CHANGE_RECIPE, DECONSTRUCT)
+from mappings import (GRID, ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVETO, MINE, CRAFT, BUILD,
+                      INSERT_INTO, TAKE, WAIT, CHANGE_RECIPE, DECONSTRUCT)
 
 
 # ============================================================================================================
@@ -130,6 +130,11 @@ from mappings import (ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVE
 # everything flat from 12-15M steps on. 4.4% of the late episodes ever stood at the copper with a kit, so there was
 # hardly anything to learn it from. Since then some training episodes start from saved game states (restarts.py).
 # The rewards are the same, and episodes from nothing still compare to that run's.
+# After run 20261223_004638_linux (restarts, up to 45% of the steps): copper a bit more often until 15M steps, but the start
+# got lost, stage 1 from nothing fell from ~50% to 28%. The networks couldn't find the way to the ore any more: ~10 unpaid
+# walks in the same direction, each one decided anew (see WALKING TO A PLACE BY NAME). Paying for every tile closer didn't
+# teach it in tests (27% arrive instead of 31%), so the reward stays as it is and MOVETO can go there by name instead.
+# Restarts are off again by default. Returns comparable.
 # ============================================================================================================
 REWARD = {
     # --------------------------------------------------------------------------------------------------------
@@ -383,8 +388,20 @@ PRODUCTION_ENTITIES = {
 STATUS_WORKING = 1  # defines.entity_status.working (checked live: Factorio 2.0.72)
 
 # Backstop for a walk the game never reports as finished (it always should: arrived / no_path / stuck).
-# A walk across the whole 17x17 view takes ~2 steps at TICKS_PER_STEP 50
+# A walk across the whole 17x17 view takes ~2 steps at TICKS_PER_STEP 50, one to a place by name 3-17 (measured: 24 walks
+# over 22-111 tiles, 6-7 tiles per step), so the limit grows with the distance: one more step per WALK_TILES_PER_STEP
 MOVE_TIMEOUT_STEPS = 20
+WALK_TILES_PER_STEP = 3
+
+# WALKING TO A PLACE BY NAME (Config.WALK_TO_PLACES, since Dec 23 2026): MOVETO with an item goes to the nearest one of it
+# (FactorioEnv._walk_places). Getting somewhere used to be ~10 walks to a cell in view, all in the same direction, each one
+# decided anew and none of them paid. In a test on 47 maps the saved networks of run 20261221_163551_linux reached an ore
+# they were told to go to in 21-32% of the tries, those of run 20261223_004638_linux in 5-18%: they walked back and forth
+# between the ore fields instead. With the walk done for it, that same last network finished stage 1 on 8 of 12 maps
+# instead of 1. Which place and when is still his decision, the way there isn't any more. It's an option in the sense of
+# Sutton, Precup & Singh 1999, handwritten like the planner, and the same for every representation variant (RQ1)
+WALK_ORES = ("stone", "coal", "iron-ore", "copper-ore")
+WALK_NEAR = 7.0  # tiles to a field's centre: closer and he's there (as for BUILD's drills and stage 2, ActionMasking)
 
 # Walk targets that just came back no_path are masked for a while (ActionMasking, blocked_walks). He can't see
 # which tiles are walkable (water isn't in the graph), so he can't learn to avoid a lake, and a failed walk
@@ -425,6 +442,7 @@ EDGE_ANCHORS = PRODUCTION_ENTITIES - {"offshore-pump"}
 DRILLS = {"burner-mining-drill", "electric-mining-drill", "pumpjack"}
 FEEDERS = DRILLS | {"burner-inserter", "inserter", "long-handed-inserter", "fast-inserter", "stack-inserter",
                     "bulk-inserter"}
+WALK_MACHINES = DRILLS | FURNACES | set(ASSEMBLERS) | {POWER_SOURCE}  # his own that MOVETO can go to by name
 NO_RECIPE = {"", "No Recipe", "None"}
 
 # ---- Telemetry only (task_metrics), none of this is paid. What the reward can't tell apart: WHY drills and
@@ -445,6 +463,8 @@ AUTO_PRODUCT_TRACKED = ("iron-plate", "copper-plate", "stone-brick")
 # The next missing items (stages.py) that get their own goal_steps_ / goal_hits_ columns, the rest as "other"
 GOAL_TRACKED = ("stone", "stone-furnace", "coal", "iron-ore", "iron-plate", "copper-ore", "copper-plate",
                 "burner-mining-drill")
+# Walks to a place by name that get their own walks_to_ column, the rest (assembler, energy interface, ...) as "other"
+WALK_TRACKED = WALK_ORES + ("stone-furnace", "burner-mining-drill")
 # Buildings whose successful BUILDs are counted one by one (the starter kit + the power chain), the rest as "other"
 TRACKED_BUILDS = ("burner-mining-drill", "stone-furnace", "burner-inserter", "transport-belt", "splitter",
                   "small-electric-pole", "assembling-machine-1", "offshore-pump", "boiler", "steam-engine")
@@ -467,7 +487,8 @@ class FactorioEnv:
     CARRIED = ("milestones", "auto_products_by_recipe", "auto_products_by_machine", "_last_recipe", "first_working",
                "first_products", "max_edges", "successful_crafts", "move_state", "_worked", "drill_crafted",
                "drill_seen")
-    CARRIED_STEPS = ("failed_walks", "recipe_changes", "placed_at")   # {key: step}, moved to the new episode's step 0
+    CARRIED_STEPS = ("failed_walks", "failed_places", "recipe_changes", "placed_at")  # {key: step}, moved to the new
+    #                                                                                   episode's step 0
     CARRIED_ONCE = ("first_auto_product_step", "power_tier_step")     # step or None: "already happened" becomes 0
 
     def __init__(self, config, rcon_port=None, actor_id=0):
@@ -566,6 +587,12 @@ class FactorioEnv:
         self.research_changed = False      # the actor loop asks /scan_research again (train_dqn.run_episode)
         self.pre_drill_crafts = 0          # crafts that didn't pay because he had no drill yet
         self.surplus_mines = 0             # MINEs that paid surplus_mine
+        self.failed_places = {}            # name -> the step a walk there came back no_path (_walk_places)
+        self.walks_to = Counter()          # MOVETOs that set off: "cell" = to a cell in view, else the name of the place
+        self.walks_to_failed = 0           # walks by name that ended in no_path / stuck / the timeout
+        self.walks_to_steps = 0            # steps he was on his way to a place by name
+        self.ore_walks = [0, 0]            # his own walks to an ore by name while told to get one, how many to that one
+        self.random_step = False           # was the action of this step a random one? (set by train_dqn.run_episode)
         self.deconstructs = Counter()      # picked-up buildings (TRACKED_BUILDS, the rest as "other")
 
         # How far up the ladder of restarts.py he got (RUNGS): where the episode started, the best rung so far, and the
@@ -706,6 +733,8 @@ class FactorioEnv:
             setattr(self, k, dict(v))
         for k in saved["once"]:
             setattr(self, k, 0)
+        if self.move_state.get('active') and self.move_state.get('place'):  # saved on the way: it counts in this row too
+            self.walks_to[self.move_state['place']] += 1
         self.metal_done_step = {plate: 0 for plate in saved["metal_done"]}
         self._recipe_base = Counter(self.auto_products_by_recipe)
         self._machine_base = Counter(self.auto_products_by_machine)
@@ -757,7 +786,57 @@ class FactorioEnv:
             placeable=self._get_placeable(inventory),
             # stage 3 opens what runs on power, and inserters and belts with it (stages.LOCKED_UNTIL_STAGE3)
             power_tier=self.stages.stage >= POWER_STAGE,
+            walk_places=self._walk_places(),
         )
+
+    def _walk_places(self):
+        """
+        The places a MOVETO can go to by name right now: {item id: (x, y)}, "the nearest X". Two kinds:
+          an ore      its nearest field's centre, unless he's there already (WALK_NEAR)
+          a machine   of the ones that need him most (_need) the nearest. Not if one of those is in view: feeding and
+                      emptying work on everything in view, so he doesn't have to go anywhere for that
+        Nothing he hasn't got in his observation anyway: every field and every building is a node, with its coordinates.
+        Names he just found no way to are left out for a while (WALK_BLOCK_STEPS), like the cells in _blocked_walks.
+        """
+        pos = self._last_raw_player.get('pos') if getattr(self.cfg, "WALK_TO_PLACES", False) else None
+        if not pos or not self.current_bounds:
+            return {}
+        px, py = float(pos.get('x', 0)), float(pos.get('y', 0))
+        far = lambda p: math.hypot(p[0] - px, p[1] - py)
+        self.failed_places = {n: s for n, s in self.failed_places.items() if self.steps - s < WALK_BLOCK_STEPS}
+
+        found = {}
+        for ore in WALK_ORES:
+            fields = [(float(p['center'][0]), float(p['center'][1])) for p in self.current_patches or []
+                      if p['ore_type'] == ore]
+            if fields and far(min(fields, key=far)) > WALK_NEAR:
+                found[ore] = min(fields, key=far)
+        machines = {}
+        for e in self._last_raw_entities:
+            if e.get('machine_name') in WALK_MACHINES:
+                machines.setdefault(e['machine_name'], []).append(e)
+        min_x, _, min_y, _ = self.current_bounds
+        for name, all_of_it in machines.items():
+            most = max(self._need(e) for e in all_of_it)
+            spots = [(float(e['x']), float(e['y'])) for e in all_of_it if self._need(e) == most]
+            if not any(min_x <= x < min_x + GRID and min_y <= y < min_y + GRID for x, y in spots):
+                found[name] = min(spots, key=far)
+        return {ITEM_MAP[n]: xy for n, xy in found.items() if ITEM_MAP.get(n, 0) and n not in self.failed_places}
+
+    def _need(self, e):
+        """
+        How much this machine of his waits for him. 2: a furnace with finished plates. 1: a furnace with ore in it, a burner
+        drill that is dry or blocked. 0: nothing to do there. The plates come first because he leaves ~20-80 furnaces per
+        game behind, many with a bit of ore and no coal: those would hide the one he needs or send him to a wrong one
+        (a third of the time in late recorded games)
+        """
+        name = e.get('machine_name')
+        if name in FURNACES:
+            return 2 if self._int(e.get('output_count')) > 0 else int(self._int(e.get('input_count')) > 0)
+        if name == "burner-mining-drill":
+            return int(self._int(e.get('fuel_count')) == 0
+                       or STATUS_BUCKETS.get(self._int(e.get('status'))) == "blocked")
+        return 0
 
     def _blocked_walks(self):
         """World tiles a MOVETO may not target right now (see WALK_BLOCK_STEPS)."""
@@ -1123,14 +1202,22 @@ class FactorioEnv:
 
         # 1. Action Logic
         if action_idx == MOVETO:
+            place = ID_TO_ITEM.get(item_idx) if item_idx else None  # by name (_walk_places), None: the cell he picked
+            target = self._walk_places().get(item_idx) if place else (final_x, final_y)
             if self.move_state['active']:
                 # IGNORE NEW MOVE COMMANDS while moving (masked anyway)
                 should_send_rcon = False
                 log_msg = "Move ignored (Already moving)"
+            elif target is None:  # masked anyway
+                should_send_rcon = False
+                log_msg = f"[FAILED: ERROR: no {place} to walk to]"
             else:
-                self.move_state['active'] = True
-                self.move_state['target'] = (final_x, final_y)
-                self.move_state['timer'] = 0
+                final_x, final_y = target
+                pos = self._last_raw_player.get('pos', {})
+                tiles = math.hypot(final_x - pos.get('x', final_x), final_y - pos.get('y', final_y))
+                self.move_state = {'active': True, 'target': target, 'timer': 0, 'place': place,
+                                   'limit': MOVE_TIMEOUT_STEPS + (int(tiles / WALK_TILES_PER_STEP) if place else 0)}
+                self._note_walk(place)
 
         if action_idx == WAIT:  # no command, only game time passes
             should_send_rcon = False
@@ -1198,16 +1285,25 @@ class FactorioEnv:
         if self.move_state['active']:
             self.move_state['timer'] += 1
             walk = self._last_raw_player.get('walk', 'idle')
+            place = self.move_state.get('place')
+            self.walks_to_steps += place is not None
             if walk in ('no_path', 'stuck'):
                 move_failed = True
                 self.move_state['active'] = False
                 if walk == 'no_path':  # stuck isn't the target's fault (got blocked on the way), so it isn't blocked
-                    tx, ty = self.move_state['target']
-                    self.failed_walks[(int(round(tx)), int(round(ty)))] = self.steps
+                    if place:
+                        self.failed_places[place] = self.steps
+                    else:
+                        tx, ty = self.move_state['target']
+                        self.failed_walks[(int(round(tx)), int(round(ty)))] = self.steps
                 self.failures_by_type['moveto'] += 1
                 self.failure_reasons[f"moveto: {walk}"] += 1
-            elif walk in ('arrived', 'idle') or self.move_state['timer'] >= MOVE_TIMEOUT_STEPS:
+                self.walks_to_failed += place is not None
+            elif walk in ('arrived', 'idle'):
                 self.move_state['active'] = False
+            elif self.move_state['timer'] >= self.move_state.get('limit', MOVE_TIMEOUT_STEPS):
+                self.move_state['active'] = False
+                self.walks_to_failed += place is not None
 
         goal = self.stages.goal  # what he was told when he decided
         self._step_gains = {}
@@ -1229,6 +1325,18 @@ class FactorioEnv:
         # No early termination: episodes are truncated at MAX_TIMESTEPS, and done=False keeps the learner
         # bootstrapping from the last state (the factory didn't "end", we just stopped watching).
         return next_obs, reward, False, info
+
+    def _note_walk(self, place):
+        """
+        Telemetry of a walk that sets off: where to, and for an ore whether it's the one he was told to get. That part
+        without the random steps: they hit it one time in four and would drown what he has learned. "copper-plate" is how
+        the planner says "go to the copper and build there" (stages._metal_goal).
+        """
+        self.walks_to[place or "cell"] += 1
+        told = "copper-ore" if self.stages.goal == "copper-plate" else self.stages.goal
+        if place in WALK_ORES and told in WALK_ORES and not self.random_step:
+            self.ore_walks[0] += 1
+            self.ore_walks[1] += place == told
 
     def _note_level(self):
         """A new best rung (restarts.py). Several at once count as reached in this step."""
@@ -1617,6 +1725,16 @@ class FactorioEnv:
             # Does he follow the goal? Steps he was told to go for an item, and how many of them worked on it
             **{f"goal_steps_{g}": self.goal_steps[g] for g in GOAL_TRACKED + ("other",)},
             **{f"goal_hits_{g}": self.goal_hits[g] for g in GOAL_TRACKED + ("other",)},
+            # Walks (_walk_places): to a cell in view, to each place by name, how many of those failed and the steps he was
+            # on the way. ore_walks_told: his own (not random) walks to an ore while he was told to get one,
+            # ore_walks_right: to that one (by chance 1 in 4)
+            "walks_to_cell": self.walks_to["cell"],
+            **{f"walks_to_{p}": self.walks_to[p] for p in WALK_TRACKED},
+            "walks_to_other": sum(c for p, c in self.walks_to.items() if p not in WALK_TRACKED + ("cell",)),
+            "walks_to_failed": self.walks_to_failed,
+            "walks_to_steps": self.walks_to_steps,
+            "ore_walks_told": self.ore_walks[0],
+            "ore_walks_right": self.ore_walks[1],
             "ticks_per_step_mean": float(ticks.mean()) if ticks.size else None,
             "ticks_per_step_std": float(ticks.std()) if ticks.size else None,
             "ticks_per_step_min": int(ticks.min()) if ticks.size else None,

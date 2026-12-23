@@ -247,7 +247,8 @@ MOVETO, MINE, CRAFT, BUILD, INSERT_INTO, TAKE, CHANGE_RECIPE, WAIT, DECONSTRUCT 
                             "deconstruct"))
 
 # Which Q-heads an action uses: the item head only for actions that take an item, the rotation head only for
-# build, the map head for everything with a target cell (craft and wait have none)
+# build, the map head for everything with a target cell (craft and wait have none). MOVETO is the odd one: it takes an
+# item too if it can go to places by name (Config.WALK_TO_PLACES), and then has no cell to choose (dqn_update.head_usage)
 ITEM_ACTIONS = (CRAFT, BUILD, INSERT_INTO, CHANGE_RECIPE)
 NO_MAP_ACTIONS = (CRAFT, WAIT)
 

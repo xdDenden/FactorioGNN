@@ -22,6 +22,8 @@ def generate_jimbo_thought(action_idx, item_idx, rotation_idx):
     """The human-readable part of the log line (plain strings, no RCON, no GPU)."""
     act_name = ID_TO_ACTION.get(action_idx, f"UNKNOWN_ACTION_{action_idx}")
     item_name = ID_TO_ITEM.get(item_idx, f"ITEM_{item_idx}")
+    if action_idx == MOVETO and item_idx:  # by name, see environment._walk_places
+        return f"Jimbo is off to the nearest {item_name}!"
     return f"Jimbo wants to {act_name} with {item_name} at rotation {rotation_idx}!"
 
 

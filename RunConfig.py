@@ -53,6 +53,15 @@ class Config:
     # a fully random actor picked up 74% of what it had just built (2-actor smoke run, Dec 2026), so the lucky
     # drill -> furnace setups that exploration stumbles into got torn down again. Greedy steps aren't affected
     EXPLORE_DECONSTRUCT_WEIGHT: float = 0.2
+    # MOVETO by name (environment._walk_places): besides a cell in view he can pick "the nearest X", an ore field or one of
+    # his machines, and Factorio's pathfinder brings him there. One decision instead of ~10 in a row that all have to go
+    # the same way and pay nothing: no network of any run learned those well, and the ones of run 20261223_004638_linux
+    # walked back and forth between the ore fields for whole games (docs/next_steps_v2.md). False = only cells, exactly as
+    # until Dec 23 2026: for an ablation, and to play weights from before (tools/play.py --cells-only)
+    WALK_TO_PLACES: bool = True
+    # How many of the RANDOM walks go to such a place, the rest to a random cell in view. Drawn evenly over the names it
+    # would be up to 6 of 7, and every one takes him ~10 steps away from whatever he was building
+    EXPLORE_WALK_TO: float = 0.2
 
     # Sequence replay (R2D2-style): the LSTM is trained through time instead of one step from a stored state
     SEQ_LEN: int = 20  # trained steps per stored sequence
@@ -103,8 +112,9 @@ class Config:
     # Restarts from saved game states, with a reverse curriculum (restarts.py). Late in run 20261221_163551_linux 4% of
     # the episodes ever stood at the copper with a kit and 1% finished stage 2, so the later parts were hardly ever
     # practised. RESTART_SHARE: the training steps that may start from a save instead of from nothing, at most (early
-    # in a run it's far less). 0 = off, every episode from nothing: the setting to compare against
-    RESTART_SHARE: float = 0.5
+    # in a run it's far less). 0 = off, every episode from nothing: the setting to compare against, and the default again
+    # since run 20261223_004638_linux (0.5): the start of the game has to hold before practising the later parts helps
+    RESTART_SHARE: float = 0.0
     RESTART_STEPS: int = 1500  # steps of such an episode. It counts as RESTART_STEPS / MAX_TIMESTEPS of an episode in
     #                            RUN_TOTAL_EPISODES, so a run has the same number of steps with and without restarts
     RESTART_KEEP: int = 3  # saves kept per rung and map, the newest ones

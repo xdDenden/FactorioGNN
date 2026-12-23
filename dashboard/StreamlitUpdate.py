@@ -341,6 +341,9 @@ with st.sidebar:
                                                             "now and then, so it can't get stuck repeating one.")
     play_episodes = pc2.number_input("Episodes", min_value=0, value=0, step=1, disabled=play_running,
                                      help="0 = until Stop Play.")
+    play_old = st.checkbox("Weights from before 23 Dec 2026", disabled=play_running,
+                           help="They never learned to walk to a place by name (WALK_TO_PLACES) and would pick one at "
+                                "random, so with this he only walks to cells in view, as they were trained.")
     play_backend_ok = cfg.SERVER_BACKEND == "process" or is_docker_running()
 
     col_p1, col_p2 = st.columns(2)
@@ -361,6 +364,8 @@ with st.sidebar:
                         "--episodes", str(int(play_episodes))]
                 if play_map != "(all maps in turn)":
                     args += ["--map", play_map]
+                if play_old:
+                    args.append("--cells-only")
                 pid = start_background_process(get_launch_cmd("play", args), PLAY_PID_FILE, STOP_PLAY_FILE)
                 st.toast(f"Started play (PID {pid})!", icon="🎮")
                 st.rerun()
@@ -573,7 +578,7 @@ with main_tabs[1]:
                                               "vanilla, full. '0:empty=1' = always from nothing (the default "
                                               "since the stages), '0:full=1' = always the full kit. See curriculum.py.")
             restart_share = st.number_input("RESTART_SHARE", min_value=0.0, max_value=1.0, step=0.1, format="%.2f",
-                                            value=float(getattr(cfg, "RESTART_SHARE", 0.5)),
+                                            value=float(getattr(cfg, "RESTART_SHARE", 0.0)),
                                             help="Restarts (restarts.py): how much of the training steps may start "
                                                  "from saved game states he reached himself instead of from nothing, at "
                                                  "most. Early in a run it's far less. 0 = off, every episode from "
@@ -581,6 +586,13 @@ with main_tabs[1]:
             restart_steps = st.number_input("RESTART_STEPS", min_value=1, value=int(getattr(cfg, "RESTART_STEPS", 1500)),
                                             step=100, help="Steps of an episode that starts from a saved game state. It "
                                                            "counts as RESTART_STEPS / MAX_TIMESTEPS of an episode.")
+            walk_places = st.checkbox("WALK_TO_PLACES", value=bool(getattr(cfg, "WALK_TO_PLACES", True)),
+                                      help="moveto can also go to the nearest X by name (an ore, his furnace, his drill) "
+                                           "in one decision. Off = only to cells in view, exactly as before 23 Dec 2026.")
+            explore_walk = st.number_input("EXPLORE_WALK_TO", min_value=0.0, max_value=1.0, step=0.05, format="%.2f",
+                                           value=float(getattr(cfg, "EXPLORE_WALK_TO", 0.2)),
+                                           help="How many of the random walks go to such a place, the rest to a random "
+                                                "cell in view.")
             stage_features = st.checkbox("STAGE_FEATURES", value=bool(getattr(cfg, "STAGE_FEATURES", True)),
                                          help="The stage, its progress and the next missing item are part of the "
                                               "observation (stages.py). Off = ablation, the block stays zero.")
@@ -642,6 +654,8 @@ with main_tabs[1]:
             cfg.KIT_SCHEDULE = kit_schedule.strip()
             cfg.RESTART_SHARE = float(restart_share)
             cfg.RESTART_STEPS = int(restart_steps)
+            cfg.WALK_TO_PLACES = bool(walk_places)
+            cfg.EXPLORE_WALK_TO = float(explore_walk)
             cfg.STAGE_FEATURES = bool(stage_features)
             cfg.STAGE_REWARDS = bool(stage_rewards)
             cfg.TARGET_UPDATE = int(target_update)

@@ -42,7 +42,7 @@ from RunConfig import Config
 from checkpoints import load_checkpoint, save_checkpoint, autosave_info, archive_autosaves
 from curriculum import KitScheduler, eval_kit, parse_schedule, schedule_kits
 from dqn_update import sequence_update, UPDATE_STATS
-from mappings import BUILD, DECONSTRUCT, ID_TO_ACTION, cell_to_norm, get_available_items
+from mappings import BUILD, DECONSTRUCT, MOVETO, ID_TO_ACTION, cell_to_norm, get_available_items
 from rcon_bridge.rcon_bridge import KIT_LEVEL
 from replay import SequenceBuilder, SequenceReplay, pack_masks, unpack_into
 from run_metrics import (PodStats, read_run_info, run_progress, run_finished,
@@ -79,13 +79,14 @@ def apply_mask_to_logits(logits, mask):
     return masked_logits
 
 
-def select_action(model, node_feats, H, hidden_state, epsilon, device, masks, deconstruct_weight=1.0):
+def select_action(model, node_feats, H, hidden_state, epsilon, device, masks, deconstruct_weight=1.0, walk_to=0.2):
     """
     Epsilon-greedy with action masking, one head after the other: action -> item (legal for that action) ->
     cell (legal for that action AND item, e.g. where that building fits) -> rotation (fits on that cell).
     The LSTM state always advances, also on random steps, so it keeps tracking the episode.
     deconstruct_weight: how likely a random step picks DECONSTRUCT compared to any other legal action
-    (Config.EXPLORE_DECONSTRUCT_WEIGHT). Greedy steps don't care.
+    (Config.EXPLORE_DECONSTRUCT_WEIGHT). walk_to: how many of the random walks go to a place by name, if there is one, and
+    not to a cell in view (Config.EXPLORE_WALK_TO). Greedy steps don't care about either.
     Returns (action, item, rotation, cell, next hidden state, whether it was a random step).
     """
     act_mask, item_mask, space_mask, *extra = masks
@@ -103,6 +104,8 @@ def select_action(model, node_feats, H, hidden_state, epsilon, device, masks, de
         act = int(random.choices(valid_actions, weights=weights)[0]) if len(valid_actions) > 0 else 0
 
         valid_items = np.nonzero(item_mask[act])[0]
+        if act == MOVETO and len(valid_items) > 1 and valid_items[0] == 0:  # item 0 = a cell in view
+            valid_items = valid_items[1:] if random.random() < walk_to else valid_items[:1]
         item = int(random.choice(valid_items)) if len(valid_items) > 0 else 0
 
         active_space_mask = item_spatial.get((act, item), space_mask[act])
@@ -427,13 +430,15 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
 
         act, item, rot, map_idx, next_hidden, explored = select_action(
             local_policy, node_feats, H, hidden_state, epsilon, device, masks,
-            deconstruct_weight=float(getattr(cfg, "EXPLORE_DECONSTRUCT_WEIGHT", 1.0))
+            deconstruct_weight=float(getattr(cfg, "EXPLORE_DECONSTRUCT_WEIGHT", 1.0)),
+            walk_to=float(getattr(cfg, "EXPLORE_WALK_TO", 0.2))
         )
         if explored:
             random_steps += 1
         else:
             greedy_actions[act] += 1
         x_norm, y_norm = cell_to_norm(map_idx)
+        env.random_step = explored  # telemetry only: which walks were his own choice (environment._note_walk)
 
         # A transient RCON error costs this step (no action stored, see SequenceBuilder.add_state), not the episode
         try:
@@ -1085,6 +1090,11 @@ def run_cluster_learner(cfg, shared_policy_net, gpu_device, resume=None):
         print(f"[Master] Shutdown complete ({hub.running_actors()} actors still reported running).")
 
 
+# Settings a run from before they existed doesn't have in its run_info.json, with the value that is how things were then.
+# Without this, resuming it would finish it with today's defaults, i.e. as another experiment
+SETTINGS_BEFORE = {"WALK_TO_PLACES": False, "RESTART_SHARE": 0.0}
+
+
 def resume_plan(cfg):
     """
     What Resume continues (train_dqn --resume, the dashboard's Resume button), or None if there is nothing to
@@ -1106,6 +1116,8 @@ def resume_plan(cfg):
         print(f"[Resume] The metrics folder of run {run_id} is missing: its settings and episode count are unknown, "
               "so it goes on with the current settings and counts its episodes from 0.")
     settings = (run_info or {}).get("config") or {}
+    if settings:
+        settings = {**SETTINGS_BEFORE, **settings}
     for key, value in settings.items():
         # NUM_ACTORS belongs to the machine in a cluster, but to the run on one machine (NUM_EPISODES each)
         local = key in cluster.LOCAL_FIELDS and not (key == "NUM_ACTORS" and not settings.get("CLUSTER_MODE"))

@@ -20,7 +20,7 @@ import torch.nn as nn
 from torch.nn.utils.rnn import pack_padded_sequence
 
 from FactorioHGNN import hypergraph_adjacency, hypergraph_adjacency_sparse
-from mappings import BUILD, WAIT, ITEM_ACTIONS, NO_MAP_ACTIONS, ACTION_MAP
+from mappings import BUILD, MOVETO, WAIT, ITEM_ACTIONS, NO_MAP_ACTIONS, ACTION_MAP
 from replay import packed_rotations, sparse_values, masks_fixed, masks_cells, masks_rotations
 
 # Which heads each action uses, one row per action id: (uses_item, uses_rot, uses_map), as 0/1 floats
@@ -29,13 +29,22 @@ _HEAD_USAGE = torch.tensor([[float(a in ITEM_ACTIONS), float(a == BUILD), float(
 _head_usage_on = {}  # the same table per device, so it's copied over once and not every update
 
 
-def head_usage(act_idx):
-    """Float masks (uses_item, uses_rot, uses_map) for a tensor of action indices."""
+def head_usage(act_idx, item_idx=None, walk_to=False):
+    """
+    Float masks (uses_item, uses_rot, uses_map) for a tensor of action indices.
+    walk_to (Config.WALK_TO_PLACES): MOVETO always picks an item then, 0 = a cell in view, else the place to go to. By name
+    there is no cell to choose, so the cell head stays out of its value and its loss.
+    """
     table = _head_usage_on.get(act_idx.device)
     if table is None:
         table = _head_usage_on[act_idx.device] = _HEAD_USAGE.to(act_idx.device)
     u = table[act_idx]
-    return u[:, 0], u[:, 1], u[:, 2]
+    uses_item, uses_rot, uses_map = u[:, 0], u[:, 1], u[:, 2]
+    if walk_to:
+        walk = act_idx == MOVETO
+        uses_item = uses_item + walk
+        uses_map = uses_map * ~(walk & (item_idx > 0))
+    return uses_item, uses_rot, uses_map
 
 
 def build_sequence_batch(seqs, cfg, device):
@@ -187,11 +196,11 @@ def unroll(net, batch, burn_in):
 
 
 @torch.no_grad()
-def masked_greedy_value(policy_net, target_net, p_h, t_h, p_grid, t_grid, masks, device):
+def masked_greedy_value(policy_net, target_net, p_h, t_h, p_grid, t_grid, masks, device, walk_to=False):
     """
     Masked double-DQN value of a batch of states: the policy net picks the (legal) action head by head, exactly
     like train_dqn.select_action does when playing, and the target net evaluates that choice.
-    p_grid / t_grid: each net's cell grids of the same states (FactorioHGNN.get_map_q).
+    p_grid / t_grid: each net's cell grids of the same states (FactorioHGNN.get_map_q). walk_to: see head_usage.
     Value = mean over the heads that action uses.
     """
     R = p_h.shape[0]
@@ -233,7 +242,7 @@ def masked_greedy_value(policy_net, target_net, p_h, t_h, p_grid, t_grid, masks,
     t_map, t_feats = target_net.get_map_q(t_h, next_act, next_item, t_grid)
     t_rot = target_net.get_rot_q(t_h, next_act, next_item, t_feats, next_map)
 
-    uses_item, uses_rot, uses_map = head_usage(next_act)
+    uses_item, uses_rot, uses_map = head_usage(next_act, next_item, walk_to)
     q = (t_act[ar, next_act]
          + t_item[ar, next_item] * uses_item
          + t_rot[ar, next_rot] * uses_rot
@@ -261,6 +270,7 @@ def sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weight
 
 def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weights=None):
     B, n, gamma = cfg.BURN_IN, cfg.N_STEP, cfg.GAMMA
+    walk_to = bool(getattr(cfg, "WALK_TO_PLACES", False))
     batch = build_sequence_batch(seqs, cfg, device)
 
     h_online, grid_online = unroll(policy_net, batch, B)  # with gradient on the trained window
@@ -297,7 +307,7 @@ def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weigh
     with torch.no_grad():
         boot_value = masked_greedy_value(policy_net, target_net,
                                          h_online[ri, bp].detach(), h_target[ri, bp],
-                                         grid_online[ri, bp].detach(), grid_target[ri, bp], boot_masks, device)
+                                         grid_online[ri, bp].detach(), grid_target[ri, bp], boot_masks, device, walk_to)
         target_vals = ret_t + disc_t * boot_value
 
     actions_t = torch.cat(actions).to(device)
@@ -310,7 +320,7 @@ def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weigh
     q_map, cell_feats = policy_net.get_map_q(h, act_idx, item_idx, grid_online[ri, rp])
     q_rot = policy_net.get_rot_q(h, act_idx, item_idx, cell_feats, map_idx)
 
-    uses_item, uses_rot, uses_map = head_usage(act_idx)
+    uses_item, uses_rot, uses_map = head_usage(act_idx, item_idx, walk_to)
     sel_act = q_act[ar, act_idx]
     sel_item = q_item[ar, item_idx]
     sel_rot = q_rot[ar, rot_idx]
@@ -329,7 +339,14 @@ def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weigh
         return nn.functional.smooth_l1_loss(q, target_vals, reduction='none')
 
     loss_act = (huber(sel_act) * w).mean()
-    loss_item = masked_mean(huber(sel_item), uses_item)
+    if walk_to:
+        # Every walk picks an item too then (0 = a cell in view), and walking is about a third of all steps. In one mean
+        # with the others, a craft, build or insert would count only a third of what it did before, so the walks get a
+        # mean of their own next to it
+        walk = (act_idx == MOVETO).float()
+        loss_item = masked_mean(huber(sel_item), uses_item - walk) + masked_mean(huber(sel_item), walk)
+    else:
+        loss_item = masked_mean(huber(sel_item), uses_item)
     loss_rot = masked_mean(huber(sel_rot), uses_rot)
     loss_map = masked_mean(huber(sel_map), uses_map)
     loss = loss_act + loss_item + loss_rot + loss_map
@@ -360,7 +377,8 @@ def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weigh
 
 
 # What sequence_update reports per update besides the loss (in this order), averaged per learner.csv row:
-# the four heads' losses, the gradient norm before clipping (1.0 = clipped), the mean Q of the actions taken, of
+# the four heads' losses (loss_item since Dec 23 2026: the mean of crafts, builds and inserts + the mean of the walks),
+# the gradient norm before clipping (1.0 = clipped), the mean Q of the actions taken, of
 # their n-step targets and of the bootstrap value, and the mean / 95th percentile |TD error|. A Q that keeps
 # climbing while the return doesn't is overestimation; a grad norm that is always clipped is a learning rate
 # that's too high; a p95 far above the mean is what prioritized replay chases.
