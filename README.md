@@ -130,10 +130,17 @@ real server (~1 min).
   exploration floor (Ape-X), so some keep exploring while others mostly exploit. Greedy evaluation episodes
   run on held out maps: on one machine actor 0 plays one every `EVAL_EVERY_EPISODES`; in the cluster
   `EVAL_ACTORS` actors play nothing else, and every `EVAL_SWEEP_EVERY` episodes of the run every actor plays one.
-  Half of them (`EVAL_FIXED_SHARE`) keep **one version of the network** for the whole episode, in a sweep the one
-  the learner saves to `sweep_weights/<run id>/sweep_<n>_v<version>.pth` at that moment, so every file has its own
-  score (*Saved network* in the dashboard). The others pull the newest weights as they come, as every eval did until
-  Dec 21 2026: ~14 versions in one 4000-step eval, which shows the training, not a network you can save and play.
+  They come in three kinds, a third each (`EVAL_AVERAGED_SHARE`, `EVAL_FIXED_SHARE`, column `eval_weights`):
+  - *Saved network*: **one version of the network** for the whole episode, in a sweep the one the learner saves to
+    `sweep_weights/<run id>/sweep_<n>_v<version>.pth` at that moment, so every file has its own score.
+  - *Averaged network*: the same with the **averaged network** (next point), saved as `..._average.pth`.
+  - *Greedy eval*: pulls the newest weights as they come, as every eval did until Dec 21 2026: ~14 versions in one
+    4000-step eval, which shows the training, not a network you can save and play.
+- The **averaged network** (`weight_average.py`, from Dec 24 2026) is a second copy that follows the trained one slowly, a
+  mean over about the last tenth of the training (`AVERAGE_WEIGHTS`, 0 = off). A single saved network can be stuck in a
+  habit: one of run 20261223_190131 finished stage 2 in 61% of its games, the newest weights at that time in 96%.
+  Averaging takes such habits out. It never touches the training, a run learns exactly the same with and without it. It
+  is what `jimbo_dqn_weights.pth` holds. `python tools/test_average.py` checks it without a game.
 - Episodes are cut into overlapping **sequences** (burn-in + `SEQ_LEN` trained steps + `N_STEP` look-ahead) and
   sent to the learner as compact sparse tensors.
 - The **learner** (GPU if there is one: CUDA or Apple MPS) samples sequences, replays the LSTM through time and
@@ -281,6 +288,7 @@ copied to another machine as a whole.
 | `train_dqn.py` | Entry point for training: the actor loop, the learner loop, start-up |
 | `stages.py` | The three stages: what finishes each, progress, and the planner for the next missing item |
 | `restarts.py` | Restarts from saved game states: the ladder, the pool of saves, which rung to practise |
+| `weight_average.py` | The averaged network: what gets saved and plays a third of the greedy evals |
 | `curriculum.py` | Starting kit schedule (`KIT_SCHEDULE`) for training episodes, kit rotation for evals (shelved) |
 | `replay.py` | What a replay sequence looks like: sparse packing, `SequenceBuilder`, `SequenceReplay` |
 | `dqn_update.py` | One learner step: batching, LSTM unroll, masked n-step double DQN |
@@ -308,6 +316,7 @@ copied to another machine as a whole.
 | `tools/goal_probe.py` | Does he follow the goal? Greedy episodes with a weights file, goal adherence, goal-swap test |
 | `tools/test_stages.py` | Checks the stages (`stages.py`) on a made-up episode, without Factorio |
 | `tools/test_restarts.py` | Checks the restarts (`restarts.py`), with `--live` on a real server |
+| `tools/test_average.py` | Checks the averaged network (`weight_average.py`) and who plays with which weights, without Factorio |
 | `tools/test_walk.py` | Checks walking to a place by name (`WALK_TO_PLACES`), with `--live` on a real server |
 | `tools/play.py` | Watch trained weights play on their own server (the dashboard's Play section) |
 | `tools/graph_export.py` | Exports a running server's factory as a yEd graph (GraphML with icons) |
@@ -447,9 +456,9 @@ Good signs: `Server is ONLINE and responding`, then `Episode N done` lines.
 | `autosave_u<updates>_<time>.pth` | rolling small checkpoints (`NUM_AUTOSAVES`) |
 | `autosave_run.json` | which run the autosave belongs to (what Resume continues) |
 | `old_runs/<run_id>/` | the autosave of an earlier run, moved there by Start Train |
-| `sweep_weights/<run_id>/` | the network at every eval sweep (~4 MB each), with its own score in `eval_actor_*.csv` |
+| `sweep_weights/<run_id>/` | the network and its average at every eval sweep (~4 MB each), with their own scores in `eval_actor_*.csv` |
 | `restart_saves/<run_id>/` | the saved game states that restarts begin from, and how the episodes from each rung ended (`outcomes_*.csv`) |
-| `jimbo_dqn_weights.pth` (+ rolling copies) | policy weights only |
+| `jimbo_dqn_weights.pth` (+ rolling copies) | weights only, to play with: the averaged network (the trained one with `AVERAGE_WEIGHTS` 0) |
 
 ### 8. Watching Jimbo play
 
@@ -697,7 +706,8 @@ The ones you'll touch most:
 | `MAX_REPLAY_RATIO` | max trained steps per new actor step (0 = no cap) |
 | `EVAL_EVERY_EPISODES`, `EVAL_HOLDOUT_MAPS` | greedy evaluation cadence and held-out maps |
 | `EVAL_ACTORS`, `EVAL_SWEEP_EVERY` | cluster: eval-only actors, and every how many run episodes all actors play one greedy episode |
-| `EVAL_FIXED_SHARE` | share of the greedy evals played by one fixed version of the network (default 0.5) |
+| `AVERAGE_WEIGHTS`, `EVAL_AVERAGED_SHARE` | the averaged network: over how much of the training (default 0.1, 0 = off), and its share of the greedy evals (0.34) |
+| `EVAL_FIXED_SHARE` | share of the other greedy evals played by one fixed version of the network (default 0.5) |
 | `EVAL_EPSILON` | random actions in greedy evals (default 0.01, so one WAIT loop can't eat a whole eval episode) |
 | `KIT_SCHEDULE` | starting kit mix over the run's progress, e.g. `0:full=1` = always the full kit (see *Starting kits*) |
 | `WALK_TO_PLACES`, `EXPLORE_WALK_TO` | `moveto` can go to the nearest X by name (off = only cells in view), and how many of the random walks do that |

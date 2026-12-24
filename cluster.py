@@ -61,7 +61,7 @@ LOCAL_FIELDS = {
 # Top-level files that aren't part of training: may differ between learner and worker
 # (dashboard/ and tools/ aren't hashed at all, only the repo's top level is)
 NOT_TRAINING_CODE = {"launcher.py", "worker.py"}
-WORKER_API = ["hello", "join_actor", "heartbeat", "put_chunk", "get_weights", "get_sweep_weights",
+WORKER_API = ["hello", "join_actor", "heartbeat", "put_chunk", "get_weights", "get_average", "get_sweep_weights",
               "start_episode", "episode_aborted", "put_start", "get_start", "start_failed",
               "eval_status", "report_episode", "report_state", "actor_done", "bye"]
 
@@ -189,7 +189,7 @@ class Hub:
         self.budget = int(getattr(cfg, "RUN_TOTAL_EPISODES", 0) or 0)
         self.chunks = queue.Queue(maxsize=CHUNK_QUEUE_MAX)
         self.lock = threading.Lock()
-        self.weights = (0, None)
+        self.weights = (0, None, None)  # (version, newest network, averaged network at that time or None)
         self.ready = threading.Event()  # set once the learner has published its first weights
         self.stop = False
         # Training episodes handed out (minus aborted ones) and finished. Not whole numbers: a restart is shorter
@@ -199,7 +199,8 @@ class Hub:
         self.pool = restarts.pool_for(cfg, run_id)  # the run's saved game states, None = restarts are off
         self.next_actor = 0
         self.resume_steps = 0     # a resumed run: where the first actors continue the epsilon decay (resume())
-        self.sweep_weights = (0, 0, None)  # (eval sweep, weights version, blob): what its fixed evals play
+        # (eval sweep, weights version, blob, averaged blob): what the evals of the sweep with one network play
+        self.sweep_weights = (0, 0, None, None)
         self.workers = {}         # worker_id -> {"host", "actors", "joined", "last_seen", "slots": {actor_id}}
         self.actors = {}          # actor_id -> {"worker", "steps", "running", "eval_role"}
         self.n_eval_actors = int(getattr(cfg, "EVAL_ACTORS", 0) or 0)
@@ -218,11 +219,12 @@ class Hub:
             self.started = self.episodes_done = float(episodes)
             self.next_actor = max(self.next_actor, int(next_actor))
             self.resume_steps = int(actor_steps)
-            self.sweep_weights = (self._sweep(), 0, None)  # the sweeps so far had their snapshot
+            self.sweep_weights = (self._sweep(), 0, None, None)  # the sweeps so far had their snapshot
 
-    def set_weights(self, blob):
+    def set_weights(self, blob, average=None):
+        """average: the averaged network of the same moment (weight_average.py), None = there is none."""
         with self.lock:
-            self.weights = (self.weights[0] + 1, blob)
+            self.weights = (self.weights[0] + 1, blob, average)
         self.ready.set()
 
     def request_stop(self):
@@ -325,8 +327,13 @@ class Hub:
                     return False
 
     def get_weights(self, have_version):
-        version, blob = self.weights
+        version, blob, _ = self.weights
         return (version, blob) if version > have_version else (version, None)
+
+    def get_average(self):
+        """(weights version, blob) of the averaged network right now; blob None when averaging is off."""
+        version, _, average = self.weights
+        return version, average
 
     def start_episode(self, actor_id):
         """
@@ -341,34 +348,38 @@ class Hub:
                 return None
             self.started += cost
             sweep = self._sweep()
-            version, blob = self.weights
+            version, blob, average = self.weights
             due = sweep > self.sweep_weights[0] and blob is not None
-            if due:  # this episode makes an eval sweep due: freeze the network for its fixed evals
-                self.sweep_weights = (sweep, version, blob)
+            if due:  # this episode makes an eval sweep due: freeze both networks for its evals
+                self.sweep_weights = (sweep, version, blob, average)
         if due:
             self._save_sweep_weights(sweep, version, blob)
+            if average is not None:
+                self._save_sweep_weights(sweep, version, average, "_average")
         return {"start": start, "cost": cost}
 
-    def _save_sweep_weights(self, sweep, version, blob):
+    def _save_sweep_weights(self, sweep, version, blob, tag=""):
         """
-        sweep_weights/<run id>/sweep_<n>_v<version>.pth: exactly the network half of the sweep's evals play
-        (eval_fixed = 1, eval_sweep = n in eval_actor_*.csv), so every file has its own score. ~4 MB each. In a folder
-        of its own, not next to the autosaves: deleting or archiving those doesn't take the run's history along.
+        sweep_weights/<run id>/sweep_<n>_v<version>.pth: exactly the network a third of the sweep's evals play
+        (eval_weights = fixed, eval_sweep = n in eval_actor_*.csv), and ..._average.pth the averaged one of the same moment
+        (eval_weights = average), so every file has its own score. ~4 MB each. In a folder of its own, not next to the
+        autosaves: deleting or archiving those doesn't take the run's history along.
         """
         folder = os.path.join("sweep_weights", self.run_id)
-        path = os.path.join(folder, f"sweep_{sweep:02d}_v{version}.pth")
+        path = os.path.join(folder, f"sweep_{sweep:02d}_v{version}{tag}.pth")
         try:
             os.makedirs(folder, exist_ok=True)
             with open(path + ".tmp", "wb") as f:
                 f.write(blob)  # weights_to_bytes is a torch.save of the state dict, i.e. already a weights file
             os.replace(path + ".tmp", path)
-            print(f"[Hub] Eval sweep {sweep}: weights version {version} saved to {path}")
+            print(f"[Hub] Eval sweep {sweep}: weights version {version}{tag.replace('_', ', ')} saved to {path}")
         except OSError as e:
             print(f"[Hub] WARNING: could not save the weights of eval sweep {sweep}: {e}")
 
-    def get_sweep_weights(self):
+    def get_sweep_weights(self, average=False):
         """(sweep, weights version, blob) of the newest eval sweep; blob None before the first one."""
-        return self.sweep_weights
+        sweep, version, blob, averaged = self.sweep_weights
+        return sweep, version, averaged if average else blob
 
     def episode_aborted(self, actor_id, cost=1.0):
         """A training episode that could not be played (map/server failure): give it back to the budget."""
@@ -477,7 +488,8 @@ class RemoteLink:
     def __init__(self, address, key, worker_id, default_port=5555):
         self.address, self.key, self.worker_id, self.default_port = address, key, worker_id, default_port
         self._hub = None
-        self.version = 0
+        self.version = 0  # weights version the actor's network has (eval rows)
+        self.newest = 0   # ... of the newest weights it has loaded, 0 = the averaged network is in there instead
         self.eval_role = ""
 
     def __getstate__(self):
@@ -506,22 +518,34 @@ class RemoteLink:
 
     def sync(self, model):
         """Loads the learner's newest weights into `model` (only downloads when there are new ones)."""
-        version, blob = self.hub.get_weights(self.version)
+        version, blob = self.hub.get_weights(self.newest)
         if blob is not None:
             model.load_state_dict(weights_from_bytes(blob))
-            self.version = version
+            self.newest = version
+        self.version = self.newest
 
-    def sync_sweep(self, model):
+    def sync_sweep(self, model, average=False):
         """
-        Loads the newest eval sweep's snapshot (Hub.sweep_weights), or the newest weights if there is none yet.
-        self.version goes back to the snapshot's, so the next sync() brings the newest weights again.
+        Loads the newest eval sweep's snapshot (Hub.sweep_weights), or what is there right now if there is none yet.
+        average=True: the averaged network of that moment. The next sync() brings the newest weights again.
         """
-        _, version, blob = self.hub.get_sweep_weights()
+        _, version, blob = self.hub.get_sweep_weights(average)
         if blob is None:
-            self.sync(model)
-            return
+            return self.sync_average(model) if average else self.sync(model)
+        self._load_other(model, version, blob, average)
+
+    def sync_average(self, model):
+        """Loads the averaged network as it is right now (the newest weights if averaging is off)."""
+        version, blob = self.hub.get_average()
+        if blob is None:
+            return self.sync(model)
+        self._load_other(model, version, blob, average=True)
+
+    def _load_other(self, model, version, blob, average):
         model.load_state_dict(weights_from_bytes(blob))
-        self.version = version
+        # The average has the version number of the newest weights of its time, but isn't them. With newest = version the next
+        # sync() would find nothing new, and the actor would play its next TRAINING game with the average
+        self.version, self.newest = version, 0 if average else version
 
     def start_episode(self, actor_id):
         return self.hub.start_episode(actor_id)

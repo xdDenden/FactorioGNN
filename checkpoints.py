@@ -5,7 +5,8 @@ Autosaves of the learner: what is written, how it's kept from filling the disk, 
     autosave_buffer/part_*.pth       ... and its REPLAY BUFFER, in parts of BUFFER_PART_SEQS sequences
     autosave_buffer/priorities.pth   ... and the buffer's replay priorities, oldest sequence first
     autosave_u<updates>_<time>.pth   networks + optimizer, rolling (NUM_AUTOSAVES), ~20 MB each
-    jimbo_dqn_weights[_u...].pth     policy weights only, rolling (NUM_WEIGHTAUTOSAVE)
+    jimbo_dqn_weights[_u...].pth     weights only, to play with: the averaged network (weight_average.py), or the policy if
+                                     averaging is off. Rolling (NUM_WEIGHTAUTOSAVE)
     autosave_run.json                which run the autosave belongs to (run id, updates, when), small enough for the
                                      dashboard to read on every refresh
 
@@ -131,7 +132,7 @@ def _load_buffer(base_path):
             out.extend(torch.load(part, weights_only=False))
         prio_path = os.path.join(folder, "priorities.pth")
         prios = torch.load(prio_path).tolist() if os.path.exists(prio_path) else None
-    except (OSError, ValueError, RuntimeError, EOFError) as e:
+    except Exception as e:  # damaged files raise all sorts of things (KeyError, UnpicklingError), the networks are fine
         if os.path.exists(folder):
             print(f"Replay buffer in {folder} unreadable ({e}), starting with an empty buffer.")
         return None
@@ -148,8 +149,10 @@ def _free_gb(path):
         return float("inf")
 
 
-def save_checkpoint(base_path, policy_net, target_net, optimizer, memory, total_steps_ingested, updates_done, cfg):
+def save_checkpoint(base_path, policy_net, target_net, optimizer, memory, total_steps_ingested, updates_done, cfg,
+                    average=None):
     """
+    average: the run's weight_average.WeightAverage or None. It goes into the autosave and is what the weights files hold.
     Writes all three kinds of file (see the module docstring). The buffer is the big part, so it only goes into
     autosave.pth (in parts, see the module docstring): keeping it in every rolling copy too multiplied the disk use.
     Before the buffer is written, the free disk space is checked; if it's short, the buffer is skipped with a
@@ -165,6 +168,7 @@ def save_checkpoint(base_path, policy_net, target_net, optimizer, memory, total_
         'total_steps_ingested': total_steps_ingested,
         'updates_done': updates_done,
         'run_id': run_id,
+        **({'average': average.state_dict()} if average is not None else {}),
     }
 
     # 1. Rolling small checkpoints (no buffer)
@@ -199,7 +203,8 @@ def save_checkpoint(base_path, policy_net, target_net, optimizer, memory, total_
     rolling_weights_path = f"{w_stem}_u{updates_done}_{timestamp}{w_ext}"
     print(f"[Autosave] Saving rolling weights to {rolling_weights_path}...")
     try:
-        cpu_weights = {k: v.cpu() for k, v in policy_net.state_dict().items()}
+        to_play = average.net if average is not None else policy_net
+        cpu_weights = {k: v.cpu() for k, v in to_play.state_dict().items()}
         _atomic_torch_save(cpu_weights, rolling_weights_path)
         _atomic_torch_save(cpu_weights, weights_base)
         _prune_old_files(f"{w_stem}_u*{w_ext}", getattr(cfg, 'NUM_WEIGHTAUTOSAVE', 2))
@@ -279,9 +284,10 @@ def archive_autosaves(base_path, weights_path, archive_root="old_runs"):
     return dest
 
 
-def load_checkpoint(base_path, policy_net, target_net, optimizer, memory):
+def load_checkpoint(base_path, policy_net, target_net, optimizer, memory, average=None):
     """
     Loads the newest valid checkpoint. Returns (total_steps_ingested, updates_done), (0, 0) for a fresh start.
+    average: a weight_average.WeightAverage to fill as well, None = averaging is off.
     autosave.pth wins unless a rolling checkpoint is newer (e.g. the buffer save was skipped or failed).
     The replay buffer is the last complete autosave_buffer/ either way: it doesn't have to match the networks'
     exact version (replay is off-policy anyway), and an older buffer beats an empty one.
@@ -304,6 +310,8 @@ def load_checkpoint(base_path, policy_net, target_net, optimizer, memory):
             policy_net.load_state_dict(checkpoint['policy_net'])
             target_net.load_state_dict(checkpoint['target_net'])
             optimizer.load_state_dict(checkpoint['optimizer'])
+            if average is not None:
+                average.load_state_dict(checkpoint.get('average'), policy_net, checkpoint.get('updates_done', 0))
             # Only sequences in the current format survive; older layouts (and the even older single-transition
             # buffers) would crash or silently confuse the learner, see replay.SEQ_FORMAT_VERSION
             # The buffer: inside the file (autosave.pth before Dec 14 2026) or the last complete one in parts

@@ -104,6 +104,7 @@ LABELS = {
     "learner_priority_p99": ("Replay priority (p99)", ".3f"),
     "learner_sample_age_min": ("Age of a trained-on sequence (min)", ".1f"),
     "learner_buffer_span_min": ("How far back the buffer reaches (min)", ".1f"),
+    "learner_average_distance": ("Newest network vs the averaged one", ".1%"),  # weight_average.py, from 24 Dec 2026
     # stages (stages.py, from 18 Dec 2026)
     "stages_done": ("Stages finished (0-3)", ".2f"),
     **{f"stage{k}_done": (f"Episodes that finish stage {k} ({n})", ".0%")
@@ -174,6 +175,9 @@ PRESETS = {
     # Reverse curriculum (from 23 Dec 2026): how far he gets from nothing, and how often he gets further from each rung
     "Restarts": ["reached_first_metal", "reached_second_ore", "reached_stage2", "best_level"]
                 + [f"further_from_{r}" for r in RUNGS if r != "stage3"] + ["buffer_share_restarts"],
+    # One saved network against the averaged one and the newest weights, greedy evals (weight_average.py, 24 Dec 2026)
+    "Averaging": ["stage1_done", "stage2_done", "episode_reward", "stage3_progress", "stage2_done_step", "actions_wait",
+                  "reward_idle_wait", "learner_average_distance"],
     "Learning": ["learner_loss", "learner_loss_act", "learner_loss_item", "learner_loss_map", "learner_loss_rot",
                  "learner_grad_norm", "learner_grad_clipped_share", "learner_q_taken", "learner_td_abs_p95",
                  "learner_priority_p99", "learner_sample_age_min", "learner_buffer_span_min"],
@@ -226,6 +230,8 @@ HELP = {"reward_core": "Failures, crafting, milestones and production only, so r
                            "went to that one. 25% would be chance. From 23 Dec 2026.",
         "walks_to_steps": "Steps per episode he was on his way to a place he had picked by name. In greedy evals more than "
                           "~1500 of 5000 means he's running in circles. From 23 Dec 2026.",
+        "learner_average_distance": "How far the trained network is from its running average, relative to its size. From "
+                                    "24 Dec 2026.",
         "goal_rate": "Of the steps he was told to go for an item, how many crafted, built, inserted, mined or took "
                      "it. Walking there doesn't count, so 100% isn't possible. From 21 Dec 2026.",
         "reward_stage_bonus": "Once per finished stage: 4 / 8 / 8. From 18 Dec 2026."}
@@ -238,7 +244,7 @@ LEARNER_COLUMNS = {"utd_ratio": "utd_ratio", "update_ms": "learner_update_ms", "
                    "buffer_seq_reward": "replay_buffer_reward", "is_weight_mean": "replay_is_weight",
                    **{c: f"learner_{c}" for c in ("loss_act", "loss_item", "loss_map", "loss_rot", "grad_norm",
                                                   "grad_clipped_share", "q_taken", "td_abs_p95", "priority_p99",
-                                                  "sample_age_min", "buffer_span_min")},
+                                                  "sample_age_min", "buffer_span_min", "average_distance")},
                    "loss_mean": "learner_loss",
                    # kit curriculum (Dec 2026): each kit's share of the buffer and of what the learner trained on
                    **{f"{w}_{k}": f"{w}_{k}" for w in ("sampled_share", "buffer_share", "priority_mean")
@@ -252,10 +258,13 @@ NOT_METRICS = {"actor_id", "episode", "total_actor_steps", "global_steps", "run_
 # (then with poles, splitters and assemblers)
 KITS = ["empty", "stone", "materials", "vanilla", "full"]
 # Which episodes a curve shows (column "source")
-SOURCES = {"train": "Training", "restart": "Restarts", "eval": "Greedy eval", "eval_fixed": "Saved network"}
+SOURCES = {"train": "Training", "restart": "Restarts", "eval": "Greedy eval", "eval_fixed": "Saved network",
+           "eval_average": "Averaged network"}
+EVAL_SOURCES = {"newest": "eval", "fixed": "eval_fixed", "average": "eval_average"}  # column eval_weights -> source
 TRAINING = ("train", "restart")  # both count into the run's steps and episodes
 # What a preset switches on because it can't be read without it (walks: training has random walks to every ore in it)
-SHOWN_WITH = {"Restarts": ("restart",), "Walking": ("eval", "eval_fixed")}
+SHOWN_WITH = {"Restarts": ("restart",), "Walking": ("eval", "eval_fixed", "eval_average"),
+              "Averaging": ("eval", "eval_fixed", "eval_average")}
 X_AXES = {"Training steps (all actors)": "global_steps", "Time": "timestamp", "Episodes finished": "episode_no"}
 
 
@@ -298,7 +307,7 @@ def _read_csv(path, mtime, size):
         return pd.DataFrame()
     df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", format="ISO8601")
     for c in df.columns.difference(["timestamp", "run_id", "experiment", "map", "top_failure_reasons", "kit",
-                                    "eval_kind", "start_rung", "best_rung", "start_save"]):
+                                    "eval_kind", "eval_weights", "start_rung", "best_rung", "start_save"]):
         df[c] = pd.to_numeric(df[c], errors="coerce")
     return df.dropna(subset=["timestamp", "actor_id", "steps"])
 
@@ -437,7 +446,9 @@ def _load_folder(folder, metrics_dir, signature):
             source = "train" if name.startswith("episodes") else "eval"
             if source == "train" and "start_save" in d:  # began at a saved game state (from 23 Dec 2026)
                 source = ["restart" if isinstance(v, str) and v else "train" for v in d["start_save"]]
-            if source == "eval" and "eval_fixed" in d:  # one network all episode (from 21 Dec 2026), its own curve
+            if source == "eval" and "eval_weights" in d:  # what played it (from 24 Dec 2026), a curve each
+                source = [EVAL_SOURCES.get(v, "eval") for v in d["eval_weights"]]
+            elif source == "eval" and "eval_fixed" in d:  # one network all episode (from 21 Dec 2026), its own curve
                 source = ["eval_fixed" if v == 1 else "eval" for v in d["eval_fixed"]]
             frames.append(d.assign(source=source))
     if not frames:
@@ -568,6 +579,27 @@ def rolling(g, col, x, window):
     return out
 
 
+def eval_curve(g, col, x, window):
+    """
+    Greedy evals as {x, mean, n games}: one point per eval sweep, all its games together (single games jump between 0 and
+    100% in a yes/no metric). The few evals between the sweeps are left out then. A run without sweeps gets a rolling mean.
+    """
+    g = g[g[x].notna()]
+    if "eval_sweep" not in g or g["eval_sweep"].isna().all():
+        r = rolling(g, col, x, window)
+        return r.assign(n=range(1, len(r) + 1)).assign(n=lambda d: d["n"].clip(upper=window))
+    g = g[g["eval_sweep"].notna()]
+    sweep, weight = g["eval_sweep"], POOLED.get(col)
+    if weight in g and g[weight].notna().any():  # as in rolling_mean: all failures / all attempts
+        attempts = g[weight].fillna(0)
+        total = attempts.groupby(sweep).sum()
+        mean = (g[col].fillna(0) * attempts).groupby(sweep).sum() / total.where(total > 0)
+    else:
+        mean = g[col].groupby(sweep).mean()
+    return pd.DataFrame({"x": g[x].groupby(sweep).mean(), "mean": mean,
+                         "n": g[col].groupby(sweep).count()}).dropna(subset=["mean"])
+
+
 def failure_table(g, last_n):
     """Summed failure reasons of the last N episodes. Each CSV row only lists that episode's top 5."""
     counts = {}
@@ -598,7 +630,7 @@ def trend_panels(df, runs, names, metrics, x, window, band, points, mode):
     """
     One panel per metric (each with its own scale, shared x zoom). Colour = run, dash-dotted = restarts from saved
     game states, dotted with diamonds = greedy eval on the newest weights, dashed with squares = greedy eval of one
-    saved network.
+    saved network, solid with circles = of the averaged network. Evals have one point per sweep (eval_curve).
     """
     cols = 1 if len(metrics) == 1 else 2 if len(metrics) <= 6 else 3
     rows = -(-len(metrics) // cols)
@@ -619,12 +651,18 @@ def trend_panels(df, runs, names, metrics, x, window, band, points, mode):
                 show = name not in seen
                 seen.add(name)
                 if source not in TRAINING:
-                    s = g[[x, m]].dropna()
-                    dash, symbol = ("dash", "square") if source == "eval_fixed" else ("dot", "diamond")
-                    fig.add_trace(go.Scatter(x=s[x], y=s[m], name=name, legendgroup=name, showlegend=show,
+                    s = eval_curve(g, m, x, window)
+                    dash, symbol = {"eval_fixed": ("dash", "square"), "eval_average": ("solid", "circle")}.get(
+                        source, ("dot", "diamond"))
+                    if points:
+                        fig.add_trace(go.Scattergl(x=g[x], y=g[m], mode="markers", legendgroup=name,
+                                                   marker=dict(size=4, color=_rgba(color, 0.35)), showlegend=False,
+                                                   hoverinfo="skip"), **pos)
+                    fig.add_trace(go.Scatter(x=s["x"], y=s["mean"], name=name, legendgroup=name, showlegend=show,
                                              mode="lines+markers", line=dict(color=color, width=2, dash=dash),
                                              marker=dict(size=9, symbol=symbol, line=dict(width=2, color=SURFACE[mode])),
-                                             hovertemplate=f"%{{y:{fmt}}}"), **pos)
+                                             customdata=s["n"], hovertemplate=f"%{{y:{fmt}}} (%{{customdata}} games)"),
+                                  **pos)
                     continue
                 r = rolling(g, m, x, window)
                 # The band is per episode, so it doesn't fit around a rate pooled over attempts
@@ -758,7 +796,9 @@ def render_metrics(metrics_dir=METRICS_DIR):
                                 "a saved game state, so further up (from 23 Dec 2026). Greedy eval: plays the learner's newest weights as they change, ~14 versions per "
                                 "episode (all evals before 21 Dec 2026). Saved network: one version plays the whole "
                                 "episode, in a sweep the file in sweep_weights/. That's how good a network is that "
-                                "you save and play.")
+                                "you save and play. Averaged network: the same with the running average over about the "
+                                "last tenth of the training, what jimbo_dqn_weights.pth holds (from 24 Dec 2026). "
+                                "Evals show one point per sweep, hover to see how many games are in it.")
         eps = m2.slider("Epsilon of the episode", 0.0, 1.0, (0.0, 1.0), 0.01, key="mv_eps",
                         help="Each actor explores differently. Lower the top end to see only the actors that mostly exploit.")
         maps = m3.multiselect("Maps", map_options, placeholder="All maps", key="mv_maps")

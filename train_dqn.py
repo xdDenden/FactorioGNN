@@ -49,6 +49,7 @@ from run_metrics import (PodStats, read_run_info, run_progress, run_finished,
                          append_episode_metrics, append_learner_metrics, container_cpu_limit,
                          run_metrics_dir, shareable_settings, write_actor_state, write_dashboard_state,
                          write_run_info)
+from weight_average import WeightAverage
 
 # Some ops aren't implemented on Apple's MPS backend yet. Instead of crashing, PyTorch then quietly runs that op
 # on the CPU. Slower for that one op, but nobody has to hunt down every missing kernel :3
@@ -165,11 +166,29 @@ def dump_actor_state(link, actor_id, current_map, epsilon, step, episode_reward,
 
 def plays_fixed(turn, share):
     """
-    Is an actor's eval number `turn` one with fixed weights? Spreads `share` of them evenly over the turns: 0.5 = every
-    other one, 0 = never, 1 = always. turn = actor id + eval number, so in a sweep half of the actors play fixed.
+    Spreads `share` of the turns evenly: 0.5 = every other one, 0 = never, 1 = always. turn = actor id + eval number, so in
+    an eval sweep that share of the actors gets it (eval_weights).
     """
     share = min(1.0, max(0.0, float(share)))
     return int((turn + 1) * share) > int(turn * share)
+
+
+def eval_weights(turn, cfg):
+    """
+    Which weights play an actor's eval number `turn` (see plays_fixed), column eval_weights:
+      "average"  the averaged network, one version all game (weight_average.py, Config.EVAL_AVERAGED_SHARE of the evals)
+      "fixed"    one version of the trained network all game (EVAL_FIXED_SHARE of the others)
+      "newest"   the learner's newest weights, pulled every SYNC_INTERVAL steps
+    With the defaults they take turns, so a third of each eval sweep plays each of them. Averaging off: exactly the split
+    from before.
+    """
+    average = 0.0
+    if float(getattr(cfg, "AVERAGE_WEIGHTS", 0) or 0) > 0:
+        average = min(1.0, max(0.0, float(getattr(cfg, "EVAL_AVERAGED_SHARE", 0) or 0)))
+    if plays_fixed(turn, average):
+        return "average"
+    others = turn - int(turn * average)  # evals before this one that the average didn't play
+    return "fixed" if plays_fixed(others, getattr(cfg, "EVAL_FIXED_SHARE", 0.5)) else "newest"
 
 
 class LocalLink:
@@ -179,9 +198,13 @@ class LocalLink:
     but goes over the network (CLUSTER_MODE: learner and actors in different pods).
     """
 
-    def __init__(self, exp_queue, shared_policy, pool=None):
-        """pool: the run's restarts.RestartPool (every actor gets a copy, they share its folder), None = no restarts."""
+    def __init__(self, exp_queue, shared_policy, pool=None, shared_average=None):
+        """
+        pool: the run's restarts.RestartPool (every actor gets a copy, they share its folder), None = no restarts.
+        shared_average: the averaged network in shared memory (weight_average.py), None = averaging is off.
+        """
         self.exp_queue, self.shared_policy, self.pool = exp_queue, shared_policy, pool
+        self.shared_average = shared_average
 
     def eval_role_of(self, actor_id):
         return "interleaved" if actor_id == 0 else ""  # actor 0 plays the greedy evaluation episodes
@@ -194,6 +217,9 @@ class LocalLink:
 
     def sync(self, model):
         model.load_state_dict(self.shared_policy.state_dict())
+
+    def sync_average(self, model):
+        model.load_state_dict((self.shared_average or self.shared_policy).state_dict())
 
     def start_episode(self, actor_id):
         """Where the next training episode starts, see cluster.Hub.start_episode (each actor counts its NUM_EPISODES)."""
@@ -327,14 +353,15 @@ def warm_up(model, tail, device):
 
 
 def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
-                epsilon_fn, collect=True, on_step=None, kit="empty", hold_weights=False, sweep_snapshot=False,
+                epsilon_fn, collect=True, on_step=None, kit="empty", weights="newest", sweep_snapshot=False,
                 start=None):
     """
     Plays one episode on `target_save`, starting with the kit rcon_bridge.KITS[kit] (default: nothing).
     collect=True : training episode, steps are cut into replay sequences and sent to the learner.
     collect=False: evaluation episode, nothing is sent (pass epsilon_fn=lambda t: EVAL_EPSILON).
-    hold_weights=True: one version of the network plays the whole episode (Config.EVAL_FIXED_SHARE), the newest one
-    or, with sweep_snapshot, the eval sweep's. Otherwise the newest weights are pulled every SYNC_INTERVAL steps.
+    weights (see eval_weights): "newest" pulls the learner's newest weights every SYNC_INTERVAL steps, always so in
+    training. "fixed" and "average": one version plays the whole episode, the trained network or the averaged one as it
+    is now or, with sweep_snapshot, as it was when the eval sweep began.
     start: a saved game state (save_start's dict and its "level") to go on from, for RESTART_STEPS steps, instead of
     an empty inventory. Training episodes save the game at every new rung they reach (restarts.py).
     Returns (steps, episode_reward, last_epsilon, task_metrics) or None if the episode could not start.
@@ -373,8 +400,10 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
             link.send(pickle.dumps(pending, protocol=pickle.HIGHEST_PROTOCOL))
             pending, pending_steps = [], 0
 
-    if hold_weights and sweep_snapshot:
-        link.sync_sweep(local_policy)
+    if weights != "newest" and sweep_snapshot:
+        link.sync_sweep(local_policy, average=weights == "average")
+    elif weights == "average":
+        link.sync_average(local_policy)
     else:
         link.sync(local_policy)
     if start is not None and start.get("warm_up"):
@@ -396,7 +425,7 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
         if t > 0:
             obs = env._last_obs
 
-        if steps_since_sync >= cfg.SYNC_INTERVAL and not hold_weights:
+        if steps_since_sync >= cfg.SYNC_INTERVAL and weights == "newest":
             link.sync(local_policy)
             steps_since_sync = 0
 
@@ -622,13 +651,14 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None, episodes
                                          start=start["rung"] if start else "")
                         log["time"], log["steps"] = now, cur
 
-                fixed = False
+                weights = "newest"
                 if is_eval:
-                    fixed = plays_fixed(actor_id + (last_sweep if eval_kind == "sweep" else evals_played),
-                                        getattr(cfg, "EVAL_FIXED_SHARE", 0.5))
+                    # (// kits: the starting kit goes by the same number, so with 3 kits each network would get its own)
+                    weights = eval_weights((actor_id + (last_sweep if eval_kind == "sweep" else evals_played))
+                                           // max(1, len(eval_kits)), cfg)
                     result = run_episode(actor_id, actor, local_policy, link, device, cfg,
                                          target_save, epsilon_fn=lambda t: eval_epsilon, collect=False,
-                                         on_step=on_step, kit=kit, hold_weights=fixed,
+                                         on_step=on_step, kit=kit, weights=weights,
                                          sweep_snapshot=eval_kind == "sweep")
                 else:
                     result = run_episode(actor_id, actor, local_policy, link, device, cfg,
@@ -659,12 +689,12 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None, episodes
                     "total_actor_steps": actor_steps,
                     "epsilon": round(epsilon, 4),
                     "episode_reward": round(episode_reward, 4),
-                    # eval rows only: which kind of eval, which sweep, and which weights played it: one version all
-                    # episode (eval_fixed 1, in a sweep that's the saved file) or the newest ones (0, then
-                    # weights_version is the last of them)
+                    # eval rows only: which kind of eval, which sweep, and which weights played it (eval_weights): one
+                    # version all episode, "fixed" or "average" (in a sweep those are the saved files), or the "newest"
+                    # ones, then weights_version is the last of them. eval_fixed: 1 for "fixed", as before Dec 24 2026
                     **({"eval_kind": eval_kind, "eval_sweep": last_sweep if eval_kind == "sweep" else "",
                         "eval_index": evals_played + 1, "weights_version": getattr(link, "version", ""),
-                        "eval_fixed": int(fixed)}
+                        "eval_fixed": int(weights == "fixed"), "eval_weights": weights}
                        if is_eval else
                        # training rows only: what it counted of the run's episodes, and the saved state it started
                        # from ("" = from nothing; its rung is start_rung)
@@ -672,7 +702,7 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None, episodes
                     **metrics,
                 }, "eval" if is_eval else "episodes")
                 tag = (f"EVAL {eval_kind} (greedy, held-out map, kit {kit}, "
-                       f"{'fixed' if fixed else 'newest'} weights)" if is_eval
+                       f"{weights} weights)" if is_eval
                        else f"Episode {episodes_played + 1} (restart from {start['rung']}, got to "
                             f"{metrics['best_rung']})" if start
                        else f"Episode {episodes_played + 1} (kit {kit}, got to {metrics['best_rung']})")
@@ -721,12 +751,14 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None, episodes
 
 
 # learning
-def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=None, resume=False, pool=None):
+def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=None, resume=False, pool=None,
+                 shared_average=None):
     """
     Trains on what the actors send. One machine: exp_queue is the actors' mp.Queue and the run ends when all
     actor processes have ended. Cluster (hub = cluster.Hub): exp_queue is hub.chunks, new weights are also
     published to the workers, and the run ends when RUN_TOTAL_EPISODES are played (or on Stop).
     pool: the run's saved game states (restarts.RestartPool), only to show them on the dashboard.
+    shared_average: where the averaged network goes for the greedy evals (weight_average.py), None = averaging is off.
 
     Each pass of the loop: take in what arrived -> one gradient step (if the replay is big enough and the replay
     ratio allows it) -> every TARGET_UPDATE steps hand new weights to the actors -> telemetry and autosave on
@@ -742,6 +774,7 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
     target_net.eval()
 
     optimizer = optim.Adam(policy_net.parameters(), lr=cfg.LR)
+    average = WeightAverage(policy_net, cfg.AVERAGE_WEIGHTS) if shared_average is not None else None
     # Capacity and batch are configured in trained steps; sequences hold SEQ_LEN trained steps each
     memory = SequenceReplay(cfg.BUFFER_SIZE // cfg.SEQ_LEN, alpha=float(getattr(cfg, 'PRIORITY_ALPHA', 0.0)),
                             beta=float(getattr(cfg, 'PRIORITY_BETA', 0.0)), eta=float(getattr(cfg, 'PRIORITY_ETA', 0.9)),
@@ -755,16 +788,24 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
 
     # Only a resumed run loads the autosave (main archives it for a fresh one, see checkpoints.py)
     total_steps_ingested, updates_done = (load_checkpoint(cfg.AUTOSAVE_PATH, policy_net, target_net, optimizer,
-                                                          memory) if resume else (0, 0))
+                                                          memory, average) if resume else (0, 0))
     if resume and updates_done == 0:
         print("[Learner] WARNING: resuming, but no checkpoint could be loaded: this run goes on with fresh weights.")
-    if updates_done > 0:
-        shared_policy.load_state_dict({k: v.cpu() for k, v in policy_net.state_dict().items()})
-    else:
+    if updates_done == 0:
         policy_net.load_state_dict(shared_policy.state_dict())
         target_net.load_state_dict(policy_net.state_dict())
-    if hub is not None:
-        hub.set_weights(cluster.weights_to_bytes(shared_policy))  # workers are let in from here on
+        if average is not None:  # nothing of a checkpoint that broke halfway through loading stays in it
+            average.load_state_dict(None, policy_net, 0)
+
+    def hand_out_weights():
+        """The trained network and its average to the actors (shared memory / the cluster's workers)."""
+        for shared, net in ((shared_policy, policy_net), (shared_average, average and average.net)):
+            if shared is not None:
+                shared.load_state_dict({k: v.cpu() for k, v in net.state_dict().items()})
+        if hub is not None:
+            hub.set_weights(cluster.weights_to_bytes(shared_policy),
+                            cluster.weights_to_bytes(shared_average) if average is not None else None)
+    hand_out_weights()  # cluster: workers are let in from here on
 
     target_net.eval()
 
@@ -831,6 +872,8 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                     weights=is_weights if memory.alpha else None
                 )
                 memory.update_priorities(idx, priorities)
+                if average is not None:
+                    average.update(policy_net)
                 # learner.csv: the update's own numbers (means over the interval), and how old the sampled
                 # sequences were (in sequences pushed since, 0 = the newest one)
                 log["loss_sum"] += current_loss
@@ -867,9 +910,7 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                 # 3. New target net, and the same weights for the actors (shared memory / the cluster's workers)
                 if updates_done % cfg.TARGET_UPDATE == 0:
                     target_net.load_state_dict(policy_net.state_dict())
-                    shared_policy.load_state_dict({k: v.cpu() for k, v in policy_net.state_dict().items()})
-                    if hub is not None:
-                        hub.set_weights(cluster.weights_to_bytes(shared_policy))
+                    hand_out_weights()
                     print(f"[Learner] Target updated & weights synced to CPU at {updates_done} updates. Loss: {current_loss:.4f}")
             else:
                 time.sleep(0.05)
@@ -958,6 +999,8 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                     "sampled_seq_reward": round(log["sampled_reward"] / log["sampled"], 4) if log["sampled"] else "",
                     "buffer_seq_reward": round(float(memory.reward_sums[:len(memory)].mean()), 4) if len(memory) else "",
                     "is_weight_mean": round(log["weight_sum"] / log["sampled"], 3) if log["sampled"] else "",
+                    # How far the network is from its running average, relative to its size (weight_average.py)
+                    "average_distance": round(average.distance(policy_net), 5) if average is not None else "",
                     # What the updates did (means over the interval; "loss" above is only the last update's).
                     # See dqn_update.UPDATE_STATS for what each one tells you
                     "loss_mean": round(log["loss_sum"] / log["updates"], 5) if log["updates"] else "",
@@ -987,7 +1030,7 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
             if updates_done > 0 and time.time() - last_autosave_time >= cfg.AUTOSAVE_INTERVAL_SEC:
                 save_checkpoint(
                     cfg.AUTOSAVE_PATH, policy_net, target_net, optimizer,
-                    memory, total_steps_ingested, updates_done, cfg
+                    memory, total_steps_ingested, updates_done, cfg, average
                 )
                 last_autosave_time = time.time()
 
@@ -996,7 +1039,7 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
             print("\n[Learner] Shutting down — saving final rolling checkpoint and weights...")
             save_checkpoint(
                 cfg.AUTOSAVE_PATH, policy_net, target_net, optimizer,
-                memory, total_steps_ingested, updates_done, cfg
+                memory, total_steps_ingested, updates_done, cfg, average
             )
 
 
@@ -1051,7 +1094,7 @@ def limit_threads_to_container(learner_only=False):
     print(f"[Master] CPU limit {limit} of {machine} cores: actors 1 thread each, learner {torch.get_num_threads()}.")
 
 
-def run_cluster_learner(cfg, shared_policy_net, gpu_device, resume=None):
+def run_cluster_learner(cfg, shared_policy_net, gpu_device, resume=None, shared_average=None):
     """
     CLUSTER_MODE: this process only learns. Actors run in worker notebooks (worker.py) that connect over the
     network, see cluster.py. Ends when RUN_TOTAL_EPISODES are played, or on Stop (dashboard / .stop_train).
@@ -1072,7 +1115,8 @@ def run_cluster_learner(cfg, shared_policy_net, gpu_device, resume=None):
     print("[Cluster] Run length: " + (f"{hub.budget} training episodes in total." if hub.budget
                                       else "until Stop (RUN_TOTAL_EPISODES = 0)."))
     try:
-        learner_loop(shared_policy_net, hub.chunks, gpu_device, cfg, [], hub=hub, resume=bool(resume), pool=hub.pool)
+        learner_loop(shared_policy_net, hub.chunks, gpu_device, cfg, [], hub=hub, resume=bool(resume), pool=hub.pool,
+                     shared_average=shared_average)
         print("[Master] Learner finished.")
     except KeyboardInterrupt:
         print("\n[Master] Ctrl+C detected.")
@@ -1092,7 +1136,7 @@ def run_cluster_learner(cfg, shared_policy_net, gpu_device, resume=None):
 
 # Settings a run from before they existed doesn't have in its run_info.json, with the value that is how things were then.
 # Without this, resuming it would finish it with today's defaults, i.e. as another experiment
-SETTINGS_BEFORE = {"WALK_TO_PLACES": False, "RESTART_SHARE": 0.0}
+SETTINGS_BEFORE = {"WALK_TO_PLACES": False, "RESTART_SHARE": 0.0, "AVERAGE_WEIGHTS": 0.0}
 
 
 def resume_plan(cfg):
@@ -1196,13 +1240,22 @@ def main(resume=False):
 
     shared_policy_net = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM).to(cpu_device)
     shared_policy_net.share_memory()
+    shared_average = None  # the averaged network for the greedy evals (weight_average.py)
+    if float(getattr(cfg, "AVERAGE_WEIGHTS", 0) or 0) > 0:
+        shared_average = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM).to(cpu_device)
+        shared_average.load_state_dict(shared_policy_net.state_dict())
+        shared_average.share_memory()
+        print(f"[Master] Averaged network: on, over about the last {cfg.AVERAGE_WEIGHTS:.0%} of the training. It plays "
+              f"{cfg.EVAL_AVERAGED_SHARE:.0%} of the greedy evals and is what gets saved as {cfg.WEIGHTS_PATH}.")
+    else:
+        print("[Master] Averaged network: off.")
 
     if getattr(cfg, "CLUSTER_MODE", False):
-        run_cluster_learner(cfg, shared_policy_net, gpu_device, resume=plan)
+        run_cluster_learner(cfg, shared_policy_net, gpu_device, resume=plan, shared_average=shared_average)
         return
 
     experience_queue = mp.Queue(maxsize=5000)
-    link = LocalLink(experience_queue, shared_policy_net, restarts.pool_for(cfg, run_id))
+    link = LocalLink(experience_queue, shared_policy_net, restarts.pool_for(cfg, run_id), shared_average)
 
     # Actors first, then the learner in this process (it waits for data anyway)
     actor_processes = []
@@ -1216,7 +1269,7 @@ def main(resume=False):
 
     try:
         learner_loop(shared_policy_net, experience_queue, gpu_device, cfg, actor_processes, resume=bool(plan),
-                     pool=link.pool)
+                     pool=link.pool, shared_average=shared_average)
         print("[Master] Learner finished.")
     except KeyboardInterrupt:
         print("\n[Master] Ctrl+C detected. Signaling Actors to pack up and delete their containers...")

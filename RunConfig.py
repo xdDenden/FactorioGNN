@@ -92,12 +92,21 @@ class Config:
     # nothing; training never shows it (epsilon breaks the loop). With an empty kit, spawn offers little but
     # moveto/wait, so it would hit the from-scratch evals hardest. 0.01 = ~20 random steps per episode, 0 = greedy
     EVAL_EPSILON: float = 0.01
-    # Share of the greedy evals played by ONE fixed version of the network (column eval_fixed). The others pull the
+    # Share of the greedy evals played by ONE fixed version of the network (column eval_fixed), of those that the averaged
+    # network below doesn't play. The others pull the
     # learner's newest weights every SYNC_INTERVAL steps, as all evals did until Dec 21 2026: late in run
     # 20261218_025326_linux ~14 versions played one 4000-step eval, so that curve shows the training as it moves
     # along, not a network you could save and play. In an eval sweep the fixed ones all play the sweep's snapshot,
-    # which is also saved: sweep_weights/<run id>/ (cluster.Hub). Half and half, so new runs still compare to old
+    # which is also saved: sweep_weights/<run id>/ (cluster.Hub). As many of one as of the other, as in older runs
     EVAL_FIXED_SHARE: float = 0.5
+    # The averaged network (weight_average.py): a second copy that follows the trained one, a mean over roughly the last
+    # this much of the training. It never touches the training, it plays EVAL_AVERAGED_SHARE of the greedy evals and is
+    # what gets saved as WEIGHTS_PATH. 0 = off, then evals and files are as they were until Dec 24 2026
+    AVERAGE_WEIGHTS: float = 0.1
+    # Share of the greedy evals the averaged network plays, one version all game. The rest is split by EVAL_FIXED_SHARE, so
+    # with the defaults a third each: newest weights, one saved network, the average. Same moment, same maps, so every
+    # sweep shows by itself what the average is worth. Eval rows: column eval_weights
+    EVAL_AVERAGED_SHARE: float = 0.34
     # Starting kit per training episode (rcon_bridge.KITS, curriculum.py): "<run progress>:<kit>=<weight>,...;..."
     # interpolated linearly between anchors. Greedy evals play every kit of the schedule in turn.
     # Default since Dec 18 2026: always the empty kit, the stages below take over (stages.py). The kit curriculum

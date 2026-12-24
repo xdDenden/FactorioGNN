@@ -66,9 +66,14 @@ def newest_weights():
 
 
 def load_policy(path, cfg):
-    """A plain state_dict (jimbo_dqn_weights_*.pth) or a full checkpoint (autosave*.pth, its 'policy_net')."""
+    """
+    A plain state_dict (jimbo_dqn_weights_*.pth) or a full checkpoint (autosave*.pth): its averaged network, or its
+    'policy_net' if it has none (weight_average.py).
+    """
     obj = torch.load(path, map_location="cpu", weights_only=False)
-    state = obj["policy_net"] if isinstance(obj, dict) and "policy_net" in obj else obj
+    state = obj
+    if isinstance(obj, dict) and "policy_net" in obj:
+        state = obj["average"]["net"] if obj.get("average") else obj["policy_net"]
     model = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM)
     try:
         model.load_state_dict(state)

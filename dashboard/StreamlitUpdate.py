@@ -569,9 +569,20 @@ with main_tabs[1]:
                                                            "last the whole episode (0 = fully greedy).")
             eval_fixed = st.number_input("EVAL_FIXED_SHARE", min_value=0.0, max_value=1.0, step=0.25,
                                          value=float(getattr(cfg, "EVAL_FIXED_SHARE", 0.5)), format="%.2f",
-                                         help="Share of the greedy evals that keep one version of the network for the "
-                                              "whole episode (in a sweep: the one saved in sweep_weights/). The rest "
-                                              "follows the learner's newest weights, like all evals before 21 Dec 2026.")
+                                         help="Of the greedy evals the averaged network doesn't play: the share that "
+                                              "keeps one version of the network for the whole episode (in a sweep: the "
+                                              "one saved in sweep_weights/). The rest follows the learner's newest "
+                                              "weights, like all evals before 21 Dec 2026.")
+            average_weights = st.number_input("AVERAGE_WEIGHTS", min_value=0.0, max_value=1.0, step=0.05, format="%.2f",
+                                              value=float(getattr(cfg, "AVERAGE_WEIGHTS", 0.1)),
+                                              help="The averaged network (weight_average.py): a running mean over about "
+                                                   "the last this-much of the training (0.10 = the last tenth). Doesn't "
+                                                   "change the training. It plays its share of the greedy evals and is "
+                                                   "what gets saved as jimbo_dqn_weights.pth. 0 = off.")
+            eval_averaged = st.number_input("EVAL_AVERAGED_SHARE", min_value=0.0, max_value=1.0, step=0.01, format="%.2f",
+                                            value=float(getattr(cfg, "EVAL_AVERAGED_SHARE", 0.34)),
+                                            help="Share of the greedy evals the averaged network plays. The others are "
+                                                 "split by EVAL_FIXED_SHARE, so 0.34 and 0.50 are a third each.")
             kit_schedule = st.text_input("KIT_SCHEDULE", value=cfg.KIT_SCHEDULE,
                                          help="Starting kit per training episode over the run's progress: "
                                               "'<progress>:<kit>=<weight>,...;...' with kits empty, stone, materials, "
@@ -651,6 +662,8 @@ with main_tabs[1]:
             cfg.EVAL_SWEEP_EVERY = int(eval_sweep)
             cfg.EVAL_EPSILON = float(eval_eps)
             cfg.EVAL_FIXED_SHARE = float(eval_fixed)
+            cfg.AVERAGE_WEIGHTS = float(average_weights)
+            cfg.EVAL_AVERAGED_SHARE = float(eval_averaged)
             cfg.KIT_SCHEDULE = kit_schedule.strip()
             cfg.RESTART_SHARE = float(restart_share)
             cfg.RESTART_STEPS = int(restart_steps)
