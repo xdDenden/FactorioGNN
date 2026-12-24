@@ -1136,7 +1136,7 @@ def run_cluster_learner(cfg, shared_policy_net, gpu_device, resume=None, shared_
 
 # Settings a run from before they existed doesn't have in its run_info.json, with the value that is how things were then.
 # Without this, resuming it would finish it with today's defaults, i.e. as another experiment
-SETTINGS_BEFORE = {"WALK_TO_PLACES": False, "RESTART_SHARE": 0.0, "AVERAGE_WEIGHTS": 0.0}
+SETTINGS_BEFORE = {"WALK_TO_PLACES": False, "RESTART_SHARE": 0.0, "AVERAGE_WEIGHTS": 0.0, "VALUE_RESCALE": False}
 
 
 def resume_plan(cfg):
@@ -1238,6 +1238,8 @@ def main(resume=False):
               "!!   pip install --force-reinstall torch --index-url https://download.pytorch.org/whl/cu128\n"
               "!! and check:  python -c \"import torch; print(torch.cuda.is_available())\"\n" + "!" * 100 + "\n")
 
+    print(f"[Master] Looking ahead: GAMMA {cfg.GAMMA} (~{1 / max(1 - cfg.GAMMA, 1e-9):.0f} steps), value rescaling "
+          f"{'on' if getattr(cfg, 'VALUE_RESCALE', False) else 'off'}.")
     shared_policy_net = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM).to(cpu_device)
     shared_policy_net.share_memory()
     shared_average = None  # the averaged network for the greedy evals (weight_average.py)

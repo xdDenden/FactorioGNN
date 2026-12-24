@@ -11,6 +11,7 @@ is the mean over the heads an action actually uses (branching-DQN style), and ea
 the rows that use it.
 With prioritized replay (replay.SequenceReplay) every row's loss is scaled by its sequence's importance weight,
 and the update hands back a new priority per sequence from the same TD errors.
+With Config.VALUE_RESCALE the heads learn a squeezed version of the value (squeeze / unsqueeze below).
 """
 import warnings
 
@@ -27,6 +28,25 @@ from replay import packed_rotations, sparse_values, masks_fixed, masks_cells, ma
 _HEAD_USAGE = torch.tensor([[float(a in ITEM_ACTIONS), float(a == BUILD), float(a not in NO_MAP_ACTIONS)]
                             for a in range(max(ACTION_MAP.values()) + 1)], dtype=torch.float32)
 _head_usage_on = {}  # the same table per device, so it's copied over once and not every update
+
+
+# Value rescaling (Pohlen et al. 2018, arXiv 1805.11593, also in R2D2). With a longer view (GAMMA 0.998) a running plant is
+# worth ~85 instead of ~35, and the errors the learner has to correct grow with it. So the heads learn
+#   squeeze(v) = sign(v) * (sqrt(|v| + 1) - 1) + 0.001 * v        85 -> 8.4, 35 -> 5.0, 1 -> 0.42
+# The order of the values stays the same, so which action is best doesn't change and playing needs none of this. Only the
+# target has to go back to real points before the rewards are added: squeeze(rewards + gamma^n * unsqueeze(next value))
+SQUEEZE_EPS = 1e-3
+
+
+def squeeze(v):
+    return torch.sign(v) * (torch.sqrt(v.abs() + 1.0) - 1.0) + SQUEEZE_EPS * v
+
+
+def unsqueeze(q):
+    """The exact inverse of squeeze, written without a difference of two nearly equal numbers (float32)."""
+    z = q.abs() + 1.0 + SQUEEZE_EPS
+    root = 2.0 * z / (torch.sqrt(1.0 + 4.0 * SQUEEZE_EPS * z) + 1.0)
+    return torch.sign(q) * (root * root - 1.0)
 
 
 def head_usage(act_idx, item_idx=None, walk_to=False):
@@ -271,6 +291,7 @@ def sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weight
 def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weights=None):
     B, n, gamma = cfg.BURN_IN, cfg.N_STEP, cfg.GAMMA
     walk_to = bool(getattr(cfg, "WALK_TO_PLACES", False))
+    rescale = bool(getattr(cfg, "VALUE_RESCALE", False))
     batch = build_sequence_batch(seqs, cfg, device)
 
     h_online, grid_online = unroll(policy_net, batch, B)  # with gradient on the trained window
@@ -308,7 +329,11 @@ def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weigh
         boot_value = masked_greedy_value(policy_net, target_net,
                                          h_online[ri, bp].detach(), h_target[ri, bp],
                                          grid_online[ri, bp].detach(), grid_target[ri, bp], boot_masks, device, walk_to)
+        if rescale:  # the networks talk in squeezed values, the rewards are real points
+            boot_value = unsqueeze(boot_value)
         target_vals = ret_t + disc_t * boot_value
+        if rescale:
+            target_vals = squeeze(target_vals)
 
     actions_t = torch.cat(actions).to(device)
     act_idx, item_idx, rot_idx, map_idx = actions_t[:, 0], actions_t[:, 1], actions_t[:, 2], actions_t[:, 3]
@@ -367,6 +392,9 @@ def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weigh
                   torch.zeros(S, device=device).index_add_(0, ri, torch.ones_like(td)).clamp(min=1.0)
         eta = float(getattr(cfg, "PRIORITY_ETA", 0.9))
         priorities = eta * td_max + (1.0 - eta) * td_mean
+        if rescale:  # learner.csv in real points, so runs with and without it can be compared
+            q_taken, target_vals = unsqueeze(q_taken), unsqueeze(target_vals)
+            td = (q_taken - target_vals).abs()
         # Everything for learner.csv in the same single copy as the priorities (every .item() waits for the GPU)
         stats = torch.stack([loss.detach(), loss_act.detach(), loss_item.detach(), loss_rot.detach(),
                              loss_map.detach(), grad_norm.detach().float(), q_taken.mean(), target_vals.mean(),
@@ -382,5 +410,6 @@ def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weigh
 # their n-step targets and of the bootstrap value, and the mean / 95th percentile |TD error|. A Q that keeps
 # climbing while the return doesn't is overestimation; a grad norm that is always clipped is a learning rate
 # that's too high; a p95 far above the mean is what prioritized replay chases.
+# With VALUE_RESCALE the Q's and TD errors are in real points here too, the losses and priorities are of the squeezed values.
 UPDATE_STATS = ("loss_act", "loss_item", "loss_rot", "loss_map", "grad_norm", "q_taken", "q_target", "q_boot",
                 "td_abs_mean", "td_abs_p95")

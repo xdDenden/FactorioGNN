@@ -504,7 +504,13 @@ with main_tabs[1]:
                 help="Game ticks per agent step (60 ticks = 1 s). 0 = game runs freely (step length varies with load).",
             )
             num_episodes = st.number_input("NUM_EPISODES (Per Actor)", min_value=1, value=int(cfg.NUM_EPISODES), step=1)
-            gamma = st.number_input("GAMMA", min_value=0.0, max_value=1.0, value=float(cfg.GAMMA), format="%.4f")
+            gamma = st.number_input("GAMMA", min_value=0.0, max_value=1.0, value=float(cfg.GAMMA), format="%.4f",
+                                    help="How much later rewards count now. He looks about 1 / (1 - GAMMA) steps ahead: "
+                                         "0.995 = 200 steps, 0.998 = 500 steps.")
+            value_rescale = st.checkbox("VALUE_RESCALE", value=bool(getattr(cfg, "VALUE_RESCALE", True)),
+                                        help="The network learns a squeezed version of the values, so a longer view "
+                                             "(GAMMA 0.998) doesn't blow up the errors it has to correct. Off = as in all "
+                                             "runs until 24 Dec 2026.")
             lr = st.number_input("LR (Learning Rate)", min_value=1e-7, max_value=1.0, value=float(cfg.LR), format="%.6f")
             batch_size = st.number_input("BATCH_SIZE", min_value=1, value=int(cfg.BATCH_SIZE), step=8)
             buffer_size = st.number_input("BUFFER_SIZE", min_value=100, value=int(cfg.BUFFER_SIZE), step=1000)
@@ -639,6 +645,7 @@ with main_tabs[1]:
             cfg.TICKS_PER_STEP = int(ticks_per_step)
             cfg.NUM_EPISODES = int(num_episodes)
             cfg.GAMMA = float(gamma)
+            cfg.VALUE_RESCALE = bool(value_rescale)
             cfg.LR = float(lr)
             cfg.BATCH_SIZE = int(batch_size)
             cfg.BUFFER_SIZE = int(buffer_size)

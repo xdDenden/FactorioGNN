@@ -28,7 +28,11 @@ class Config:
     # RL / training
     MAX_TIMESTEPS: int = 2000  # agent steps per episode
     Random_Seed: int = 67  # NOT used yet: nothing is seeded, so two runs with the same settings still differ
-    GAMMA: float = 0.99  # discount factor for future rewards
+    GAMMA: float = 0.998  # discount factor for future rewards: he looks ~1 / (1 - GAMMA) steps ahead (0.995: 200, 0.998: 500)
+    # The network learns a squeezed version of the values (dqn_update.squeeze), so a longer view doesn't blow up the errors it
+    # has to correct. Step 5 of docs/next_steps_v2.md, together with GAMMA 0.998. False = as until Dec 24 2026. Weights of one
+    # kind can't go on training as the other (Resume keeps the run's own setting), playing works with both
+    VALUE_RESCALE: bool = True
     LR: float = 1e-4  # Adam learning rate
     BATCH_SIZE: int = 128  # trained steps per update (= BATCH_SIZE // SEQ_LEN sequences per batch)
     # Replay capacity in trained steps (= BUFFER_SIZE // SEQ_LEN sequences). Since the compact replay format

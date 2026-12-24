@@ -316,6 +316,7 @@ copied to another machine as a whole.
 | `tools/goal_probe.py` | Does he follow the goal? Greedy episodes with a weights file, goal adherence, goal-swap test |
 | `tools/test_stages.py` | Checks the stages (`stages.py`) on a made-up episode, without Factorio |
 | `tools/test_restarts.py` | Checks the restarts (`restarts.py`), with `--live` on a real server |
+| `tools/test_rescale.py` | Checks the squeezed values (`VALUE_RESCALE`): the way there and back, and that the update learns the right value |
 | `tools/test_average.py` | Checks the averaged network (`weight_average.py`) and who plays with which weights, without Factorio |
 | `tools/test_walk.py` | Checks walking to a place by name (`WALK_TO_PLACES`), with `--live` on a real server |
 | `tools/play.py` | Watch trained weights play on their own server (the dashboard's Play section) |
@@ -700,7 +701,8 @@ The ones you'll touch most:
 | `RCON_PORT`, `GAME_PORT`, `RCON_PASSWORD` | base ports of the actors' servers (actor i uses base + i), RCON password |
 | `MAX_TIMESTEPS`, `TICKS_PER_STEP` | steps per episode, game ticks per step |
 | `SERVER_BACKEND`, `FACTORIO_BINARY` | `docker` or `process`, and where the headless binary is |
-| `LR`, `GAMMA`, `BATCH_SIZE`, `BUFFER_SIZE`, `TARGET_UPDATE` | the usual DQN knobs |
+| `LR`, `GAMMA`, `BATCH_SIZE`, `BUFFER_SIZE`, `TARGET_UPDATE` | the usual DQN knobs. He looks about 1 / (1 - `GAMMA`) steps ahead |
+| `VALUE_RESCALE` | the network learns squeezed values (`dqn_update.squeeze`), made for a longer view like `GAMMA` 0.998 (default on, off = as until Dec 24 2026) |
 | `SEQ_LEN`, `BURN_IN`, `N_STEP` | sequence replay layout |
 | `EPSILON_*`, `PER_ACTOR_EPSILON` | exploration schedule and per-actor floors |
 | `MAX_REPLAY_RATIO` | max trained steps per new actor step (0 = no cap) |
