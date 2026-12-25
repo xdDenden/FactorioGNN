@@ -26,7 +26,7 @@ import re
 import sys
 import time
 import traceback
-from collections import Counter
+from collections import Counter, deque
 
 import numpy as np
 import torch
@@ -41,7 +41,7 @@ from FactorioHGNN import FactorioHGNN
 from RunConfig import Config
 from checkpoints import load_checkpoint, save_checkpoint, autosave_info, archive_autosaves
 from curriculum import KitScheduler, eval_kit, parse_schedule, schedule_kits
-from dqn_update import sequence_update, UPDATE_STATS
+from dqn_update import pack_batch, start_update, UPDATE_STATS
 from mappings import BUILD, DECONSTRUCT, MOVETO, ID_TO_ACTION, cell_to_norm, get_available_items
 from rcon_bridge.rcon_bridge import KIT_LEVEL
 from replay import SequenceBuilder, SequenceReplay, pack_masks, unpack_into
@@ -840,6 +840,23 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
 
     hyperparameters = shareable_settings(cfg)  # shown in the dashboard, so no RCON password in there
 
+    # Updates the GPU is still working on. While it does, the CPU draws and packs the next batch, so the GPU always has work
+    # (dqn_update). The price: a batch is drawn before the update before it has handed back its new priorities
+    under_way = deque()  # (dqn_update.Update, the drawn slots, their sequences)
+
+    def finish_update():
+        """Waits for the oldest of them: its new priorities go into the replay, its numbers into learner.csv."""
+        nonlocal current_loss
+        update, idx, seqs = under_way.popleft()
+        current_loss, _, priorities, stats = update.result()
+        memory.update_priorities(idx, priorities, seqs)
+        log["updates"] += 1
+        log["loss_sum"] += current_loss
+        for k, v in stats.items():
+            log["stats"][k] += v
+        log["grad_max"] = max(log["grad_max"], stats["grad_norm"])
+        log["clipped"] += stats["grad_norm"] > 1.0
+
     try:
         while not should_stop():
             # 1. Take in what the actors sent (a bounded number of chunks, so training never starves)
@@ -872,20 +889,12 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
             if len(memory) >= min_seqs and not ahead_of_data:
                 t_update = time.perf_counter()
                 idx, seqs, is_weights = memory.sample(seqs_per_batch)
-                current_loss, rows_trained, priorities, stats = sequence_update(
-                    policy_net, target_net, optimizer, seqs, cfg, device,
-                    weights=is_weights if memory.alpha else None
-                )
-                memory.update_priorities(idx, priorities)
+                packed = pack_batch(seqs, cfg, is_weights if memory.alpha else None)
+                rows_trained = packed["R"]
+                under_way.append((start_update(policy_net, target_net, optimizer, packed, cfg, device), idx, seqs))
                 if average is not None:
                     average.update(policy_net)
-                # learner.csv: the update's own numbers (means over the interval), and how old the sampled
-                # sequences were (in sequences pushed since, 0 = the newest one)
-                log["loss_sum"] += current_loss
-                for k, v in stats.items():
-                    log["stats"][k] += v
-                log["grad_max"] = max(log["grad_max"], stats["grad_norm"])
-                log["clipped"] += stats["grad_norm"] > 1.0
+                # learner.csv: how old the sampled sequences were (in sequences pushed since, 0 = the newest one)
                 log["age_sum"] += sum((memory.next - 1 - i) % memory.capacity for i in idx)
                 log["age_s_sum"] += float((time.time() - memory.push_time[idx]).sum())  # real seconds
                 # learner.csv: do the sequences that get trained on pay more than the buffer's average one?
@@ -894,9 +903,10 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                 kits = memory.kits[idx]
                 log["kit_sampled"] += np.bincount(kits[kits >= 0], minlength=N_GROUPS)[:N_GROUPS]
                 log["weight_sum"] += float(is_weights.sum())
-                # loss.item() at the end of sequence_update waits for the GPU, so this includes the GPU's work
+                if len(under_way) > 1:
+                    finish_update()
+                # The CPU's part, and what it had to wait for the GPU: together that's the time one update takes
                 log["update_s"] += time.perf_counter() - t_update
-                log["updates"] += 1
                 log["rows"] += rows_trained
                 rows_since_log += rows_trained
                 rows_trained_session += rows_trained
@@ -918,6 +928,8 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                     hand_out_weights()
                     print(f"[Learner] Target updated & weights synced to CPU at {updates_done} updates. Loss: {current_loss:.4f}")
             else:
+                while under_way:
+                    finish_update()
                 time.sleep(0.05)
                 if ahead_of_data:
                     waited_since_log += 0.05

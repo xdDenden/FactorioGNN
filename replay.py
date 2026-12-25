@@ -168,6 +168,84 @@ def packed_rotations(packed, cell):
     return ((packed[:, cell >> 3] >> (7 - (cell & 7))) & 1).astype(np.bool_)
 
 
+class MaskBatch:
+    """
+    The packed masks of many states on the learner's device: the same lookups as masks_fixed, masks_cells and masks_rotations,
+    but for all states at once and without asking the GPU first which action it picked. (That question came up three times per
+    update, and every time the GPU ran dry while the CPU waited for the answer and unpacked 500 masks one by one.)
+    flat: all pack_masks arrays in one uint8 tensor, starts (long): where each of them begins, most_items / most_rotations: the
+    highest K and Rr in there (see the layout above).
+    """
+    def __init__(self, flat, starts, most_items, most_rotations):
+        self.flat, self.starts, dev = flat, starts, flat.device
+        self.K = self._byte(starts + _FIXED).long()
+        Rr = self._byte(starts + _FIXED + 1).long()
+        keys = starts + _FIXED + 2
+        self.variable = keys + 2 * self.K + Rr  # where the cells of the (action, item) pairs begin
+        slot = torch.arange(max(1, most_items), device=dev)
+        self.has_key = slot < self.K[:, None]
+        self.key_act, self.key_item = self._byte(keys[:, None] + 2 * slot), self._byte(keys[:, None] + 2 * slot + 1)
+        slot = torch.arange(max(1, most_rotations), device=dev)
+        self.has_rot, self.rot_item = slot < Rr[:, None], self._byte((keys + 2 * self.K)[:, None] + slot)
+
+    def _byte(self, where):
+        return self.flat[where.clamp(max=self.flat.shape[0] - 1)]  # (the clamp is only for slots that has_* leaves out)
+
+    def _bits(self, start, count):
+        """`count` bits from the byte `start` on, first one highest (np.packbits)."""
+        dev = self.flat.device
+        rows = self._byte(start[:, None] + torch.arange((count + 7) // 8, device=dev))
+        bits = (rows.unsqueeze(-1) >> torch.arange(7, -1, -1, device=dev, dtype=torch.uint8)) & 1
+        return bits.flatten(1)[:, :count].bool()
+
+    def actions(self):
+        return self._bits(self.starts, _N_ACT)
+
+    def items(self, act):
+        return self._bits(self.starts + _ACT_B + act * _ITEM_B, _N_ITEMS)
+
+    def cells(self, act, item):
+        hit = self.has_key & (self.key_act == act[:, None]) & (self.key_item == item[:, None])
+        own = self.variable + hit.int().argmax(1) * _CELL_B
+        default = self.starts + _ACT_B + _N_ACT * _ITEM_B + act * _CELL_B
+        return self._bits(torch.where(hit.any(1), own, default), GRID_CELLS)
+
+    def rotations(self, item, cell):
+        """(states, 4): which rotations of this building fit on the cell, all of them if it doesn't have a mask of its own."""
+        hit = self.has_rot & (self.rot_item == item[:, None])
+        start = self.variable + self.K * _CELL_B + hit.int().argmax(1) * 4 * _CELL_B + (cell >> 3)
+        rows = self._byte(start[:, None] + _CELL_B * torch.arange(4, device=cell.device))
+        fits = ((rows >> (7 - (cell & 7)).to(torch.uint8)[:, None]) & 1).bool()
+        return fits | ~(hit.any(1) & fits.any(1))[:, None]
+
+
+# ---------------------------------------------------------------- a sequence in one piece
+def flatten_sequence(seq):
+    """
+    The learner's form of a stored sequence: each kind of array of all its states behind each other in ONE array, instead of ~5
+    small arrays per state. An update needs 25 sequences = 875 states, and collecting those from thousands of little arrays
+    took the CPU longer than anything else, every time a sequence was drawn. Now it's done once, when it arrives (SequenceReplay.push).
+    What the actors send stays as it is, and so do the values. "at" arrays have one entry more than there are states: state j
+    has the entries at[j]:at[j + 1].
+    """
+    if "nodes" not in seq:
+        return seq
+    nodes, Hs, masks = seq["nodes"], seq["H"], seq["masks"]
+    out = {k: v for k, v in seq.items() if k not in ("nodes", "H", "masks")}
+
+    def at(lengths):
+        return np.concatenate([[0], np.cumsum(lengths)]).astype(np.int32)
+    out["n_nodes"], out["n_edges"] = np.array([x[0] for x in nodes], np.int32), max(H[1] for H in Hs)
+    out["x"], out["x_at"] = np.concatenate([x[3] for x in nodes]), at([len(x[3]) for x in nodes])
+    out["x_val"], out["feat"] = np.concatenate([sparse_values(x) for x in nodes]), nodes[0][1]
+    out["h"], out["h_at"] = np.concatenate([H[3] for H in Hs]), at([len(H[3]) for H in Hs])
+    # Pairs of nodes that share a hyperedge, per state (hypergraph_adjacency_sparse has to know how many there will be)
+    out["pairs"] = np.array([int((np.bincount(H[3][:, 1]) ** 2).sum()) if len(H[3]) else 0 for H in Hs], np.int64)
+    out["m"], out["m_at"] = np.concatenate(masks), at([len(m) for m in masks])
+    out["m_most"] = max(int(m[_FIXED]) for m in masks), max(int(m[_FIXED + 1]) for m in masks)
+    return out
+
+
 # ---------------------------------------------------------------- the replay itself
 class SequenceReplay:
     """
@@ -271,7 +349,7 @@ class SequenceReplay:
             known = self.priorities[:n][self.trained[:n] & ((self.kits[:n] == self.kits[i]) if self.stratify else True)]
             priority = known.max() if known.size else 1.0
         p = max(float(priority), 1e-6)
-        self.data[i] = seq
+        self.data[i] = flatten_sequence(seq)
         self.priorities[i] = p
         self.trained[i] = trained
         self.reward_sums[i] = float(seq["rewards"].sum()) if "rewards" in seq else 0.0
@@ -311,8 +389,11 @@ class SequenceReplay:
         w = np.asarray(scaled) ** -self.beta
         return idx, [self.data[i] for i in idx], (w / w.max()).astype(np.float32)
 
-    def update_priorities(self, idx, priorities):
-        for i, p in zip(idx, priorities):
+    def update_priorities(self, idx, priorities, seqs=None):
+        """seqs: the sequences that were drawn. A slot that got a new one in the meantime keeps the new one's priority."""
+        for k, (i, p) in enumerate(zip(idx, priorities)):
+            if seqs is not None and self.data[i] is not seqs[k]:
+                continue
             p = max(float(p), 1e-6)
             self.priorities[i] = p
             self.trained[i] = True

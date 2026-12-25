@@ -146,6 +146,12 @@ real server (~1 min).
 - The **learner** (GPU if there is one: CUDA or Apple MPS) samples sequences, replays the LSTM through time and
   trains with **n-step double DQN** targets. A replay ratio cap (`MAX_REPLAY_RATIO`) stops it from overfitting
   to a small buffer when it is faster than the actors.
+- The learner's CPU never waits for the GPU in the middle of an update: it hands over a whole one and packs the next batch
+  while the GPU works (`dqn_update.start_update`, since Dec 25 2026). Before, it stopped ~25 times per update for an answer, and
+  the A100 was busy only 43% of the time. Every number stays the same, only the new priorities of an update arrive one
+  batch later. `python tools/bench_learner.py` shows who sets the pace, the CPU or the GPU, and `python tools/test_learner.py`
+  checks the numbers against a slow and simple version. If you change something in `dqn_update.py`: no `.item()`,
+  `.tolist()` or `x[mask]` in there.
 - Weights flow back to the actors every `SYNC_INTERVAL` steps.
 
 #### Stages (from nothing to a small factory)
@@ -344,7 +350,7 @@ copied to another machine as a whole.
 | `weight_average.py` | The averaged network: what gets saved and plays a third of the greedy evals |
 | `curriculum.py` | Starting kit schedule (`KIT_SCHEDULE`) for training episodes, kit rotation for evals (shelved) |
 | `replay.py` | What a replay sequence looks like: sparse packing, `SequenceBuilder`, `SequenceReplay` |
-| `dqn_update.py` | One learner step: batching, LSTM unroll, masked n-step double DQN |
+| `dqn_update.py` | One learner step: packing a batch, LSTM unroll, masked n-step double DQN |
 | `checkpoints.py` | Autosaves and resuming |
 | `run_metrics.py` | Dashboard files, `metrics/runs/<run_id>/`, the pod's CPU and memory |
 | `worker.py` | Cluster worker: runs actors for a learner in another pod |
@@ -365,7 +371,8 @@ copied to another machine as a whole.
 | `SAVES_POOL/` | The training and evaluation maps |
 | `server-settings.json` | Template for every actor's Factorio server settings |
 | `kubeflow/` | Scripts and a detailed runbook for Kubeflow |
-| `tools/bench_learner.py` | Benchmark of one learner update, without Factorio |
+| `tools/bench_learner.py` | Benchmark of one learner update, without Factorio: its parts, and how fast it is in training |
+| `tools/test_learner.py` | Checks that the fast learner works with exactly the same numbers as a slow and simple one |
 | `tools/bench_ticks.py` | What `TICKS_PER_STEP` costs: times every part of an agent step on a real server |
 | `tools/goal_probe.py` | Does he follow the goal? Greedy episodes with a weights file, goal adherence, goal-swap test |
 | `tools/test_stages.py` | Checks the stages (`stages.py`) on a made-up episode, without Factorio |

@@ -1,10 +1,17 @@
 """
 One gradient step of the learner: n-step double DQN on a batch of replay sequences (R2D2 style).
 
-    sequence_update(...)          the whole step, called by train_dqn.learner_loop
-      build_sequence_batch(...)   lays the sequences out on one time axis, all graphs in one padded tensor batch
+    pack_batch(...)               lays the sequences out on one time axis, on the CPU
+    start_update(...)             the whole step on the GPU, called by train_dqn.learner_loop
+      build_sequence_batch(...)   all graphs in one padded tensor batch
       unroll(...)                 graph encoder on every graph at once, then the LSTM over the whole sequence
       masked_greedy_value(...)    the bootstrap value: policy net picks a LEGAL action, target net scores it
+    sequence_update(...)          both, and waits for the result
+
+The CPU only hands the GPU its work and never waits for it in between: start_update returns while the GPU is still busy, and its
+result() is read once the next update is on its way (train_dqn.learner_loop packs it meanwhile). Until Dec 25 2026 the CPU stopped ~25 times per update for an answer, and
+the A100 had nothing to do for more than half of the time. So nothing in here may ask the GPU for a value: no .item(), .tolist(),
+int(tensor), x[bool mask] (its size is a question too) or a copy without non_blocking. tools/test_learner.py notices.
 
 The action is chosen by four heads one after another (action -> item -> cell -> rotation), so a "Q-value" here
 is the mean over the heads an action actually uses (branching-DQN style), and each head is trained only on
@@ -22,7 +29,7 @@ from torch.nn.utils.rnn import pack_padded_sequence
 
 from FactorioHGNN import hypergraph_adjacency, hypergraph_adjacency_sparse
 from mappings import BUILD, MOVETO, WAIT, ITEM_ACTIONS, NO_MAP_ACTIONS, ACTION_MAP
-from replay import packed_rotations, sparse_values, masks_fixed, masks_cells, masks_rotations
+from replay import MaskBatch, flatten_sequence
 
 # Which heads each action uses, one row per action id: (uses_item, uses_rot, uses_map), as 0/1 floats
 _HEAD_USAGE = torch.tensor([[float(a in ITEM_ACTIONS), float(a == BUILD), float(a not in NO_MAP_ACTIONS)]
@@ -67,75 +74,158 @@ def head_usage(act_idx, item_idx=None, walk_to=False):
     return uses_item, uses_rot, uses_map
 
 
-def build_sequence_batch(seqs, cfg, device):
+def to_device(t, device):
     """
-    Lays a batch of sequences out on a common time axis of length BURN_IN + SEQ_LEN + N_STEP.
-    Sequences with a shorter burn-in (episode start) are left-padded, so every trained window starts at
-    index BURN_IN. All graphs of all sequences are padded into ONE tensor batch for the graph encoder.
+    A CPU tensor to the learner's device. On CUDA without waiting: from pinned memory (PyTorch only hands that out again once
+    the copy is done). Not on MPS, where such a copy can read memory that's already used for something else.
+    """
+    if device.type == "cuda":
+        return t.pin_memory().to(device, non_blocking=True)
+    return t.to(device)
+
+
+def pack_batch(seqs, cfg, weights=None):
+    """
+    Everything of a batch of sequences that the CPU has to do: a common time axis of length BURN_IN + SEQ_LEN + N_STEP, what's
+    where in the padded graphs, the n-step returns and the masks. Sequences with a shorter burn-in (episode start) are
+    left-padded, so every trained window starts at index BURN_IN. The result goes to start_update.
+    weights: importance weight per sequence (prioritized replay), None = all 1.
     """
     B, n = cfg.BURN_IN, cfg.N_STEP
-    T = B + cfg.SEQ_LEN + n
+    seqs = [flatten_sequence(sq) for sq in seqs]  # (what comes from the replay already is)
     S = len(seqs)
+    burn = [sq["burn_in"] for sq in seqs]
+    rows = [sq["train_len"] for sq in seqs]
+    states = [len(sq["n_nodes"]) for sq in seqs]
+    offsets = [B - b for b in burn]
 
-    offsets = [B - sq["burn_in"] for sq in seqs]
-    # Every graph of every sequence, the trained window's first: only those can get a gradient, so unroll runs
-    # the encoder's backward on just that slice (a view, no copy) instead of on all of them
-    trained, rest = [], []
-    for i, sq in enumerate(seqs):
-        for j in range(len(sq["nodes"])):
-            p = offsets[i] + j
-            (trained if B <= p < B + sq["train_len"] else rest).append((i, j, p))
-    order = trained + rest
-    nodes = [seqs[i]["nodes"][j] for i, j, _ in order]
-    Hs = [seqs[i]["H"][j] for i, j, _ in order]
+    # Every graph of every sequence, as slices of states. The trained window's first: only those can get a gradient, so unroll
+    # runs the encoder's backward on just that part (a view, no copy) instead of on all of them. Then the look-ahead, then the
+    # burn-in, which doesn't need a cell grid
+    slices = [(i, b, b + r) for i, (b, r) in enumerate(zip(burn, rows))]
+    n_grad = sum(rows)
+    slices += [(i, b + r, L) for i, (b, r, L) in enumerate(zip(burn, rows, states))]
+    n_grid = sum(states) - sum(burn)
+    slices += [(i, 0, b) for i, b in enumerate(burn)]
+    slices = [(seqs[i], i, a, b) for i, a, b in slices if b > a]
 
-    # Padded into one (graphs, max nodes, ...) batch ON THE DEVICE: only the non-zero entries (pack_sparse) are
-    # copied over. Building the padded tensors on the CPU and copying them meant ~300 MB per update for a big
-    # factory (and a CPU fill of the same size); a GPU with its own memory has to pull that over PCIe.
-    # All the index vectors go over in ONE copy (it used to be ~10 copies and ~1300 tiny CPU ops per update).
-    G = len(order)
-    n_nodes = [nd[0] for nd in nodes]
-    max_n = max(n_nodes)
-    max_e = max(H[1] for H in Hs)
-    feat = nodes[0][1]
-    xi = torch.from_numpy(np.concatenate([nd[3] for nd in nodes]).astype(np.int64))
-    hi = torch.from_numpy(np.concatenate([H[3] for H in Hs]).astype(np.int64))
-    graph_ids = torch.arange(G)
-    xg = graph_ids.repeat_interleave(torch.tensor([len(nd[3]) for nd in nodes]))
-    hg = graph_ids.repeat_interleave(torch.tensor([len(H[3]) for H in Hs]))
-    flat_ip = torch.tensor([(i, p) for i, _, p in order])
-    parts = [xg, xi[:, 0], xi[:, 1], hg, hi[:, 0], hi[:, 1], torch.tensor(n_nodes), flat_ip[:, 0], flat_ip[:, 1]]
-    xg, xi0, xi1, hg, hi0, hi1, n_nodes_d, flat_i, flat_p = \
-        torch.cat(parts).to(device).split([len(t) for t in parts])
+    def join(key, at=None):
+        """One kind of entry of all graphs in this order (at: the array that says where each state's entries are)."""
+        if at is None:
+            return np.concatenate([sq[key][a:b] for sq, _, a, b in slices])
+        return np.concatenate([sq[key][sq[at][a]:sq[at][b]] for sq, _, a, b in slices])
 
-    X = torch.zeros(G, max_n, feat, device=device)
-    X[xg, xi0, xi1] = torch.from_numpy(np.concatenate([sparse_values(nd) for nd in nodes])).to(device).float()
-    node_mask = torch.arange(max_n, device=device).unsqueeze(0) < n_nodes_d.unsqueeze(1)
-    # The conv layers only need the adjacency, the same for both nets, so it's built once here. Straight from the
-    # incidence list where possible (the dense (graphs, nodes, hyperedges) H is never built). Not on MPS: it
-    # compiles a kernel for every new tensor shape, and the sparse build's shapes change with every batch
-    # (~25 ms of compiling per update), so the Mac pads H and multiplies it out like before (~1-20 ms there).
-    if device.type == "mps":
-        Hb = torch.zeros(G, max_n, max_e, device=device)
-        Hb[hg, hi0, hi1] = 1.0
-        A = hypergraph_adjacency(Hb)
-        del Hb
-    else:
-        A = hypergraph_adjacency_sparse(hg, hi0, hi1, G, max_n, max_e)
-    hc = torch.cat([torch.cat([sq["h0"].view(1, -1) for sq in seqs]),
-                    torch.cat([sq["c0"].view(1, -1) for sq in seqs])]).to(device)
+    def lengths(at):
+        return np.concatenate([np.diff(sq[at][a:b + 1]) for sq, _, a, b in slices])
+    n_nodes = join("n_nodes")
 
+    # Trained rows: positions B .. B+train_len-1 of every sequence. For each one: the discounted reward of the next n steps, and
+    # where to bootstrap from (fewer than n steps left at the end of an episode)
+    disc = cfg.GAMMA ** np.arange(n + 1)
+    rows_p, boot_p, returns, discounts, mask_at, mask_from = [], [], [], [], [], 0
+    for sq, b, r, L in zip(seqs, burn, rows, states):
+        j = np.arange(b, b + r)                     # the states of the rows, counted in this sequence
+        n_eff = np.minimum(n, L - 1 - j)            # shorter look-ahead at the end of an episode
+        reward = np.zeros(L + n)
+        reward[:L - 1] = sq["rewards"][:L - 1]      # (nothing after the last stored state)
+        returns.append(sum(disc[k] * reward[j + k] for k in range(n)))
+        discounts.append(disc[n_eff])
+        rows_p.append(j - b)                        # unroll's output starts at position B
+        boot_p.append(j - b + n_eff)
+        mask_at.append(mask_from + sq["m_at"][j + n_eff])
+        mask_from += len(sq["m"])
+    acts = np.concatenate([sq["actions"][b:b + r].numpy() for sq, b, r in zip(seqs, burn, rows)])
+
+    ints = {"n_nodes": n_nodes, "x_len": lengths("x_at"), "h_len": lengths("h_at"),
+            "flat_i": np.concatenate([np.full(b - a, i) for _, i, a, b in slices]),
+            "flat_p": np.concatenate([np.arange(a, b) + offsets[i] for _, i, a, b in slices]),
+            "rows_i": np.repeat(np.arange(S), rows), "rows_p": np.concatenate(rows_p), "boot_p": np.concatenate(boot_p),
+            "act": acts[:, 0], "item": acts[:, 1], "rot": acts[:, 2], "cell": acts[:, 3], "mask_at": np.concatenate(mask_at)}
+    floats = {"returns": np.concatenate(returns), "discounts": np.concatenate(discounts),
+              "weights": np.ones(S) if weights is None else np.asarray(weights),
+              "h0": torch.cat([sq["h0"].view(1, -1) for sq in seqs]).numpy().ravel(),
+              "c0": torch.cat([sq["c0"].view(1, -1) for sq in seqs]).numpy().ravel()}
     return {
-        "S": S, "T": T, "offsets": offsets,
-        "flat_i": flat_i, "flat_p": flat_p, "n_grad": len(trained),
-        "X": X, "A": A, "node_mask": node_mask, "graph_shape": (G, max_n, max_e),
-        "h0": hc[:S], "c0": hc[S:],
+        "S": S, "T": B + cfg.SEQ_LEN + n, "R": n_grad, "offsets": offsets, "n_grad": n_grad, "n_grid": n_grid,
+        "graph_shape": (len(n_nodes), int(n_nodes.max()), max(sq["n_edges"] for sq in seqs)), "feat": seqs[0]["feat"],
+        "pairs": int(join("pairs").sum()), "most_items": -(-max(sq["m_most"][0] for sq in seqs) // 16) * 16,
+        "most_rotations": -(-max(sq["m_most"][1] for sq in seqs) // 16) * 16,  # (rounded up: steady shapes)
+        # The big ones go over in the small types they are stored in, the rest as one tensor per type: six copies to the GPU
+        # instead of twenty
+        "x": torch.from_numpy(join("x", "x_at")), "x_val": torch.from_numpy(join("x_val", "x_at")),
+        "h": torch.from_numpy(join("h", "h_at")), "masks": torch.from_numpy(np.concatenate([sq["m"] for sq in seqs])),
+        "ints": _one(ints, np.int32), "floats": _one(floats, np.float32),
     }
 
 
-# _lstm passes the LSTMCell's own 4 weight tensors to the fused kernel; cuDNN wants them in one block and warns
-# that it copies them over on every call. That's ~1 MB, nothing next to the rest of an update.
+def _one(arrays, dtype):
+    """(names, lengths, all of them behind each other as one tensor)"""
+    lengths = [len(v) for v in arrays.values()]
+    return list(arrays), lengths, torch.from_numpy(np.concatenate(list(arrays.values()), dtype=dtype, casting="unsafe"))
+
+
+def _graph_of(lengths, total):
+    """
+    Which graph each of `total` entries belongs to, if graph g has lengths[g] of them: the graphs that end before it, counted.
+    (What repeat_interleave does, but that crashes Python without a word on Macs: PyTorch 2.8, MPS, Dec 2026.)
+    """
+    ends = torch.zeros(total + 1, dtype=torch.int32, device=lengths.device)  # (MPS can't add up int64)
+    ends.index_add_(0, torch.cumsum(lengths, 0), torch.ones_like(lengths, dtype=torch.int32))
+    return torch.cumsum(ends, 0)[:total].long()
+
+
+def build_sequence_batch(packed, device):
+    """pack_batch's result on the device: all graphs of all sequences padded into ONE batch for the graph encoder."""
+    d = {}
+    for kind in ("ints", "floats"):
+        names, lengths, flat = packed[kind]
+        flat = to_device(flat, device)
+        d.update(zip(names, (flat.long() if kind == "ints" else flat).split(lengths)))
+    G, max_n, max_e = packed["graph_shape"]
+    # MPS compiles a kernel for every new tensor shape, and how many entries there are changes with every batch (that took longer
+    # than the update itself). So the Mac lays the graphs out on the CPU, and what its GPU gets has steady shapes
+    mps = device.type == "mps"
+    on, m = torch.device("cpu") if mps else device, packed["masks"]
+    if mps:
+        m = nn.functional.pad(m, (0, -len(m) % 2 ** 17))
+    x, x_val, h, m = *(to_device(packed[k], on) for k in ("x", "x_val", "h")), to_device(m, device)
+    xi, xf, hn, he = *x.long().unbind(1), *h.long().unbind(1)
+    xg, hg = _graph_of(d["x_len"].to(on), len(x)), _graph_of(d["h_len"].to(on), len(h))
+    # Padded ON THE DEVICE: only the non-zero entries (pack_sparse) are copied over. Building the padded tensors on the CPU and
+    # copying them meant ~300 MB per update for a big factory
+    X = torch.zeros(G, max_n, packed["feat"], device=on)
+    X[xg, xi, xf] = x_val.float()
+    X = X.to(device)
+    node_mask = torch.arange(max_n, device=device).unsqueeze(0) < d["n_nodes"].unsqueeze(1)
+    # The conv layers only need the adjacency, the same for both nets, so it's built once here. Straight from the
+    # incidence list where possible (the dense (graphs, nodes, hyperedges) H is never built). Not on MPS, again because of the
+    # shapes: the Mac pads H and multiplies it out (~1-20 ms there).
+    if mps:
+        Hb = torch.zeros(G, max_n, max_e)
+        Hb[hg, hn, he] = 1.0
+        A = hypergraph_adjacency(Hb.to(device))
+        del Hb
+    else:
+        A = hypergraph_adjacency_sparse(hg, hn, he, G, max_n, max_e, pairs=packed["pairs"])
+    S = packed["S"]
+    masks = MaskBatch(m, d["mask_at"], packed["most_items"], packed["most_rotations"])
+    return {**{k: packed[k] for k in ("S", "T", "R", "offsets", "n_grad", "n_grid", "graph_shape")},
+            **{k: d[k] for k in ("flat_i", "flat_p", "rows_i", "rows_p", "boot_p", "act", "item", "rot", "cell", "returns",
+                                 "discounts", "weights")},
+            "X": X, "A": A, "node_mask": node_mask, "masks": masks, "h0": d["h0"].view(S, -1), "c0": d["c0"].view(S, -1)}
+
+
+# cuDNN wants the LSTM's 4 weight tensors in one block (_one_block). If they ever aren't, it copies them on every call and warns
 warnings.filterwarnings("ignore", message="RNN module weights are not part of single contiguous chunk")
+
+
+def _one_block(cell):
+    """Moves an LSTMCell's weights into one block of GPU memory, like nn.LSTM does. They stay the same parameters."""
+    if not getattr(cell, "in_one_block", False):
+        with torch.no_grad():
+            torch._cudnn_rnn_flatten_weight([cell.weight_ih, cell.weight_hh, cell.bias_ih, cell.bias_hh], 4, cell.input_size,
+                                            2, cell.hidden_size, 0, 1, True, False)  # (2: LSTM)
+        cell.in_one_block = True
 
 
 def _lstm(cell, x, h, c, lengths=None):
@@ -147,16 +237,22 @@ def _lstm(cell, x, h, c, lengths=None):
     lengths (CPU, each >= 1): sequence i only runs its first lengths[i] steps.
     Returns (outputs, h, c) at the end; outputs is None with lengths.
     """
+    if x.is_cuda:
+        _one_block(cell)
     params = [cell.weight_ih, cell.weight_hh, cell.bias_ih, cell.bias_hh]
     train = torch.is_grad_enabled()  # cuDNN only keeps what backward needs in "train" mode (there's no dropout)
     hx = (h.unsqueeze(0), c.unsqueeze(0))
     if lengths is None:
         out, hn, cn = torch._VF.lstm(x, hx, params, True, 1, 0.0, train, False, True)
         return out, hn[0], cn[0]
-    pk = pack_padded_sequence(x, lengths, batch_first=True, enforce_sorted=False)
-    hx = (hx[0][:, pk.sorted_indices], hx[1][:, pk.sorted_indices])
+    # Longest first, as cuDNN wants it. Sorted here and not in pack_padded_sequence: that one waits for the GPU
+    order = sorted(range(len(lengths)), key=lambda i: -lengths[i])
+    back = sorted(range(len(order)), key=order.__getitem__)
+    order, back = to_device(torch.tensor([order, back]), x.device)
+    pk = pack_padded_sequence(x[order], sorted(lengths, reverse=True), batch_first=True, enforce_sorted=True)
+    hx = (hx[0][:, order], hx[1][:, order])
     _, hn, cn = torch._VF.lstm(pk.data, pk.batch_sizes, hx, params, True, 1, 0.0, train, False)
-    return None, hn[0][pk.unsorted_indices], cn[0][pk.unsorted_indices]
+    return None, hn[0][back], cn[0][back]
 
 
 def unroll(net, batch, burn_in):
@@ -168,25 +264,25 @@ def unroll(net, batch, burn_in):
     grids (S, T - burn_in, cell_channels, GRID, GRID), so position p is at index p - burn_in (the burn-in outputs
     were never used, so they aren't kept).
     """
-    X, A, mask, k = batch["X"], batch["A"], batch["node_mask"], batch["n_grad"]
+    X, A, mask, k, n_grid = batch["X"], batch["A"], batch["node_mask"], batch["n_grad"], batch["n_grid"]
     if torch.is_grad_enabled() and k < X.shape[0]:
         # Burn-in and look-ahead graphs never get a gradient (the first run without one, the second are only
-        # bootstrapped from, detached), so they skip the backward: build_sequence_batch put the others first
+        # bootstrapped from, detached), so they skip the backward: pack_batch put the others first
         part = lambda t, sl: None if t is None else t[sl]
         g_grad, grid_grad = net.embed_graphs(X[:k], None, mask=mask[:k], A=part(A, slice(None, k)))
         with torch.no_grad():
-            g_rest, grid_rest = net.embed_graphs(X[k:], None, mask=mask[k:], A=part(A, slice(k, None)))
+            g_rest, grid_rest = net.embed_graphs(X[k:], None, mask=mask[k:], A=part(A, slice(k, None)),
+                                               n_grid=n_grid - k)
         g_flat, grid_flat = torch.cat([g_grad, g_rest]), torch.cat([grid_grad, grid_rest])
     else:
-        g_flat, grid_flat = net.embed_graphs(X, None, mask=mask, A=A)
+        g_flat, grid_flat = net.embed_graphs(X, None, mask=mask, A=A, n_grid=n_grid)
     S, T = batch["S"], batch["T"]
     g = torch.zeros(S, T, g_flat.shape[-1], device=g_flat.device, dtype=g_flat.dtype)
     g = g.index_put((batch["flat_i"], batch["flat_p"]), g_flat)
     # The cell grids (FactorioHGNN.get_map_q) the same way, but only from burn_in on: the heads never look at
-    # burn-in states
-    keep = batch["flat_p"] >= burn_in
+    # burn-in states (which come last)
     grid = torch.zeros(S, T - burn_in, *grid_flat.shape[1:], device=grid_flat.device, dtype=grid_flat.dtype)
-    grid = grid.index_put((batch["flat_i"][keep], batch["flat_p"][keep] - burn_in), grid_flat[keep])
+    grid = grid.index_put((batch["flat_i"][:n_grid], batch["flat_p"][:n_grid] - burn_in), grid_flat)
 
     h, c = batch["h0"], batch["c0"]
     with torch.no_grad():
@@ -200,9 +296,8 @@ def unroll(net, batch, burn_in):
             run = [i for i, o in enumerate(offs) if o < burn_in]
             if run:
                 dev = g.device
-                idx = torch.tensor(run, device=dev)
-                t_idx = (torch.tensor([offs[i] for i in run], device=dev).unsqueeze(1)
-                         + torch.arange(burn_in, device=dev)).clamp(max=T - 1)
+                idx, first = to_device(torch.tensor([run, [offs[i] for i in run]]), dev)
+                t_idx = (first.unsqueeze(1) + torch.arange(burn_in, device=dev)).clamp(max=T - 1)
                 _, h_run, c_run = _lstm(net.lstm, g[idx.unsqueeze(1), t_idx], h[idx], c[idx],
                                         lengths=[burn_in - offs[i] for i in run])
                 h, c = h.clone(), c.clone()
@@ -216,46 +311,32 @@ def unroll(net, batch, burn_in):
 
 
 @torch.no_grad()
-def masked_greedy_value(policy_net, target_net, p_h, t_h, p_grid, t_grid, masks, device, walk_to=False):
+def masked_greedy_value(policy_net, target_net, p_h, t_h, p_grid, t_grid, masks, walk_to=False):
     """
     Masked double-DQN value of a batch of states: the policy net picks the (legal) action head by head, exactly
     like train_dqn.select_action does when playing, and the target net evaluates that choice.
-    p_grid / t_grid: each net's cell grids of the same states (FactorioHGNN.get_map_q). walk_to: see head_usage.
+    p_grid / t_grid: each net's cell grids of the same states (FactorioHGNN.get_map_q). masks: replay.MaskBatch of them.
+    walk_to: see head_usage.
     Value = mean over the heads that action uses.
     """
     R = p_h.shape[0]
-    ar = torch.arange(R, device=device)
-    acts, items = masks_fixed(masks)  # replay.pack_masks arrays
-    act_m = torch.as_tensor(acts, device=device)
-    item_m_all = torch.as_tensor(items, device=device)
+    ar = torch.arange(R, device=p_h.device)
 
-    # Guard against all-False rows so argmax always lands on a legal index
-    act_m[~act_m.any(dim=1), WAIT] = True  # wait is always legal
-    next_act = policy_net.get_action_q(p_h).masked_fill(~act_m, -1e9).argmax(dim=1)
+    def legal(m, fallback):  # Guard against all-False rows so argmax always lands on a legal index
+        m[:, fallback] |= ~m.any(dim=1)
+        return m
 
-    item_m = item_m_all[ar, next_act]
-    item_m[~item_m.any(dim=1), 0] = True
-    next_item = policy_net.get_item_q(p_h, next_act).masked_fill(~item_m, -1e9).argmax(dim=1)
+    next_act = policy_net.get_action_q(p_h).masked_fill(~legal(masks.actions(), WAIT), -1e9).argmax(dim=1)  # wait: always legal
+    next_item = policy_net.get_item_q(p_h, next_act).masked_fill(~legal(masks.items(next_act), 0), -1e9).argmax(dim=1)
 
     # Cells: per-action default, overridden by the item-specific mask (build placement, insert targets)
-    # (built on the CPU and copied once: a copy per row was ~120 tiny transfers per update)
-    na, ni = next_act.tolist(), next_item.tolist()
-    space_m = torch.as_tensor(np.stack([masks_cells(masks[r], na[r], ni[r]) for r in range(R)]), device=device)
-    space_m[~space_m.any(dim=1), 0] = True
-
     p_map, p_feats = policy_net.get_map_q(p_h, next_act, next_item, p_grid)
-    next_map = p_map.view(R, -1).masked_fill(~space_m, -1e9).argmax(dim=1)
+    next_map = p_map.view(R, -1).masked_fill(~legal(masks.cells(next_act, next_item), 0), -1e9).argmax(dim=1)
     p_rot = policy_net.get_rot_q(p_h, next_act, next_item, p_feats, next_map)
 
     # Rotation last, like select_action: only rotations that fit on the chosen cell
-    rot_m = np.ones((R, 4), dtype=np.bool_)
-    for r, cell in enumerate(next_map.tolist()):
-        packed = masks_rotations(masks[r], ni[r]) if na[r] == BUILD else None
-        if packed is not None:
-            allowed = packed_rotations(packed, cell)
-            if allowed.any():
-                rot_m[r] = allowed
-    next_rot = p_rot.masked_fill(~torch.as_tensor(rot_m, device=device), -1e9).argmax(dim=1)
+    rot_m = masks.rotations(next_item, next_map) | (next_act != BUILD)[:, None]
+    next_rot = p_rot.masked_fill(~rot_m, -1e9).argmax(dim=1)
 
     t_act = target_net.get_action_q(t_h)
     t_item = target_net.get_item_q(t_h, next_act)
@@ -270,73 +351,73 @@ def masked_greedy_value(policy_net, target_net, p_h, t_h, p_grid, t_grid, masks,
     return q / (1.0 + uses_item + uses_rot + uses_map)
 
 
+class Update:
+    """A gradient step the GPU is working on. result() waits for it: (loss, trained rows, new priority per sequence, stats)."""
+    def __init__(self, out, rows):
+        self.rows, self.done = rows, None
+        if out.device.type == "cuda":  # the numbers are on their way back before anybody asks for them
+            self.out = torch.empty(out.shape, dtype=out.dtype, pin_memory=True).copy_(out, non_blocking=True)
+            self.done = torch.cuda.Event()
+            self.done.record()
+        else:
+            self.out = out
+
+    def result(self):
+        if self.done is not None:
+            self.done.synchronize()
+        out, k = self.out.cpu().numpy(), len(UPDATE_STATS) + 1
+        return float(out[0]), self.rows, out[k:].copy(), dict(zip(UPDATE_STATS, out[1:k].tolist()))
+
+
 def sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weights=None):
     """
-    One gradient step on a batch of sequences with n-step double-DQN targets.
+    One gradient step on a batch of sequences with n-step double-DQN targets, start to end.
     weights: importance weight per sequence (prioritized replay), None = all 1.
     Returns (loss, number of trained rows, new priority per sequence as a numpy array, stats), stats being a dict
     of floats for learner.csv (UPDATE_STATS).
     """
+    return start_update(policy_net, target_net, optimizer, pack_batch(seqs, cfg, weights), cfg, device).result()
+
+
+def start_update(policy_net, target_net, optimizer, packed, cfg, device):
+    """Hands the GPU a whole gradient step (packed: pack_batch) and returns it as an Update, without waiting for it."""
     # cuDNN (the fused LSTM in unroll) is allowed to use TF32 by default, i.e. ~3 significant digits on an A100.
     # The step-by-step LSTMCell it replaced ran in full fp32 (plain matmuls don't use TF32 by default), so it's
     # switched off for the whole update: the backward runs inside, and it reads the flag again.
     tf32 = torch.backends.cudnn.allow_tf32
     torch.backends.cudnn.allow_tf32 = False
     try:
-        return _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weights)
+        return _start_update(policy_net, target_net, optimizer, packed, cfg, device)
     finally:
         torch.backends.cudnn.allow_tf32 = tf32
 
 
-def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weights=None):
-    B, n, gamma = cfg.BURN_IN, cfg.N_STEP, cfg.GAMMA
+def _start_update(policy_net, target_net, optimizer, packed, cfg, device):
+    B = cfg.BURN_IN
     walk_to = bool(getattr(cfg, "WALK_TO_PLACES", False))
     rescale = bool(getattr(cfg, "VALUE_RESCALE", False))
-    batch = build_sequence_batch(seqs, cfg, device)
+    batch = build_sequence_batch(packed, device)
 
     h_online, grid_online = unroll(policy_net, batch, B)  # with gradient on the trained window
     with torch.no_grad():
         h_target, grid_target = unroll(target_net, batch, B)
 
-    # Trained rows: positions B .. B+train_len-1 of every sequence. For each one: the discounted reward of the
-    # next n steps, and where to bootstrap from (fewer than n steps left at the end of an episode)
-    rows_i, rows_p, boot_p, returns, discounts, actions, boot_masks = [], [], [], [], [], [], []
-    disc = [gamma ** k for k in range(n + 1)]
-    for i, sq in enumerate(seqs):
-        off = batch["offsets"][i]
-        last = off + len(sq["nodes"]) - 1           # last stored state of this sequence
-        rewards = sq["rewards"].tolist()
-        for p in range(B, B + sq["train_len"]):
-            j = p - off
-            n_eff = min(n, last - p)                # shorter look-ahead at the end of an episode
-            ret = sum(disc[k] * rewards[j + k] for k in range(n_eff))
-            rows_i.append(i)
-            rows_p.append(p - B)                    # unroll's output starts at position B
-            boot_p.append(p + n_eff - B)
-            returns.append(ret)
-            discounts.append(disc[n_eff])
-            boot_masks.append(sq["masks"][j + n_eff])
-        actions.append(sq["actions"][B - off:B - off + sq["train_len"]])  # the same rows, one slice per sequence
-
-    # One copy each for the indices and the targets' constants (was one per list)
-    ri, rp, bp = torch.tensor([rows_i, rows_p, boot_p]).to(device)
-    ret_t, disc_t = torch.tensor([returns, discounts], dtype=torch.float32).to(device)
-    R = len(rows_i)
+    ri, rp, bp = batch["rows_i"], batch["rows_p"], batch["boot_p"]  # the trained rows and where they bootstrap from
+    R = batch["R"]
     ar = torch.arange(R, device=device)
 
     # Target: n-step return + discounted masked double-DQN value of the state n steps later
     with torch.no_grad():
         boot_value = masked_greedy_value(policy_net, target_net,
                                          h_online[ri, bp].detach(), h_target[ri, bp],
-                                         grid_online[ri, bp].detach(), grid_target[ri, bp], boot_masks, device, walk_to)
+                                         grid_online[ri, bp].detach(), grid_target[ri, bp], batch["masks"], walk_to)
         if rescale:  # the networks talk in squeezed values, the rewards are real points
             boot_value = unsqueeze(boot_value)
-        target_vals = ret_t + disc_t * boot_value
+        target_vals = batch["returns"] + batch["discounts"] * boot_value
         if rescale:
             target_vals = squeeze(target_vals)
 
-    actions_t = torch.cat(actions).to(device)
-    act_idx, item_idx, rot_idx, map_idx = actions_t[:, 0], actions_t[:, 1], actions_t[:, 2], actions_t[:, 3]
+    act_idx, item_idx, rot_idx, map_idx = batch["act"], batch["item"], batch["rot"], batch["cell"]
 
     # Online Q-values conditioned on the action/item that was ACTUALLY taken
     h = h_online[ri, rp]
@@ -352,8 +433,8 @@ def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weigh
     sel_map = q_map.view(R, -1)[ar, map_idx]
 
     # Importance weight of each row's sequence (prioritized replay); all 1 for uniform replay
-    S = len(seqs)
-    w = torch.ones(R, device=device) if weights is None else torch.as_tensor(weights, dtype=torch.float32).to(device)[ri]
+    S = batch["S"]
+    w = batch["weights"][ri]
 
     # Each head's loss is averaged over the rows that use it, so e.g. the rotation head (build only) isn't
     # diluted by all the walking and mining
@@ -395,13 +476,11 @@ def _sequence_update(policy_net, target_net, optimizer, seqs, cfg, device, weigh
         if rescale:  # learner.csv in real points, so runs with and without it can be compared
             q_taken, target_vals = unsqueeze(q_taken), unsqueeze(target_vals)
             td = (q_taken - target_vals).abs()
-        # Everything for learner.csv in the same single copy as the priorities (every .item() waits for the GPU)
+        # Everything for learner.csv in the same single copy as the priorities
         stats = torch.stack([loss.detach(), loss_act.detach(), loss_item.detach(), loss_rot.detach(),
                              loss_map.detach(), grad_norm.detach().float(), q_taken.mean(), target_vals.mean(),
                              boot_value.mean(), td.mean(), torch.quantile(td, 0.95)])
-        out = torch.cat([stats, priorities]).cpu().numpy()
-    k = len(UPDATE_STATS) + 1
-    return float(out[0]), R, out[k:], dict(zip(UPDATE_STATS, out[1:k].tolist()))
+        return Update(torch.cat([stats, priorities]), R)
 
 
 # What sequence_update reports per update besides the loss (in this order), averaged per learner.csv row:

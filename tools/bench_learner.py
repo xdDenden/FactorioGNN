@@ -64,11 +64,11 @@ def synthetic_seqs(count, nodes, edges, cfg, rng):
 
 
 def timed_update(policy, target, opt, seqs, cfg, dev, parts):
-    """Times batch building and the unroll on their own, then a full train_dqn.sequence_update; the rest of the
+    """Times batch building and the unroll on their own, then a full dqn_update.sequence_update; the rest of the
     update (targets, masked greedy value, losses, backward, optimizer step) is the difference."""
     t = time.perf_counter
     sync(dev); t0 = t()
-    batch = T.build_sequence_batch(seqs, cfg, dev)
+    batch = T.build_sequence_batch(T.pack_batch(seqs, cfg), dev)
     sync(dev); t1 = t()
     with torch.no_grad():
         T.unroll(policy, batch, cfg.BURN_IN)
@@ -82,6 +82,26 @@ def timed_update(policy, target, opt, seqs, cfg, dev, parts):
     parts["targets, losses, backward, step"].append(max(0.0, full - build - unroll))
     parts["TOTAL per update"].append(full)
     return batch
+
+
+def in_training(policy, target, opt, draw, cfg, dev, count):
+    """
+    How the learner really does it (train_dqn.learner_loop): the next batch is packed while the GPU works on the last one.
+    ms per update: (all of it, packing on the CPU, handing it to the GPU, waiting for the GPU). If the last one is ~0 the CPU
+    sets the pace, otherwise the GPU does. (Handing over takes longer too when the GPU has enough to do already.)
+    """
+    t, spent, last = time.perf_counter, [0.0, 0.0, 0.0], None
+    sync(dev); start = t()
+    for _ in range(count):
+        t0 = t(); packed = T.pack_batch(draw(), cfg)
+        t1 = t(); update = T.start_update(policy, target, opt, packed, cfg, dev)
+        t2 = t()
+        if last is not None:
+            last.result()
+        last = update
+        spent = [a + b for a, b in zip(spent, (t1 - t0, t2 - t1, t() - t2))]
+    last.result()
+    return [1000 * x / count for x in (t() - start, *spent)]
 
 
 def main():
@@ -135,6 +155,7 @@ def main():
                  ("large factory (250 nodes x 1200 hyperedges)", synthetic_seqs(24, 250, 1200, cfg, rng))]
 
     for name, buf in cases:
+        buf = [R.flatten_sequence(q) for q in buf]  # as the replay stores them
         policy, target = (FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM,
                                        cell_view=cfg.CELL_VIEW).to(dev) for _ in range(2))
         target.load_state_dict(policy.state_dict())
@@ -152,7 +173,10 @@ def main():
               f"(X + A = {mb:.0f} MB) on {dev}")
         for k, v in parts.items():
             print(f"  {k:38s} {1000 * np.median(v):8.1f} ms")
-        print(f"  -> {1 / np.median(parts['TOTAL per update']):.2f} updates/s")
+        total, pack, hand, wait = in_training(policy, target, opt, lambda: random.sample(buf, min(seqs_per_batch, len(buf))),
+                                              cfg, dev, max(10, args.updates))
+        print(f"  {'IN TRAINING, one after the other':38s} {total:8.1f} ms = {1000 / total:.1f} updates/s "
+              f"(CPU packs {pack:.1f}, hands over {hand:.1f}, waits for the GPU {wait:.1f})")
 
 
 if __name__ == "__main__":

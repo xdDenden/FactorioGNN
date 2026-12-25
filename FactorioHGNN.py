@@ -237,7 +237,7 @@ def hypergraph_adjacency(H):
     return torch.bmm(H_norm, H.transpose(1, 2))  # (B, N, N)
 
 
-def hypergraph_adjacency_sparse(g, node, edge, G, N, E):
+def hypergraph_adjacency_sparse(g, node, edge, G, N, E, pairs=None):
     """
     hypergraph_adjacency of a padded batch (G, N, N), built from the incidence list (graph, node, hyperedge) of all
     graphs instead of from the dense (G, N, E) H: it only touches pairs of nodes that share a hyperedge, so it
@@ -245,6 +245,8 @@ def hypergraph_adjacency_sparse(g, node, edge, G, N, E):
     for 6 sequences of a big factory) never exists. Same values as the dense version (same degrees, same
     products), only the order in which a pair's shared hyperedges are summed can differ (float rounding).
     g, node, edge: long tensors on the target device, one entry per non-zero of H (no duplicates).
+    pairs: sum of hyperedge sizes squared, if the caller knows it (dqn_update.pack_batch). Then the CPU doesn't have to wait
+    for the GPU in here.
     """
     dev = g.device
     if N == 0 or E == 0:
@@ -252,22 +254,24 @@ def hypergraph_adjacency_sparse(g, node, edge, G, N, E):
     A = torch.zeros(G, N, N, device=dev)
     if len(g) == 0:
         return A
-    deg_e = torch.bincount(g * E + edge, minlength=G * E)  # nodes per hyperedge
-    deg_v = torch.bincount(g * N + node, minlength=G * N)  # hyperedges per node
+    one = torch.ones_like(g)
+    ge, gn = g * E + edge, g * N + node
+    deg_e = torch.zeros(G * E, dtype=torch.long, device=dev).scatter_add_(0, ge, one)  # nodes per hyperedge
+    deg_v = torch.zeros(G * N, dtype=torch.long, device=dev).scatter_add_(0, gn, one)  # hyperedges per node
     d_e_inv = torch.pow(deg_e.to(A.dtype) + 1e-6, -1.0)
     d_v_inv = torch.pow(deg_v.to(A.dtype) + 1e-6, -1.0)
 
     # Every incidence (i, e) is paired with every incidence (j, e) of the same hyperedge -> A[i, j] += 1/d_i * 1/d_e
-    key, order = torch.sort(g * E + edge, stable=True)  # grouped by hyperedge
+    key, order = torch.sort(ge, stable=True)             # grouped by hyperedge
     ns = node[order]
     size = deg_e[key]                                    # size of the hyperedge each incidence is in
     start = (torch.cumsum(deg_e, 0) - deg_e)[key]        # where that hyperedge's group starts in `order`
-    P = int(size.sum())                                  # number of pairs (one sync, fine: the GPU is idle here)
+    P = int(size.sum()) if pairs is None else int(pairs)
     first = torch.repeat_interleave(torch.arange(len(key), device=dev), size, output_size=P)
-    k = torch.arange(P, device=dev) - torch.repeat_interleave(torch.cumsum(size, 0) - size, size, output_size=P)
+    k = torch.arange(P, device=dev) - (torch.cumsum(size, 0) - size)[first]
     gi, i, j = key[first] // E, ns[first], ns[start[first] + k]
     val = d_v_inv[gi * N + i] * d_e_inv[key[first]]
-    return A.index_put_((gi, i, j), val, accumulate=True)
+    return A.view(-1).index_add_(0, (gi * N + i) * N + j, val).view(G, N, N)
 
 
 class HypergraphConv(nn.Module):
@@ -450,13 +454,14 @@ class FactorioHGNN(nn.Module):
         h_n, c_n = self.lstm(g, hidden_state)
         return h_n, (h_n, c_n), grid
 
-    def embed_graphs(self, x, H, mask=None, A=None):
+    def embed_graphs(self, x, H, mask=None, A=None, n_grid=None):
         """
         The non-recurrent part: node features + incidence matrix -> one pooled vector per graph, and the
         graph's nodes on the view grid (cells_of_nodes) for the cell head.
         x: (N, F) or (B, N, F), H: (N, E) or (B, N, E), mask: (B, N) for padded batches.
         A: hypergraph_adjacency(H), if the caller already has it (the learner computes it once for both nets).
-        Returns (g (B, hidden), grid (B, cell_channels, GRID, GRID)).
+        n_grid: only the first n_grid graphs get a cell grid (the learner's warm-up states don't need one).
+        Returns (g (B, hidden), grid (B or n_grid, cell_channels, GRID, GRID)).
         The sequence learner embeds every graph of every sequence in ONE batched call with this,
         then runs only the LSTM over the sequences (dqn_update.unroll).
         """
@@ -467,6 +472,8 @@ class FactorioHGNN(nn.Module):
         g = self.attention_pool(x_emb, mask=mask)
         if g.dim() == 1:
             g = g.unsqueeze(0)
+        if n_grid is not None:
+            x, x_emb, mask = x[:n_grid], x_emb[:n_grid], None if mask is None else mask[:n_grid]
         return g, self.cells_of_nodes(x, x_emb, mask)
 
     def cells_of_nodes(self, x, x_emb, mask=None):
