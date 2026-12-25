@@ -25,6 +25,7 @@ end
 --   fuel_item    : which fuel is in it (a burner fuel slot holds one item type)
 --   input_count  : items waiting to be processed (furnace source / assembler input / lab input)
 --   input_item   : item in the furnace source slot (furnaces only accept one item type at a time)
+--   input_items  : {item = count} of an assembler's ingredients (which one has run out, for stage 4's next missing item)
 --   output_count : finished items ready to be taken (furnace result / assembler output)
 local function add_inventory_info(entity, entity_data)
     local fuel_ok, fuel = pcall(function() return entity.get_fuel_inventory() end)
@@ -38,7 +39,17 @@ local function add_inventory_info(entity, entity_data)
         entity_data.input_item = inv_first_item(src)
         entity_data.output_count = inv_count(entity.get_inventory(defines.inventory.furnace_result))
     elseif entity.type == "assembling-machine" then
-        entity_data.input_count = inv_count(entity.get_inventory(defines.inventory.assembling_machine_input))
+        local input = entity.get_inventory(defines.inventory.assembling_machine_input)
+        entity_data.input_count = inv_count(input)
+        if input and input.valid and not input.is_empty() then
+            entity_data.input_items = {}
+            for i = 1, #input do
+                local stack = input[i]
+                if stack.valid_for_read then
+                    entity_data.input_items[stack.name] = (entity_data.input_items[stack.name] or 0) + stack.count
+                end
+            end
+        end
         entity_data.output_count = inv_count(entity.get_inventory(defines.inventory.assembling_machine_output))
     elseif entity.type == "lab" then
         entity_data.input_count = inv_count(entity.get_inventory(defines.inventory.lab_input))

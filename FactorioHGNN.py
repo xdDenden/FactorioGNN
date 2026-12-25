@@ -30,10 +30,12 @@ N_ROTATIONS = 4 + 1  # 0 = no rotation reported, 1..4 = the four directions
 # total). The player node uses the item block for its inventory; buildings leave it empty.
 # continuous: x, y, energy, is_crafting, log products_finished, log fuel, log input, log output
 # (player node: x, y, -, log10(1 + hand crafts queued), the rest 0)
-# task block (stages.py, the SAME on every node, see write_task_block): stage one-hot (3 stages + "all done"),
+# task block (stages.py, the SAME on every node, see write_task_block): stage one-hot (4 stages, "all done" shares the
+# last slot: then the progress is 1 and there's no next item. So stage 4 didn't change the input's size, and weights from
+# before it still load),
 # progress of the stage (0..1), the next missing item one-hot (slot 0 = none)
 N_CONTINUOUS_FEATURES = 8
-N_STAGE_SLOTS = 4  # stages.N_STAGES + 1 (asserted in environment.py, which knows both)
+N_STAGE_SLOTS = 4  # stages.N_STAGES (asserted in environment.py, which knows both)
 ENTITY_FEATURE_DIM = (
         N_CONTINUOUS_FEATURES +
         N_MACHINE_TYPES +
@@ -74,10 +76,12 @@ def create_grid_hypergraph(entities: List[Any], grid_size: int = 4) -> torch.Ten
 
     cell_to_edge_id = {cell_id: i for i, cell_id in enumerate(grid.keys())}
     H = torch.zeros((num_nodes, num_hyperedges))
+    out = H.numpy()  # H's own memory, just quicker to write to (see preprocess_features_for_gnn)
 
     for cell_id, node_indices in grid.items():
         edge_id = cell_to_edge_id[cell_id]
-        H[node_indices, edge_id] = 1.0
+        for i in node_indices:
+            out[i, edge_id] = 1.0
 
     return H
 
@@ -125,50 +129,53 @@ def preprocess_features_for_gnn(feature_list: List[Dict[str, Any]],
     num_entities = len(feature_list)
     total_nodes = num_entities + (1 if player_info else 0)
     output_tensor = torch.zeros((total_nodes, FEATURE_DIM))
+    # The tensor's own memory as a numpy array: what's written to `out` is in the tensor. Setting a single number costs torch
+    # ~25x what it costs numpy, and that's 13 numbers per node, on every step of every actor
+    out = output_tensor.numpy()
 
     for i, features in enumerate(feature_list):
         # Continuous
-        output_tensor[i, 0] = features.get('x') or 0.0
-        output_tensor[i, 1] = features.get('y') or 0.0
-        output_tensor[i, 2] = float(features.get('energy') or 0.0)
-        output_tensor[i, 3] = float(features.get('is_crafting') or 0.0)
-        output_tensor[i, 4] = math.log10(1.0 + float(features.get('products_finished') or 0.0))
+        out[i, 0] = features.get('x') or 0.0
+        out[i, 1] = features.get('y') or 0.0
+        out[i, 2] = float(features.get('energy') or 0.0)
+        out[i, 3] = float(features.get('is_crafting') or 0.0)
+        out[i, 4] = math.log10(1.0 + float(features.get('products_finished') or 0.0))
         # Machine contents: without these the agent cannot tell an empty furnace from a full one
-        output_tensor[i, 5] = math.log10(1.0 + float(features.get('fuel_count') or 0.0))
-        output_tensor[i, 6] = math.log10(1.0 + float(features.get('input_count') or 0.0))
-        output_tensor[i, 7] = math.log10(1.0 + float(features.get('output_count') or 0.0))
+        out[i, 5] = math.log10(1.0 + float(features.get('fuel_count') or 0.0))
+        out[i, 6] = math.log10(1.0 + float(features.get('input_count') or 0.0))
+        out[i, 7] = math.log10(1.0 + float(features.get('output_count') or 0.0))
 
         # One-hot blocks. "Not reported" (None) is slot 0. It used to be the LAST slot of each block, which is a
         # real category there (status 16 = not_plugged_in, mining 5 = crude-oil, recipe 51 = chemical-science-pack),
         # so e.g. every machine without a recipe looked like it was making chemical science >_<
         current_idx = N_CONTINUOUS_FEATURES
 
-        output_tensor[i, current_idx + (features.get('machine') or 0)] = 1.0
+        out[i, current_idx + (features.get('machine') or 0)] = 1.0
         current_idx += N_MACHINE_TYPES
 
-        output_tensor[i, current_idx + (features.get('status') or 0)] = 1.0
+        out[i, current_idx + (features.get('status') or 0)] = 1.0
         current_idx += N_STATUS_TYPES
 
-        output_tensor[i, current_idx + (features.get('mining_target') or 0)] = 1.0
+        out[i, current_idx + (features.get('mining_target') or 0)] = 1.0
         current_idx += N_MINING_TARGETS
 
-        output_tensor[i, current_idx + (features.get('recipe') or 0)] = 1.0
+        out[i, current_idx + (features.get('recipe') or 0)] = 1.0
         current_idx += N_RECIPES
 
         current_idx += N_ITEM_TYPES  # the item block is the player's inventory, empty for buildings
 
         rotation_val = features.get('rotation')
         rot_idx = (rotation_val + 1) if rotation_val is not None else 0
-        output_tensor[i, current_idx + rot_idx] = 1.0
+        out[i, current_idx + rot_idx] = 1.0
 
     # The player is the last node: position, hand crafting queue, inventory (log counts in the item block)
     if player_info:
         p_idx = num_entities
-        output_tensor[p_idx, 0] = player_info.get('x', 0.0)
-        output_tensor[p_idx, 1] = player_info.get('y', 0.0)
+        out[p_idx, 0] = player_info.get('x', 0.0)
+        out[p_idx, 1] = player_info.get('y', 0.0)
         # The machines' is_crafting slot: is the player crafting, and how much (log so a queue of 5 drills
         # with their gears doesn't dwarf the rest)
-        output_tensor[p_idx, 3] = math.log10(1.0 + float(player_info.get('crafting', 0) or 0))
+        out[p_idx, 3] = math.log10(1.0 + float(player_info.get('crafting', 0) or 0))
 
         item_start_idx = (N_CONTINUOUS_FEATURES +
                           N_MACHINE_TYPES +
@@ -179,7 +186,7 @@ def preprocess_features_for_gnn(feature_list: List[Dict[str, Any]],
         inventory = player_info.get('inventory', {})
         for item_id, count in inventory.items():
             if 0 < item_id < N_ITEM_TYPES:
-                output_tensor[p_idx, item_start_idx + item_id] = math.log10(1.0 + float(count))
+                out[p_idx, item_start_idx + item_id] = math.log10(1.0 + float(count))
 
     return output_tensor
 

@@ -57,8 +57,8 @@ def translateGNNtoFactorio(x, y, action, item, rotation, receiver, verbose) -> s
 
         if reply and "ERROR" in reply:
             full_log += f" [FAILED: {reply.strip()}]"
-        elif action == DECONSTRUCT and reply:
-            full_log += f" [{reply.strip()}]"  # what got picked up (the env counts it per building)
+        elif action in (DECONSTRUCT, INSERT_INTO) and reply:
+            full_log += f" [{reply.strip()}]"  # what got picked up, or how much went in (the env keeps count of both)
 
     except Exception as e:
         full_log += f" [FAILED: {e}]"

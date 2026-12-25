@@ -1,9 +1,13 @@
 """
-Stages: from an empty inventory to a small burner factory, as three goals in a row (Dec 18 2026).
+Stages: from an empty inventory to a small factory, as four goals in a row (Dec 18 2026, the fourth since Dec 24).
 
     1 gather     enough resources for a few drills and furnaces, plus coal (STAGE1, with slack for mistakes)
     2 automate   burner drill -> furnace chains that make iron AND copper plates by themselves
     3 assemble   an assembling machine with power that makes items by itself (fed by an inserter, not by hand)
+    4 circuits   two assembling machines in a row: one makes copper cable, an inserter hands it to the next one, and
+                 that makes green circuits (Config.STAGE4). The first thing here that deserves the name factory: a
+                 product out of both metals, and nobody carries anything between the two machines. The plates may still
+                 come by hand: iron and copper are 71 tiles apart, belts that long are a job for later
 
 Power itself is left out for now: when stage 3 starts he is handed ONE electric-energy-interface (the base game's
 endless generator, control.lua /power_tier) and assemblers count as researched, so the job is to place it and to
@@ -37,8 +41,8 @@ from collections import Counter
 
 from ActionMasking import RECIPES, RECIPE_YIELD, NOT_HAND_CRAFTABLE, LOCKED_UNTIL_STAGE3  # noqa: F401
 
-STAGES = ("gather", "automate", "assemble")
-N_STAGES = len(STAGES)  # stage index 0..2 while working on it, N_STAGES once everything is done
+STAGES = ("gather", "automate", "assemble", "circuits")
+N_STAGES = len(STAGES)  # stage index 0..3 while working on it, one more once everything is done (StageTracker.n)
 
 # Stage 1: resources for this many drills and furnaces (in whatever form: ore doesn't count, plates, gears,
 # furnaces and drills do, in his inventory or already built) and this much fuel in the inventory.
@@ -59,6 +63,11 @@ STAGE2 = {"drills": 2, "auto_plates": 10}
 # An assembler stops with "output full" after 3 gears if nothing takes them out (checked live, 2.0.72), so 10 also
 # means emptying it: by hand (TAKE, he needs the gears anyway) or with an inserter on the output side
 STAGE3 = {"assembler_products": 10}
+
+# Stage 4: this many green circuits from an assembler that gets its copper cable from another assembler, through an
+# inserter that has worked (environment._fed_with_cables). 10 circuits = 30 cables = 15 copper plates + 10 iron plates
+STAGE4 = {"circuits": 10}
+CABLE, CIRCUIT = "copper-cable", "electronic-circuit"
 
 SMELTED = {"iron-plate": "iron-ore", "copper-plate": "copper-ore", "stone-brick": "stone"}  # plate <- ore
 RAW = {"iron-ore", "copper-ore", "stone", "coal", "wood"}                                   # MINE gives these
@@ -136,9 +145,22 @@ class StageTracker:
         assembler_powered an assembler of his has power right now
         assembler_worked  an assembler of his has worked this episode (hand-fed counts)
         assembler_auto    items made by assemblers while automated (fed by an inserter that worked) this episode
+    and for stage 4 (only looked at if n_stages is 4):
+        plates_in         plates his furnaces hold right now, as ore or finished ("iron-plate", ...)
+        powered           how many of his assemblers have power right now
+        recipes           {recipe: how many powered assemblers are set to it}
+        lacks             plates a cable or circuit assembler of his has run out of
+        assembler_made    {recipe: items} his assemblers made this episode (hand-fed counts)
+        cables_fed        an inserter hands cable from one assembler to another one that makes circuits
+        chained           circuits made that way this episode
+
+    n_stages: how many stages this run has, 3 = without stage 4 (Config.STAGE4 False).
+    inserter_rung: Config.INSERTER_RUNG. The next item is the inserter in his hands as long as nothing feeds the assembler.
     """
 
-    def __init__(self):
+    def __init__(self, n_stages=N_STAGES, inserter_rung=True):
+        self.n = int(n_stages)
+        self.inserter_rung = bool(inserter_rung)
         self.stage = 0
         # Records per stage, one per PART of its goal (stage 1: iron, stone, fuel). A new record of a part pays,
         # and the parts don't offset each other: with one record over the sum, the coal he burns to smelt took
@@ -176,6 +198,11 @@ class StageTracker:
         s=None: zeros (only how many parts there are)."""
         if s is None:
             return [0.0] * (3 if k < 2 else 4)
+        if k == 3:
+            # stage 4: an assembler makes cable, one has made a circuit, an inserter hands the cable over, and the circuits
+            made = s["assembler_made"]
+            return [0.15 * (made.get(CABLE, 0) > 0), 0.15 * (made.get(CIRCUIT, 0) > 0), 0.2 * bool(s["cables_fed"]),
+                    0.5 * min(1.0, s["chained"] / STAGE4["circuits"])]
         if k == 0:
             iron = self._iron(s)
             iron += ORE_CREDIT * min(s["inv"].get("iron-ore", 0), max(0.0, IRON_NEED - iron))
@@ -229,7 +256,9 @@ class StageTracker:
         if k == 1:
             n = STAGE2["auto_plates"]
             return s["auto"].get("iron-plate", 0) >= n and s["auto"].get("copper-plate", 0) >= n
-        return s["assembler_auto"] >= STAGE3["assembler_products"]
+        if k == 2:
+            return s["assembler_auto"] >= STAGE3["assembler_products"]
+        return s["chained"] >= STAGE4["circuits"]
 
     # the next missing item
     def _smelt(self, plate, s):
@@ -238,7 +267,10 @@ class StageTracker:
             return next_missing("stone-furnace", dict(s["inv"])) or "stone-furnace"
         if self._fuel(s) == 0 and not s["furnace_fuelled"]:
             return "coal"
-        if s["inv"].get(SMELTED[plate], 0) > 0 or s["furnace_busy"]:
+        # Any furnace with something in it used to count. After stage 2 that said "iron plate" while only copper was
+        # smelting: ~98% of the steps in games without running iron (run 20261223_190131_linux)
+        smelting = plate in s["plates_in"] if self.n > 3 else s["furnace_busy"]
+        if s["inv"].get(SMELTED[plate], 0) > 0 or smelting:
             return plate
         return SMELTED[plate]
 
@@ -266,8 +298,38 @@ class StageTracker:
             return "coal"
         return "stone-furnace" if ore in s["on_ore"] else plate  # the drill stands: now its furnace
 
+    def _plate(self, plate, s):
+        """What to get next for a plate he needs in his hands: the plate if he has it, coal for a dry chain, or _smelt."""
+        ore = SMELTED[plate]
+        if s["inv"].get(plate, 0) > 0:
+            return plate
+        return "coal" if ore in s["built"] and ore not in s["running"] else self._smelt(plate, s)
+
+    def _circuit_goal(self, s):
+        """Stage 4: two assemblers with power, one set to cable and one to circuits, an inserter, then the plates."""
+        if s["powered"] < 2:
+            if sum(s["placed"].get(a, 0) for a in ASSEMBLERS) >= 2:
+                return self._get("small-electric-pole", s)
+            return self._get("assembling-machine-1", s)
+        for recipe in (CABLE, CIRCUIT):
+            if not s["recipes"].get(recipe, 0):
+                return recipe
+        if "copper-plate" in s["lacks"]:
+            return self._plate("copper-plate", s)
+        if not s["cables_fed"]:  # nothing hands the cable over yet
+            return self._inserter_in_hand(s) or self._craft("inserter", s)
+        return self._plate("iron-plate", s) if "iron-plate" in s["lacks"] else CIRCUIT
+
+    @staticmethod
+    def _inserter_in_hand(s):
+        return next((i for i in sorted(INSERTERS) if s["inv"].get(i, 0) > 0), None)
+
+    def _get(self, item, s):
+        """A building he needs: place it if he has one, else craft it."""
+        return item if s["inv"].get(item, 0) > 0 else self._craft(item, s)
+
     def _goal(self, k, s):
-        if k >= N_STAGES:
+        if k >= self.n:
             return None
         if k == 0:
             if self._iron(s) < IRON_NEED:
@@ -284,6 +346,8 @@ class StageTracker:
         # stage 3: place the power source, get and place an assembler, wire it up, feed it with an inserter
         if s["placed"].get(POWER_SOURCE, 0) == 0 and s["inv"].get(POWER_SOURCE, 0) > 0:
             return POWER_SOURCE
+        if k == 3:
+            return self._circuit_goal(s)
         if "iron-ore" in s["built"] and "iron-ore" not in s["running"]:  # the assembler's plates come from there
             return "coal"
         if not any(s["placed"].get(a, 0) for a in ASSEMBLERS):
@@ -295,6 +359,8 @@ class StageTracker:
                 self._craft("small-electric-pole", s)
         if not any(self._owned(s, i) for i in INSERTERS):
             return self._craft("inserter", s)
+        if self.inserter_rung and not s["assembler_auto"] and self._inserter_in_hand(s):
+            return self._inserter_in_hand(s)  # before Dec 24 2026 owning one was enough, and then it was gears right away
         return "iron-gear-wheel"  # the simplest thing an assembler makes: plates in, straight from a furnace
 
     # once per step
@@ -305,22 +371,26 @@ class StageTracker:
         automated without stockpiling first: fine, that was the point of the stockpile)
         """
         gains, finished = [], []
-        if self.stage < N_STAGES:
+        if self.stage < self.n:
             gain = self._record(self.stage, s)
             if gain:
                 gains.append((self.stage, gain))
-            reached = next((k for k in range(N_STAGES - 1, self.stage - 1, -1) if self._done(k, s)), None)
+            reached = next((k for k in range(self.n - 1, self.stage - 1, -1) if self._done(k, s)), None)
             if reached is not None:
                 for k in range(self.stage, reached + 1):
+                    if k > self.stage and self.n > 3:  # skipped: he gets what its parts are worth. The shortest way to
+                        gain = self._record(k, s)      # stage 4 finishes stage 3 in the same step, that would cost him 8
+                        if gain:
+                            gains.append((k, gain))
                     finished.append(k)
                     self.done_step[k] = step
                 self.stage = reached + 1
-                if self.stage < N_STAGES:  # what he brings into the new stage is progress there too
+                if self.stage < self.n:  # what he brings into the new stage is progress there too
                     gain = self._record(self.stage, s)
                     if gain:
                         gains.append((self.stage, gain))
-        self.progress = self.reached(self.stage) if self.stage < N_STAGES else 1.0
-        self.now = self._parts(self.stage, s) if self.stage < N_STAGES else []
+        self.progress = self.reached(self.stage) if self.stage < self.n else 1.0
+        self.now = self._parts(self.stage, s) if self.stage < self.n else []
         self.goal = self._goal(self.stage, s)
         return gains, finished
 

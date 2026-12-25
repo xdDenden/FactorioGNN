@@ -23,9 +23,9 @@ from GNNtoFactorio import translateGNNtoFactorio
 from OrePatchDetector import OrePatchDetector
 from features import transform_entities, map_items, compute_bounds, unnormalize_coord
 from parsers import parse_entity, Entity
-from stages import (StageTracker, N_STAGES, ASSEMBLERS, METAL_SHARE, POWER_SOURCE, POWER_STAGE, METALS, SMELTED,
-                    STAGE2)
-from ActionMasking import (RECIPE_MACHINES, FUEL_ITEMS, SMELTABLE, FURNACES, LOCKED_ORES, is_powered,
+from stages import (StageTracker, N_STAGES, ASSEMBLERS, INSERTERS, METAL_SHARE, POWER_SOURCE, POWER_STAGE, METALS,
+                    SMELTED, STAGE2, CABLE, CIRCUIT)
+from ActionMasking import (RECIPES, RECIPE_MACHINES, FUEL_ITEMS, SMELTABLE, FURNACES, LOCKED_ORES, is_powered,
                            is_player_near_ore_patch_center)
 from mappings import (GRID, ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVETO, MINE, CRAFT, BUILD,
                       INSERT_INTO, TAKE, WAIT, CHANGE_RECIPE, DECONSTRUCT)
@@ -57,7 +57,9 @@ from mappings import (GRID, ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP
 #   chain bonuses      2 for the first burner drill he crafts, 3 for the first automated product (once each)
 #   production         0.05 .. 0.5 per finished product (a quarter of that from hand-fed machines)
 #   milestones         <= ~6.5 in total, once per item
-#   stages             4 / 8 / 4 for progress inside a stage (records) + 4 / 8 / 8 once for finishing it: 36 in all
+#   stages             4 / 8 / 8 / 8 for progress inside a stage (records) + 4 / 8 / 8 / 12 once for finishing it: 60 in all
+#   factory pay        plates fade: the 300th of its kind pays half, the 1500th a sixth. So a game full of plates pays ~170
+#                      instead of ~700, and a second metal, gears and circuits are worth going for (FACTORY PAY)
 #
 # Reweighted Dec 2026 after run 20261202_202110_linux (38 actors, 1.17M steps): the less random the agent acted,
 # the fewer machines ran (0.50 -> 0.28 on average) and the fewer it built, while the largest spread between
@@ -268,6 +270,12 @@ REWARD = {
     "first_working": {
         "burner-mining-drill": 2.0, "stone-furnace": 2.0, "electric-mining-drill": 3.0,
         "assembling-machine-1": 5.0, "boiler": 1.0, "steam-engine": 3.0, "lab": 5.0,
+        # Inserters since Dec 24 2026 (Config.INSERTER_RUNG): they were simply never in this list. In 28 recorded games of
+        # run 20261223_190131_linux he placed 210 of them and not one ever moved anything, so to him an inserter was a
+        # thing that does nothing. One that moves ANYTHING is much easier to stumble on than the one spot between a
+        # furnace and a powered assembler (tools/factory_world.py, untrained: ~1 in 20 games against 0 in 1000), and it
+        # shows him what they are for. (5 instead of 2 changed nothing there: one worked in 5% of the games either way)
+        "burner-inserter": 2.0, "inserter": 3.0,
     },
     "first_working_default": 1.0,
     "first_product": {"iron-gear-wheel": 2.0, "copper-cable": 2.0, "electronic-circuit": 5.0},
@@ -306,6 +314,29 @@ REWARD = {
     "production_default": 0.05,  # plates, bricks, everything else
 
     # --------------------------------------------------------------------------------------------------------
+    # FACTORY PAY  (Config.FACTORY_PAY, since Dec 24 2026)
+    # Intent: a factory is there for what comes out at the end, not for a mountain of plates. With flat pay one more
+    # drill + furnace was always the better deal than anything new: at the end of run 20261223_190131_linux a
+    # typical game made 3262 plates of one metal and 46 of the other, all of stage 3 was 3% of the reward, and the
+    # better his plant got the fewer assemblers he built (81% -> 38% of the games).
+    #   fade_plates   the n-th automated plate of a kind this episode pays fade / (fade + n) of the usual: all of it at
+    #                 first, half at 300, a sixth at 1500. The same goes for the drills and furnaces that make it (most
+    #                 of a plate's pay is their working time). Per kind, so the other metal always starts fresh, and
+    #                 for hand-fed ones too, or taking the drill away would pay at some point
+    #   products      what an assembler makes, instead of "production" above. A gear is worth more than the two plates in
+    #                 it now, and a circuit is the best thing he can make
+    # Why it can't be farmed: nothing new is paid, products are still counted from the game's products_finished, and hand-
+    # fed ones still pay a quarter. That one is exact for assemblers now: what he put in himself is counted (_from_hand),
+    # so carrying plates to an assembler that an inserter has fed once doesn't make automated gears any more, for the
+    # pay and for stage 3. In numbers for a chain that runs: a drill + furnace earns 0.048 per step at first
+    # and 0.008 after 1500 plates, a gear assembler on that one furnace ~0.034, and with circuits every 2.5 plates bring
+    # ~1.3 on top of the plates' own pay.
+    # production_weighted in the metrics keeps the old values, so runs can still be compared
+    # --------------------------------------------------------------------------------------------------------
+    "fade_plates": 300,
+    "products": {"iron-gear-wheel": 0.3, "copper-cable": 0.15, "electronic-circuit": 1.0},
+
+    # --------------------------------------------------------------------------------------------------------
     # MILESTONES  (once per episode: first time the agent GAINS an item, i.e. its count in the inventory goes up)
     # Intent: a curriculum through the material chain (ore -> plate -> gear/cable -> circuit). Whether the agent
     # mined, crafted or took the item from a machine doesn't matter; it learned how to get it.
@@ -323,14 +354,17 @@ REWARD = {
     "milestone_default": 0.1,
 
     # --------------------------------------------------------------------------------------------------------
-    # STAGES  (stages.py: 1 gather, 2 automate iron + copper, 3 an assembler with power that runs by itself)
-    # Intent: the long way from an empty inventory to a factory, cut into three goals he is told about (the stage
+    # STAGES  (stages.py: 1 gather, 2 automate iron + copper, 3 an assembler with power that runs by itself, 4 green
+    # circuits from two assemblers in a row)
+    # Intent: the long way from an empty inventory to a factory, cut into four goals he is told about (the stage
     # and the next missing item are in the observation). stage_progress pays the share of a stage's goal he has
     # reached, on every new record: stage_progress[k] in total per stage, e.g. stage 1 is 60% iron for 4 drills
     # (0.067 per plate, 0.02 per ore), 20% stone (0.02 each) and 20% coal (0.04 each). stage_bonus pays once when
     # a stage is finished, i.e. for standing in the next stage's starting state (skill chaining).
     # Sizes: a stage is worth about as much as the two chain bonuses together (5), the later ones more, and all
-    # three (32) stay small next to what a running factory pays over an episode (~300).
+    # of them (56-60) stay small next to what a running factory pays over an episode (~170 with FACTORY PAY, else ~700).
+    # Stage 3's progress pays 8 instead of 4 with FACTORY PAY (stage3_progress): 1.6 for power, 1.6 for the first run, 4
+    # for ten items by itself.
     # Why it can't be farmed: every part of a stage (iron, stone, fuel, ...) has its own record that is never
     # taken back (burning the coal or spending the plates on a drill doesn't lower it, and getting them again
     # doesn't pay again), buildings count the same held or built (so pick-up / rebuild changes nothing), and
@@ -349,11 +383,12 @@ REWARD = {
     # Why it can't backfire at plate 9: only making plates pays, and that takes him past 10 by itself. Hand-fed
     # smelting isn't touched, he needs it for the second drill.
     # --------------------------------------------------------------------------------------------------------
-    "stage_progress": (4.0, 8.0, 4.0),
-    "stage_bonus": (4.0, 8.0, 8.0),
+    "stage_progress": (4.0, 8.0, 4.0, 8.0),
+    "stage_bonus": (4.0, 8.0, 8.0, 12.0),
+    "stage3_progress": 8.0,  # stage_progress[2] with Config.FACTORY_PAY
     "ahead_factor": 0.5,
 }
-assert N_STAGES + 1 == N_STAGE_SLOTS and len(REWARD["stage_progress"]) == len(REWARD["stage_bonus"]) == N_STAGES
+assert N_STAGES == N_STAGE_SLOTS and len(REWARD["stage_progress"]) == len(REWARD["stage_bonus"]) == N_STAGES
 
 # Crafts that pay the (capped) crafting reward. Nothing that only works with power since Dec 2026: not the power
 # items (pole, boiler, steam engine, offshore pump) and not the machines that run on it (electric drill, inserter,
@@ -459,7 +494,9 @@ GAIN_TRACKED = ("wood", "coal", "stone", "iron-ore", "copper-ore", "iron-plate",
                 "iron-gear-wheel", "stone-furnace", "burner-mining-drill", "boiler", "electronic-circuit")
 FIRST_GAIN_TRACKED = ("stone", "coal", "iron-ore", "iron-plate", "stone-furnace", "burner-mining-drill")
 CRAFT_TRACKED = ("stone-furnace", "iron-gear-wheel", "burner-mining-drill", "boiler", "electronic-circuit")
-AUTO_PRODUCT_TRACKED = ("iron-plate", "copper-plate", "stone-brick")
+AUTO_PRODUCT_TRACKED = ("iron-plate", "copper-plate", "stone-brick", "iron-gear-wheel", CABLE, CIRCUIT)
+CHAIN_EVERY = 10  # steps between two looks at the longest working chain (_chain_depth)
+ASSEMBLER_TRACKED = ("iron-gear-wheel", CABLE, CIRCUIT)  # what his assemblers made, hand-fed or not
 # The next missing items (stages.py) that get their own goal_steps_ / goal_hits_ columns, the rest as "other"
 GOAL_TRACKED = ("stone", "stone-furnace", "coal", "iron-ore", "iron-plate", "copper-ore", "copper-plate",
                 "burner-mining-drill")
@@ -486,10 +523,12 @@ class FactorioEnv:
     # happened in it) and caches. tools/test_restarts.py fails if a new attribute is in none of the lists
     CARRIED = ("milestones", "auto_products_by_recipe", "auto_products_by_machine", "_last_recipe", "first_working",
                "first_products", "max_edges", "successful_crafts", "move_state", "_worked", "drill_crafted",
-               "drill_seen")
+               "drill_seen", "assembler_made", "chained_circuits", "hand_in", "by_hand_last", "cable_makers",
+               "cable_takers")
     CARRIED_STEPS = ("failed_walks", "failed_places", "recipe_changes", "placed_at")  # {key: step}, moved to the new
     #                                                                                   episode's step 0
-    CARRIED_ONCE = ("first_auto_product_step", "power_tier_step")     # step or None: "already happened" becomes 0
+    # step or None: "already happened" becomes 0
+    CARRIED_ONCE = ("first_auto_product_step", "power_tier_step", "first_inserter_step")
 
     def __init__(self, config, rcon_port=None, actor_id=0):
         """config: the run's Config. rcon_port: this actor's server (default: config.RCON_PORT)."""
@@ -582,7 +621,17 @@ class FactorioEnv:
         self.first_auto_product_step = None
         self.drill_crafted = False         # first_drill_craft paid this episode
         self.drill_seen = False            # had a burner drill this episode (see PRE_DRILL_CRAFTS), stays True
-        self.stages = StageTracker()       # where he is on the way to a factory (stages.py)
+        self.stages = StageTracker(4 if getattr(self.cfg, "STAGE4", False) else 3,  # how far he is (stages.py)
+                                   getattr(self.cfg, "INSERTER_RUNG", False))
+        self.assembler_made = Counter()    # items his assemblers made this episode, hand-fed or not
+        self.chained_circuits = 0          # circuits from an assembler that gets its cable from another one (stage 4)
+        self.hand_in = {}                  # assembler -> {item: put in by hand and not used up yet} (_from_hand)
+        self.by_hand_last = set()          # assemblers whose latest products came out of that (REWARD FACTORY PAY)
+        self.cable_makers = set()          # assemblers that have finished copper cable
+        self.cable_takers = set()          # ... and those that have got cable from another one (_note_cables)
+        self._keep = {}                    # plate -> what's left of its pay this step (REWARD FACTORY PAY)
+        self.chain_depth = 0               # most machines in a row that worked together, telemetry (_chain_depth)
+        self.first_inserter_step = None    # the step an inserter of his first moved something
         self.power_tier_step = None        # the step stage 3 started at: he got the energy interface (once)
         self.research_changed = False      # the actor loop asks /scan_research again (train_dqn.run_episode)
         self.pre_drill_crafts = 0          # crafts that didn't pay because he had no drill yet
@@ -670,7 +719,7 @@ class FactorioEnv:
             if "tick" in self._last_raw_player:
                 self.stages.update(self._stage_state(self._automated_keys()), 0)
                 self._open_power_tier()  # a kit that already covers stage 2 (none does today)
-            self.start_level = self.level = restarts.level_now(self.stages)
+            self.start_level = self.level = self._level_now()
             self._write_task(obs)
 
             return obs
@@ -879,6 +928,17 @@ class FactorioEnv:
                 return (e['x'], e['y'])
         return None
 
+    def _assembler_key(self, target):
+        """(name, x, y) of the assembler at _recipe_target's (x, y), None for None."""
+        return next((self._entity_key(e.get('machine_name'), e.get('x'), e.get('y')) for e in self._last_raw_entities
+                     if e.get('machine_name') in RECIPE_MACHINES and (e.get('x'), e.get('y')) == target), None)
+
+    def _emptied(self, key):
+        """An assembler starts over (new recipe, or picked up): nothing in it any more, by hand or not."""
+        self.hand_in.pop(key, None)
+        self.by_hand_last.discard(key)
+        self.cable_takers.discard(key)
+
     def _get_placeable(self, inventory):
         """
         Asks the game where each building in the inventory fits in the current view (whole footprint, trees,
@@ -1082,6 +1142,90 @@ class FactorioEnv:
                     stack.append(s)
         return any_fuel
 
+    def _item_edges(self):
+        """{machine: [what feeds it]} of the functional edges that carry items (power isn't one)."""
+        incoming = {}
+        for e in self._functional_edges:
+            if not e.get('relation_type'):
+                incoming.setdefault(self._entity_key(e.get('to_name'), e.get('to_x'), e.get('to_y')), []).append(
+                    self._entity_key(e.get('from_name'), e.get('from_x'), e.get('from_y')))
+        return incoming
+
+    def _sources(self, machine, incoming):
+        """
+        The machines whose items reach this one by themselves: drills dropping into it, and whatever is at the other end of
+        inserters that have worked, through belts and chests in between. Hands don't count.
+        """
+        found, seen, stack = set(), {machine}, list(incoming.get(machine, ()))
+        while stack:
+            k = stack.pop()
+            if k in seen:
+                continue
+            seen.add(k)
+            if k[0] in PRODUCTION_ENTITIES:
+                if k in self._worked:
+                    found.add(k)
+            elif k[0] not in FEEDERS or k in self._worked:  # a belt or a chest, or an inserter that has moved something
+                stack.extend(incoming.get(k, ()))
+        return found
+
+    def _fed_with_cables(self):
+        """
+        Stage 4's link: (name, x, y) of his assemblers that make green circuits and are connected to another one that has
+        made copper cable, through an inserter that has worked. Whether cable has come over is up to _note_cables.
+        """
+        if not self.cable_makers:
+            return set()
+        recipes = {self._entity_key(e.get('machine_name'), e.get('x'), e.get('y')): e.get('recipe_name')
+                   for e in self._last_raw_entities if e.get('machine_name') in ASSEMBLERS}
+        makers = {k for k, r in recipes.items() if r == CABLE and k in self.cable_makers}
+        if not makers or CIRCUIT not in recipes.values():
+            return set()
+        incoming = self._item_edges()
+        return {k for k, r in recipes.items() if r == CIRCUIT and makers & self._sources(k, incoming)}
+
+    def _note_cables(self):
+        """
+        Which circuit assemblers have got cable from the one next door: connected (_fed_with_cables), and there is cable in
+        it that he hasn't put in himself. Once is enough, until he changes its recipe or picks it up.
+        """
+        linked = self._fed_with_cables()
+        for e in self._last_raw_entities if linked - self.cable_takers else ():
+            key = self._entity_key(e.get('machine_name'), e.get('x'), e.get('y'))
+            if key in linked and (self._int((e.get('input_items') or {}).get(CABLE))
+                                  > self.hand_in.get(key, {}).get(CABLE, 0)):
+                self.cable_takers.add(key)
+        return linked & self.cable_takers
+
+    def _from_hand(self, key, recipe, crafts):
+        """
+        {ingredient: how many of these crafts used some of it that he had put in himself}. What he put in counts as used up
+        first, so in the end an assembler gets credit for exactly what the factory has brought it.
+        """
+        stock, out = self.hand_in.get(key, {}), {}
+        for item, n in RECIPES.get(recipe, {}).items():
+            mine = min(stock.get(item, 0), n * crafts)
+            if mine:
+                stock[item] -= mine
+            out[item] = math.ceil(mine / n)
+        return out
+
+    def _chain_depth(self):
+        """
+        How much of a factory it is, in one number (telemetry): the most machines in a row that hand things on by
+        themselves and have worked. Drill -> furnace is 2, with an assembler behind it 3, circuits from there 4. (In a circle
+        it can come out too short, there's no right answer to that anyway.)
+        """
+        incoming, depth = self._item_edges(), {}
+
+        def of(k, path):
+            if k not in depth:
+                before = [of(s, path | {k}) for s in self._sources(k, incoming) if s not in path and s != k]
+                depth[k] = 1 + max(before, default=0)
+            return depth[k]
+        return max((of(k, frozenset()) for k in list(incoming) if k[0] in PRODUCTION_ENTITIES and k in self._worked),
+                   default=0)
+
     def _fuel_drills(self):
         """(name, x, y) of drills in the last scan that mine fuel (coal; the scan reports the resource's name)."""
         return {self._entity_key(e.get('machine_name'), e.get('x'), e.get('y')) for e in self._last_raw_entities
@@ -1169,6 +1313,10 @@ class FactorioEnv:
                 generating = True
         self.assembler_powered_steps += powered
         self.generator_working_steps += generating
+        if self.first_inserter_step is None and any(k[0] in INSERTERS for k in self._worked):
+            self.first_inserter_step = self.steps
+        if self.steps % CHAIN_EVERY == 0:
+            self.chain_depth = max(self.chain_depth, self._chain_depth())
 
     @staticmethod
     def _is_automated(e, automated):
@@ -1233,12 +1381,18 @@ class FactorioEnv:
             target = self._recipe_target(final_x, final_y)
             if target is not None:
                 self.recipe_changes[target] = self.steps
+                self._emptied(self._assembler_key(target))  # the game gives him back what was in it
         if action_idx == BUILD and not action_failed:
             name = ID_TO_ITEM.get(item_idx, "")
             self.builds[name if name in TRACKED_BUILDS else "other"] += 1
         if action_idx == INSERT_INTO and not action_failed:
             name = ID_TO_ITEM.get(item_idx, "")
             self.inserts["fuel" if name in FUEL_ITEMS else "ore" if name in SMELTABLE else "other"] += 1
+            # "... [OK: inserted 10x iron-plate into assembling-machine-1]"
+            key = self._assembler_key(self._recipe_target(final_x, final_y))
+            m = re.search(r"inserted (\d+)x (\S+) into ", log_msg)
+            if m and key is not None:
+                self.hand_in.setdefault(key, Counter())[m.group(2)] += int(m.group(1))
         if action_idx == CRAFT and not action_failed:
             name = ID_TO_ITEM.get(item_idx, "")
             self.crafts[name if name in CRAFT_TRACKED else "other"] += 1
@@ -1249,7 +1403,10 @@ class FactorioEnv:
             m = re.search(r"picked up (\S+) at (-?[0-9.]+) (-?[0-9.]+)", log_msg)
             name = m.group(1) if m else ""
             if m:
-                self._worked.discard(self._entity_key(name, float(m.group(2)), float(m.group(3))))
+                key = self._entity_key(name, float(m.group(2)), float(m.group(3)))
+                self._worked.discard(key)
+                self._emptied(key)
+                self.cable_makers.discard(key)
             self.deconstructs[name if name in TRACKED_BUILDS else "other"] += 1
         if action_idx == MINE and (not action_failed or "Nothing to mine" in log_msg):
             # A chopped tree is gone, and so is one that turned out not to be there
@@ -1338,9 +1495,12 @@ class FactorioEnv:
             self.ore_walks[0] += 1
             self.ore_walks[1] += place == told
 
+    def _level_now(self):
+        return restarts.level_now(self.stages, getattr(self.cfg, "INSERTER_RUNG", False))
+
     def _note_level(self):
         """A new best rung (restarts.py). Several at once count as reached in this step."""
-        level = restarts.level_now(self.stages)
+        level = self._level_now()
         for k in range(self.level + 1, level + 1):
             self.level_steps[k] = self.steps
         self.level = max(self.level, level)
@@ -1373,7 +1533,11 @@ class FactorioEnv:
         """
         value, count, recipes, auto_count = 0.0, 0, set(), 0
         ahead = self._ahead_metal()
-        self._ahead_cut = 0.0  # what ahead_factor takes off the pay (the value itself stays, it's a metric too)
+        products = REWARD["products"] if self._factory_pay() else {}
+        with_cables = self._fed_with_cables() if automated is not None else set()
+        # value stays the same with every pay scheme, it's a metric too. _pay_cut: how much less (or more, below 0) he
+        # really gets for it, because of ahead_factor and the factory pay
+        self._pay_cut = 0.0
         for e in self._last_raw_entities:
             finished = self._int(e.get('products_finished'))
             key = (e.get('machine_name', ''), e.get('x'), e.get('y'))
@@ -1392,20 +1556,43 @@ class FactorioEnv:
                 self._last_recipe[key] = recipe
             if new > 0:
                 worth = REWARD["production"].get(recipe, REWARD["production_default"])
-                if automated is None or self._is_automated(e, automated):
-                    auto_count += new
-                    if ahead and recipe == ahead:
-                        self._ahead_cut += new * worth * (1.0 - REWARD["ahead_factor"])
-                    if automated is not None:
-                        self.auto_products_by_recipe[recipe if recipe in AUTO_PRODUCT_TRACKED else "other"] += new
-                        self.auto_products_by_machine[e.get('machine_name', '')] += new
-                else:
-                    worth *= REWARD["hand_fed_factor"]
-                value += new * worth
+                pay = products.get(recipe, worth) * self._keep.get(recipe, 1.0)
+                by_hand = 0 if automated is None or self._is_automated(e, automated) else new
+                if automated is not None and e.get('machine_name') in ASSEMBLERS:
+                    mine = self._from_hand(key, recipe, new)
+                    self.assembler_made[recipe] += new
+                    if recipe == CABLE:
+                        self.cable_makers.add(key)
+                    elif recipe == CIRCUIT and key in with_cables:
+                        self.chained_circuits += new - mine.get(CABLE, 0)
+                    if self._factory_pay():
+                        # An inserter that fed it once used to make everything after it automated, also what he carried
+                        # there: the full pay, and stage 3 done, for a furnace that smelted 2 plates in the whole game
+                        by_hand = max(by_hand, min(mine.values(), default=0))
+                        (self.by_hand_last.add if by_hand == new else self.by_hand_last.discard)(key)
+                auto = new - by_hand
+                if auto and automated is not None:
+                    self.auto_products_by_recipe[recipe if recipe in AUTO_PRODUCT_TRACKED else "other"] += auto
+                    self.auto_products_by_machine[e.get('machine_name', '')] += auto
+                auto_count += auto
+                hand = REWARD["hand_fed_factor"] * by_hand
+                value += auto * worth + hand * worth
+                self._pay_cut += (auto * (worth - pay * (REWARD["ahead_factor"] if ahead and recipe == ahead else 1.0))
+                                  + hand * (worth - pay))
                 count += new
                 if recipe not in NO_RECIPE:
                     recipes.add(recipe)
         return value, count, recipes, auto_count
+
+    def _factory_pay(self):
+        return bool(getattr(self.cfg, "FACTORY_PAY", False))
+
+    def _plates_keep(self):
+        """{plate: what's left of its pay} for this step, {} = all of it (REWARD FACTORY PAY). By the plates made so far."""
+        if not self._factory_pay():
+            return {}
+        fade = REWARD["fade_plates"]
+        return {plate: fade / (fade + self.auto_products_by_recipe[plate]) for _, plate in METALS}
 
     def _drill_seen(self):
         """Had a burner drill this episode: in the inventory (before this step) or standing on the map. Sticky, so
@@ -1460,18 +1647,23 @@ class FactorioEnv:
         # 4. Machines working right now (hand-fed ones at hand_fed_factor), new products, and firsts
         automated = self._automated_keys()
         paid_auto = paid_hand = 0
-        auto_pay = 0.0  # paid_auto, with the machines of a metal that's ahead at ahead_factor
+        auto_pay = hand_pay = 0.0  # the same, with what ahead_factor and the fading plate pay leave of it
         ahead = self._ahead_metal()
+        self._keep = self._plates_keep()
         for e in self._last_raw_entities:
             if e.get('machine_name', '') in PAID_WORKING and self._int(e.get('status')) == STATUS_WORKING:
-                if self._is_automated(e, automated):
+                plate = self._machine_plate(e) if ahead or self._keep else None
+                keep = self._keep.get(plate, 1.0)
+                if self._is_automated(e, automated) and self._entity_key(e.get('machine_name'), e.get('x'),
+                                                                         e.get('y')) not in self.by_hand_last:
                     paid_auto += 1
-                    auto_pay += REWARD["ahead_factor"] if ahead and self._machine_plate(e) == ahead else 1.0
+                    auto_pay += (REWARD["ahead_factor"] if ahead and plate == ahead else 1.0) * keep
                 else:
                     paid_hand += 1
+                    hand_pay += keep
         if paid_auto or paid_hand:
             reward += self._add("working_reward", REWARD["working_step"] *
-                                (auto_pay + REWARD["hand_fed_factor"] * paid_hand))
+                                (auto_pay + REWARD["hand_fed_factor"] * hand_pay))
         elif idle_wait:  # waited, and nothing was running (not walking, no craft queued: see step)
             reward += self._add("idle_wait", REWARD["idle_wait"])
         self._note_telemetry()
@@ -1482,7 +1674,7 @@ class FactorioEnv:
 
         value, count, recipes, auto_count = self._new_production(automated)
         if count:
-            reward += self._add("production_reward", value - self._ahead_cut)
+            reward += self._add("production_reward", value - self._pay_cut)
             self.production_total += value
             self.raw_products += count
             self.automated_products += auto_count
@@ -1493,7 +1685,8 @@ class FactorioEnv:
                 if self.auto_products_by_recipe[plate] >= STAGE2["auto_plates"]:
                     self.metal_done_step.setdefault(plate, self.steps)
 
-        for name in (self._working_types() & PRODUCTION_ENTITIES) - {"offshore-pump"} - self.first_working:
+        firsts = PRODUCTION_ENTITIES | INSERTERS if getattr(self.cfg, "INSERTER_RUNG", False) else PRODUCTION_ENTITIES
+        for name in (self._working_types() & firsts) - {"offshore-pump"} - self.first_working:
             reward += self._add("first_reward", REWARD["first_working"].get(name, REWARD["first_working_default"]))
             self.first_working.add(name)
         for recipe in recipes - self.first_products:
@@ -1535,7 +1728,8 @@ class FactorioEnv:
             gains, finished = self.stages.update(self._stage_state(automated), self.steps)
             if getattr(self.cfg, "STAGE_REWARDS", True):
                 for k, gain in gains:
-                    reward += self._add("stage_progress", REWARD["stage_progress"][k] * gain)
+                    size = REWARD["stage3_progress"] if k == 2 and self._factory_pay() else REWARD["stage_progress"][k]
+                    reward += self._add("stage_progress", size * gain)
                 for k in finished:
                     reward += self._add("stage_bonus", REWARD["stage_bonus"][k])
             self._open_power_tier()
@@ -1628,6 +1822,25 @@ class FactorioEnv:
                        if pos and is_player_near_ore_patch_center(pos.get('x', 0), pos.get('y', 0), [p])},
             "assembler_worked": any(k[0] in ASSEMBLERS for k in self._worked),
             "assembler_auto": sum(self.auto_products_by_machine[a] for a in ASSEMBLERS),
+            **(self._circuit_state(furnaces, assemblers) if self.stages.n > 3 else {}),
+        }
+
+    def _circuit_state(self, furnaces, assemblers):
+        """The part of it that only stage 4 (and the planner that comes with it) looks at."""
+        smelts = {ore: plate for ore, plate in METALS}
+        plates_in = {smelts.get(e.get('input_item')) for e in furnaces if self._int(e.get('input_count')) > 0}
+        plates_in |= {self._machine_plate(e) for e in furnaces if self._int(e.get('output_count')) > 0}
+        on = [e for e in assemblers if is_powered(e)]
+        needs = {CABLE: "copper-plate", CIRCUIT: "iron-plate"}  # (the cable for the circuits comes from the other one)
+        return {
+            "plates_in": plates_in - {None},
+            "powered": len(on),
+            "recipes": Counter(e.get('recipe_name') for e in on),
+            "lacks": {needs[e.get('recipe_name')] for e in on if e.get('recipe_name') in needs
+                      and not self._int((e.get('input_items') or {}).get(needs[e.get('recipe_name')]))},
+            "assembler_made": self.assembler_made,
+            "cables_fed": bool(self._note_cables()),
+            "chained": self.chained_circuits,
         }
 
     def _write_task(self, obs):
@@ -1709,8 +1922,18 @@ class FactorioEnv:
             # Stage 3: the step he got the energy interface at, and what assemblers made while automated
             "power_tier_step": self.power_tier_step,
             "assembler_auto_products": sum(self.auto_products_by_machine[a] - self._machine_base[a] for a in ASSEMBLERS),
+            # From a fed assembler to a factory: his inserters standing at the end that have moved something, the step the
+            # first one did (0: before the save), what his assemblers made (by hand or not), circuits with cable from the
+            # next assembler (stage 4), and the most machines in a row that worked together. Restarts include what was
+            # there before the save
+            "inserters_worked": sum(k[0] in INSERTERS for k in self._worked),
+            "first_inserter_step": self.first_inserter_step,
+            **{f"assembler_made_{k}": self.assembler_made[k] for k in ASSEMBLER_TRACKED},
+            "circuits_chained": self.chained_circuits,
+            "chain_depth": self.chain_depth,
             **{f"stage{k + 1}_done_step": self.stages.done_step[k] for k in range(N_STAGES)},
-            **{f"stage{k + 1}_progress": round(self.stages.reached(k), 4) for k in range(N_STAGES)},
+            **{f"stage{k + 1}_progress": round(self.stages.reached(k), 4) if k < self.stages.n else None
+               for k in range(N_STAGES)},  # None: this run doesn't have that stage (Config.STAGE4)
             # Stage 2 metal by metal: how far its chain got (0..1, stages._metal) and when it had its plates
             **{f"stage2_{plate.split('-')[0]}": round(self.stages.best[1][1 + i] / METAL_SHARE, 4)
                for i, (_, plate) in enumerate(METALS)},

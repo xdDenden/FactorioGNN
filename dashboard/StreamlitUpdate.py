@@ -610,6 +610,16 @@ with main_tabs[1]:
                                            value=float(getattr(cfg, "EXPLORE_WALK_TO", 0.2)),
                                            help="How many of the random walks go to such a place, the rest to a random "
                                                 "cell in view.")
+            inserter_rung = st.checkbox("INSERTER_RUNG", value=bool(getattr(cfg, "INSERTER_RUNG", True)),
+                                        help="His first inserter that moves something pays once per game, like the first "
+                                             "drill, furnace and assembler do, and with restarts he can practise from an "
+                                             "assembler that an inserter feeds. Off = as before 25 Dec 2026.")
+            factory_pay = st.checkbox("FACTORY_PAY", value=bool(getattr(cfg, "FACTORY_PAY", True)),
+                                      help="Plates pay less the more of their kind he has made (half after 300, a sixth "
+                                           "after 1500), what assemblers make pays more. Off = as before 25 Dec 2026.")
+            stage4 = st.checkbox("STAGE4", value=bool(getattr(cfg, "STAGE4", True)),
+                                 help="A fourth stage: ten green circuits from an assembler that gets its copper cable from "
+                                      "another assembler through an inserter. Off = stage 3 is the last one.")
             stage_features = st.checkbox("STAGE_FEATURES", value=bool(getattr(cfg, "STAGE_FEATURES", True)),
                                          help="The stage, its progress and the next missing item are part of the "
                                               "observation (stages.py). Off = ablation, the block stays zero.")
@@ -676,6 +686,9 @@ with main_tabs[1]:
             cfg.RESTART_STEPS = int(restart_steps)
             cfg.WALK_TO_PLACES = bool(walk_places)
             cfg.EXPLORE_WALK_TO = float(explore_walk)
+            cfg.INSERTER_RUNG = bool(inserter_rung)
+            cfg.FACTORY_PAY = bool(factory_pay)
+            cfg.STAGE4 = bool(stage4)
             cfg.STAGE_FEATURES = bool(stage_features)
             cfg.STAGE_REWARDS = bool(stage_rewards)
             cfg.TARGET_UPDATE = int(target_update)

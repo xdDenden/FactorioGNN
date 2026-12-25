@@ -63,6 +63,15 @@ class Config:
     # walked back and forth between the ore fields for whole games (docs/next_steps_v2.md). False = only cells, exactly as
     # until Dec 23 2026: for an ablation, and to play weights from before (tools/play.py --cells-only)
     WALK_TO_PLACES: bool = True
+    # From one fed assembler to a small factory (Dec 24 2026, docs/next_steps_v2.md, After step 5). Three switches, so each
+    # one can be left out for an ablation. All three off = rewards, goals and rungs as in run 20261224_130807_linux
+    # INSERTER_RUNG: his first working inserter pays once per game, like the first drill, furnace and assembler always did,
+    # and "an inserter feeds the assembler" is a rung he can practise from (restarts.py)
+    INSERTER_RUNG: bool = True
+    # FACTORY_PAY: plates pay less the more of their kind he has made, what assemblers make pays more (environment.REWARD)
+    FACTORY_PAY: bool = True
+    # STAGE4: green circuits from two assemblers in a row (stages.py). Off = the run ends its stages with the fed assembler
+    STAGE4: bool = True
     # How many of the RANDOM walks go to such a place, the rest to a random cell in view. Drawn evenly over the names it
     # would be up to 6 of 7, and every one takes him ~10 steps away from whatever he was building
     EXPLORE_WALK_TO: float = 0.2

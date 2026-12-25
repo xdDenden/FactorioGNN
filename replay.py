@@ -32,7 +32,8 @@ from mappings import ACTION_MAP, ITEM_MAP, GRID_CELLS
 # 9: stages (Dec 18 2026): the task block (stage, progress, next missing item) on every node, FEATURE_DIM 233, and the
 #    stage rewards
 # 10: MOVETO can go to a place by name (Dec 23 2026, Config.WALK_TO_PLACES), so it has an item like CRAFT does
-SEQ_FORMAT_VERSION = 10
+# 11: stage 4, the factory pay and more rungs in between (Dec 24 2026), so the restarts' PER groups got new numbers
+SEQ_FORMAT_VERSION = 11
 
 
 # ---------------------------------------------------------------- sparse tensors

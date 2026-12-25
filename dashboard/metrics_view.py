@@ -50,8 +50,12 @@ ACTIONS = ["moveto", "mine", "craft", "build", "insert_into", "take", "change_re
 # The rungs a restart can begin at (restarts.RUNGS without "nothing", in that order)
 RUNGS = {"stage1": "stage 1 done", "first_metal": "10 automated iron plates", "second_ore": "at the copper with a kit",
          "second_linked": "copper drill feeds a furnace", "stage2": "stage 2 done", "powered": "assembler has power",
-         "assembler_ran": "assembler has worked", "stage3": "stage 3 done"}
-START_RUNGS = ["nothing", *RUNGS]  # start_level / best_level are indices into this
+         "assembler_ran": "assembler has worked", "assembler_fed": "an inserter feeds the assembler",
+         "stage3": "stage 3 done", "cables_made": "an assembler makes cable",
+         "cables_fed": "an inserter hands the cable on", "stage4": "stage 4 done"}
+START_RUNGS = ["nothing", *RUNGS]
+LAST_RUNG = "stage4"  # nothing starts there
+STAGES = (1, 2, 3, 4)
 
 # column -> (label, plotly tick format)
 LABELS = {
@@ -106,11 +110,11 @@ LABELS = {
     "learner_buffer_span_min": ("How far back the buffer reaches (min)", ".1f"),
     "learner_average_distance": ("Newest network vs the averaged one", ".1%"),  # weight_average.py, from 24 Dec 2026
     # stages (stages.py, from 18 Dec 2026)
-    "stages_done": ("Stages finished (0-3)", ".2f"),
+    "stages_done": ("Stages finished (0-4)", ".2f"),
     **{f"stage{k}_done": (f"Episodes that finish stage {k} ({n})", ".0%")
-       for k, n in ((1, "gather"), (2, "automate"), (3, "assemble"))},
-    **{f"stage{k}_progress": (f"Stage {k} progress reached", ".0%") for k in (1, 2, 3)},
-    **{f"stage{k}_done_step": (f"Stage {k} finished at step", ".0f") for k in (1, 2, 3)},
+       for k, n in ((1, "gather"), (2, "automate"), (3, "assemble"), (4, "circuits"))},
+    **{f"stage{k}_progress": (f"Stage {k} progress reached", ".0%") for k in STAGES},
+    **{f"stage{k}_done_step": (f"Stage {k} finished at step", ".0f") for k in STAGES},
     "reward_stage_progress": ("Reward: stage progress", ".2f"),
     "reward_stage_bonus": ("Reward: stage finished", ".2f"),
     "pre_drill_crafts": ("Unpaid crafts before the first drill", ".1f"),
@@ -131,11 +135,19 @@ LABELS = {
     "walks_to_failed": ("Walks to a place that failed", ".2f"),
     "walks_to_steps": ("Steps on the way to a place", ".0f"),
     # restarts (restarts.py, from 23 Dec 2026)
-    "best_level": ("Best rung reached (0 nothing - 8 stage 3)", ".2f"),
+    "best_level": ("Best rung reached (0 nothing - 12 stage 4)", ".2f"),
     **{f"reached_{r}": (f"Episodes that reach: {n}", ".1%") for r, n in RUNGS.items()},
-    **{f"further_from_{r}": (f"Got further from: {n}", ".0%") for r, n in RUNGS.items() if r != "stage3"},
+    **{f"further_from_{r}": (f"Got further from: {n}", ".0%") for r, n in RUNGS.items() if r != LAST_RUNG},
     "sampled_share_restarts": ("Trained-on share: restarts", ".0%"),
     "buffer_share_restarts": ("Buffer share: restarts", ".0%"),
+    # from one fed assembler to a factory (from 25 Dec 2026)
+    "inserter_moved": ("Episodes where an inserter moves something", ".1%"),
+    "inserters_worked": ("Inserters at the end that have moved something", ".2f"),
+    "first_inserter_step": ("First inserter that moves something at step", ".0f"),
+    "chain_depth": ("Machines in a row that work together", ".2f"),
+    "circuits_chained": ("Circuits with cable from the next assembler", ".2f"),
+    **{f"assembler_made_{i}": (f"Made by his assemblers: {n}", ".1f")
+       for i, n in (("iron-gear-wheel", "gears"), ("copper-cable", "copper cable (x2)"), ("electronic-circuit", "circuits"))},
 }
 PRESETS = {
     "Overview": ["episode_reward", "reward_core", "automated_machines_mean", "hand_fed_machines_mean",
@@ -160,10 +172,14 @@ PRESETS = {
                      "gained_iron-plate", "crafts_stone-furnace", "crafts_burner-mining-drill",
                      "builds_burner-mining-drill", "drill_linked_steps", "fuel_drill_linked_steps",
                      "first_gain_step_burner-mining-drill", "first_auto_product_step"],
-    # The stages (Dec 18 2026): gather -> automate iron + copper -> an automated assembler, every episode from nothing
-    "Stages": ["stages_done", "stage1_done", "stage2_done", "stage3_done", "stage1_progress", "stage2_progress",
-               "stage3_progress", "stage1_done_step", "stage2_done_step", "assembler_auto_products",
+    # The stages (Dec 18 2026): gather -> automate iron + copper -> an automated assembler -> green circuits (Dec 25)
+    "Stages": ["stages_done", "stage1_done", "stage2_done", "stage3_done", "stage4_done", "stage2_progress",
+               "stage3_progress", "stage4_progress", "stage1_done_step", "stage2_done_step",
                "reward_stage_progress", "reward_stage_bonus"],
+    # From the first assembler with power to green circuits, step by step (from 25 Dec 2026, a few are older)
+    "Factory": ["reached_powered", "reached_assembler_ran", "inserter_moved", "reached_assembler_fed", "stage3_done",
+                "reached_cables_made", "reached_cables_fed", "stage4_done", "chain_depth", "assembler_auto_products",
+                "assembler_made_iron-gear-wheel", "circuits_chained"],
     # Stage 2 metal by metal, and whether he does what the goal says (from 21 Dec 2026)
     "Copper & goal": ["stage2_iron", "stage2_copper", "auto_products_iron-plate", "auto_products_copper-plate",
                       "iron_done_step", "copper_done_step", "goal_rate", "goal_rate_stone-furnace", "goal_rate_coal",
@@ -173,8 +189,7 @@ PRESETS = {
                 "walks_to_copper-ore", "walks_to_stone-furnace", "walks_to_burner-mining-drill", "walks_to_cell",
                 "walks_to_steps", "walks_to_failed"],
     # Reverse curriculum (from 23 Dec 2026): how far he gets from nothing, and how often he gets further from each rung
-    "Restarts": ["reached_first_metal", "reached_second_ore", "reached_stage2", "best_level"]
-                + [f"further_from_{r}" for r in RUNGS if r != "stage3"] + ["buffer_share_restarts"],
+    "Restarts": ["best_level"] + [f"further_from_{r}" for r in RUNGS if r != LAST_RUNG],
     # One saved network against the averaged one and the newest weights, greedy evals (weight_average.py, 24 Dec 2026)
     "Averaging": ["stage1_done", "stage2_done", "episode_reward", "stage3_progress", "stage2_done_step", "actions_wait",
                   "reward_idle_wait", "learner_average_distance"],
@@ -211,17 +226,28 @@ HELP = {"reward_core": "Failures, crafting, milestones and production only, so r
         "reward_chain_bonus": "Once per episode: 2 for the first burner drill he crafts, 3 for the first automated "
                               "product. From 16 Dec 2026, older runs show –.",
         "stages_done": "Stages finished per episode: 1 gather resources for 4 drills + 4 furnaces + 40 coal, "
-                       "2 automated iron AND copper plates, 3 an assembler with power that makes 10 items by itself. "
-                       "From 18 Dec 2026.",
+                       "2 automated iron AND copper plates, 3 an assembler with power that makes 10 items by itself, "
+                       "4 ten green circuits from an assembler that gets its cable from another one. From 18 Dec 2026, "
+                       "stage 4 from 25 Dec.",
         "stage2_done": "Share of episodes that made 10 iron and 10 copper plates with automated drill -> furnace "
                        "chains, starting from nothing. THE number to watch from 18 Dec 2026.",
-        "reward_stage_progress": "Pay for new records inside a stage (up to 4 / 8 / 4). From 18 Dec 2026.",
+        "reward_stage_progress": "Pay for new records inside a stage (up to 4 / 8 / 4, from 25 Dec 4 / 8 / 8 / 8). From "
+                                 "18 Dec 2026.",
+        "inserter_moved": "Share of the episodes in which one of his inserters moved something, whatever it was. THE first "
+                          "sign to look for from 25 Dec 2026: before, not one did in 28 recorded games, and he had placed "
+                          "210. Restarts only count if it hadn't happened before the save.",
+        "inserters_worked": "Inserters standing at the end of the episode that have moved something. From 25 Dec 2026.",
+        "chain_depth": "The most machines in a row that hand things on by themselves and have worked: drill -> furnace is "
+                       "2, with an assembler behind it 3, green circuits from there 4. From 25 Dec 2026.",
+        "circuits_chained": "Green circuits from an assembler that gets its copper cable from another assembler through an "
+                            "inserter. 10 finish stage 4. From 25 Dec 2026.",
         "stage2_copper": "0.2 for standing at the copper with drill, furnace and coal, 0.4 once a drill mines it, "
                          "0.6 once it feeds a furnace, 1 with 10 automated plates. THE number to watch from "
                          "21 Dec 2026.",
         "best_level": "How far up the ladder of restarts.py an episode got: 0 nothing, 1 stage 1, 2 one metal automated, "
                       "3 at the other ore with a kit, 4 its drill feeds a furnace, 5 stage 2, 6 assembler has power, "
-                      "7 it has worked, 8 stage 3. From 23 Dec 2026.",
+                      "7 it has worked, 8 an inserter feeds it, 9 stage 3, 10 an assembler makes cable, 11 an inserter "
+                      "hands it to the next assembler, 12 stage 4. From 23 Dec 2026 (8 and 10-12 from 25 Dec).",
         "found_ores": "Share of the episodes from nothing in which he had mined stone, coal AND iron ore by step 1000. THE "
                       "early number to watch from 23 Dec 2026, in Greedy eval and Saved network: at the first sweep (3M "
                       "steps) the runs of 20, 21 and 23 Dec had 4%, 0% and 15%. Training episodes say little since "
@@ -234,7 +260,7 @@ HELP = {"reward_core": "Failures, crafting, milestones and production only, so r
                                     "24 Dec 2026.",
         "goal_rate": "Of the steps he was told to go for an item, how many crafted, built, inserted, mined or took "
                      "it. Walking there doesn't count, so 100% isn't possible. From 21 Dec 2026.",
-        "reward_stage_bonus": "Once per finished stage: 4 / 8 / 8. From 18 Dec 2026."}
+        "reward_stage_bonus": "Once per finished stage: 4 / 8 / 8 / 12. From 18 Dec 2026."}
 # learner.csv column -> episode column. Each episode gets the learner's values from when it finished.
 LEARNER_COLUMNS = {"utd_ratio": "utd_ratio", "update_ms": "learner_update_ms", "waiting_share": "learner_waiting_share",
                    "update_share": "learner_update_share", "receive_share": "learner_receive_share",
@@ -251,7 +277,7 @@ LEARNER_COLUMNS = {"utd_ratio": "utd_ratio", "update_ms": "learner_update_ms", "
                       for k in ("empty", "stone", "materials", "vanilla", "full")},
                    # restarts (Dec 23 2026): all rungs together, and the mean priority per rung they began at
                    **{f"{w}_restarts": f"{w}_restarts" for w in ("sampled_share", "buffer_share")},
-                   **{f"priority_mean_from_{r}": f"priority_mean_from_{r}" for r in RUNGS if r != "stage3"}}
+                   **{f"priority_mean_from_{r}": f"priority_mean_from_{r}" for r in RUNGS if r != LAST_RUNG}}
 NOT_METRICS = {"actor_id", "episode", "total_actor_steps", "global_steps", "run_id", "kit_level", "start_level",
                "episode_share"}
 # Starting kits (rcon_bridge.KITS), deepest first. Runs before Dec 16 2026 have no kit column: always the full kit
@@ -487,22 +513,34 @@ def _combine(signatures, metrics_dir):
 
     # Stages: "finished at step" is empty when he never got there, so the share of episodes that did is its own
     # column (runs without stages stay empty)
-    for k in (1, 2, 3):
-        if f"stage{k}_done_step" in df and "stages_done" in df:
+    for k in STAGES:
+        if f"stage{k}_done_step" in df and f"stage{k}_progress" in df:
             # (a restart from after that stage says nothing about it: it was done before the save, at step 0)
             before = (df["source"] == "restart") & (df[f"stage{k}_done_step"] == 0)
             df[f"stage{k}_done"] = df[f"stage{k}_done_step"].notna().astype(float).where(
-                df["stages_done"].notna() & ~before)
+                df[f"stage{k}_progress"].notna() & ~before)  # (no progress at all: a run without that stage)
 
     # The ladder of restarts.py: did he reach this rung (only episodes that started below it), did he get further
     # than where he started (one column per starting rung)
-    if "start_level" in df and "best_level" in df:
+    if "start_rung" in df and "best_rung" in df:
+        # By name, not by the numbers in the file: those moved when new rungs came in (Dec 24 2026)
+        number = {rung: k for k, rung in enumerate(START_RUNGS)}
+        start, best = df["start_rung"].map(number), df["best_rung"].map(number)
+        if "assembler_auto_products" in df:  # runs from before the "assembler_fed" rung still tell whether he got there
+            fed = (best == number["assembler_ran"]) & (df["assembler_auto_products"] > 0)
+            best = best.mask(fed, number["assembler_fed"])
+        df["start_level"], df["best_level"] = start, best
+        stage4 = df["stage4_progress"].notna() if "stage4_progress" in df else pd.Series(False, index=df.index)
         for k, rung in enumerate(START_RUNGS):
+            known = stage4 | (k <= number["stage3"])  # runs without stage 4 stay empty there instead of showing 0%
             if k:
-                df[f"reached_{rung}"] = (df["best_level"] >= k).astype(float).where(df["start_level"] < k)
-            if rung != "stage3" and k:
-                df[f"further_from_{rung}"] = (df["best_level"] > k).astype(float).where(
-                    (df["start_level"] == k) & (df["source"] == "restart"))
+                df[f"reached_{rung}"] = (best >= k).astype(float).where((start < k) & known)
+            if rung != LAST_RUNG and k:
+                df[f"further_from_{rung}"] = (best > k).astype(float).where((start == k) & (df["source"] == "restart"))
+
+    if "first_inserter_step" in df and "chain_depth" in df:  # (runs from before don't have either)
+        before = (df["source"] == "restart") & (df["first_inserter_step"] == 0)
+        df["inserter_moved"] = df["first_inserter_step"].notna().astype(float).where(df["chain_depth"].notna() & ~before)
 
     steps = [c for c in df if c.startswith("goal_steps_")]
     if steps:

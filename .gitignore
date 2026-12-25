@@ -10,6 +10,7 @@ uploaded_weights/
 sweep_weights/
 restart_saves/
 goal_probe_*/
+factory_world/
 
 # Per-actor Factorio server folders and run output
 factorio_data/

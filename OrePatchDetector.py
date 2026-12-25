@@ -80,18 +80,26 @@ class OrePatchDetector:
         """
         The patches whose hull contains (x, y), optionally only of `ore_type` (empty list = none).
         patches: which patches to test (default: this detector's own).
+        Every patch remembers its answers (patch['seen']): the masks ask about every cell in view on every step, and
+        shapely needs a few microseconds each time. Patches don't move, and every map scan makes new ones
+        (environment._scan_resources), so an old answer can't be wrong.
         """
         if patches is None:
             patches = self.patches
 
-        point = Point(x, y)
+        spot, point = (x, y), None
         matches = []
 
         for patch in patches:
             if ore_type and patch['ore_type'] != ore_type:
                 continue
 
-            if patch['polygon'].contains(point):
+            seen = patch.setdefault('seen', {})  # (x, y) -> is it inside the hull
+            if spot not in seen:
+                if point is None:
+                    point = Point(x, y)
+                seen[spot] = patch['polygon'].contains(point)
+            if seen[spot]:
                 matches.append(patch)
 
         return matches

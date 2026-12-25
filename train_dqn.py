@@ -491,7 +491,7 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
                 builder.set_action((act, item, rot, map_idx), reward)
                 if saves_starts and env.level > saved_level:
                     saved_level = env.level
-                    if saved_level < restarts.TOP:
+                    if saved_level < restarts.top(cfg):
                         save_start(actor_id, actor, link, builder, target_save)
                 send(builder.pop_ready())
             hidden_state = next_hidden
@@ -1057,7 +1057,7 @@ def _kit_shares(memory, sampled):
     first = restarts.GROUP_BASE
     out = {"sampled_share_restarts": round(sampled[first:].sum() / sampled.sum(), 3) if sampled.sum() else "",
            "buffer_share_restarts": round(buffered[first:].sum() / known.size, 3) if buffered is not None else ""}
-    for level, rung in list(enumerate(restarts.RUNGS))[1:restarts.TOP]:
+    for level, rung in list(enumerate(restarts.RUNGS))[1:-1]:
         out[f"priority_mean_from_{rung}"] = round(prio[first + level], 5) if first + level in prio else ""
     for kit, level in KIT_LEVEL.items():
         out[f"sampled_share_{kit}"] = round(sampled[level] / sampled.sum(), 3) if sampled.sum() else ""
@@ -1136,7 +1136,8 @@ def run_cluster_learner(cfg, shared_policy_net, gpu_device, resume=None, shared_
 
 # Settings a run from before they existed doesn't have in its run_info.json, with the value that is how things were then.
 # Without this, resuming it would finish it with today's defaults, i.e. as another experiment
-SETTINGS_BEFORE = {"WALK_TO_PLACES": False, "RESTART_SHARE": 0.0, "AVERAGE_WEIGHTS": 0.0, "VALUE_RESCALE": False}
+SETTINGS_BEFORE = {"WALK_TO_PLACES": False, "RESTART_SHARE": 0.0, "AVERAGE_WEIGHTS": 0.0, "VALUE_RESCALE": False,
+                   "INSERTER_RUNG": False, "FACTORY_PAY": False, "STAGE4": False}
 
 
 def resume_plan(cfg):
