@@ -80,6 +80,11 @@ def apply_mask_to_logits(logits, mask):
     return masked_logits
 
 
+def new_network(cfg):
+    """An untrained network with this run's sizes. (Loaded weights bring their own cell view, see FactorioHGNN.)"""
+    return FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM, cell_view=cfg.CELL_VIEW)
+
+
 def select_action(model, node_feats, H, hidden_state, epsilon, device, masks, deconstruct_weight=1.0, walk_to=0.2):
     """
     Epsilon-greedy with action masking, one head after the other: action -> item (legal for that action) ->
@@ -546,7 +551,7 @@ def actor_loop(actor_id, link, device, cfg, initial_steps=0, slot=None, episodes
 
     map_scheduler = MapScheduler(cfg.SAVES_POOL, maps=train_maps)
     actor = Actor.ActorWorker(slot if remote else actor_id, cfg)  # ports and folders are per machine
-    local_policy = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM).to(device)
+    local_policy = new_network(cfg).to(device)
     local_policy.eval()
 
     # Greedy evaluation, always on the held-out maps. Roles (cluster.Hub.join_actor): "eval_only" plays nothing
@@ -766,10 +771,10 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
     """
     print(f"[Learner] Starting up on {device}...")
 
-    policy_net = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM).to(device)
+    policy_net = new_network(cfg).to(device)
     policy_net.load_state_dict(shared_policy.state_dict())
 
-    target_net = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM).to(device)
+    target_net = new_network(cfg).to(device)
     target_net.load_state_dict(policy_net.state_dict())
     target_net.eval()
 
@@ -1137,7 +1142,7 @@ def run_cluster_learner(cfg, shared_policy_net, gpu_device, resume=None, shared_
 # Settings a run from before they existed doesn't have in its run_info.json, with the value that is how things were then.
 # Without this, resuming it would finish it with today's defaults, i.e. as another experiment
 SETTINGS_BEFORE = {"WALK_TO_PLACES": False, "RESTART_SHARE": 0.0, "AVERAGE_WEIGHTS": 0.0, "VALUE_RESCALE": False,
-                   "INSERTER_RUNG": False, "FACTORY_PAY": False, "STAGE4": False}
+                   "INSERTER_RUNG": False, "FACTORY_PAY": False, "STAGE4": False, "CELL_VIEW": 5}
 
 
 def resume_plan(cfg):
@@ -1241,11 +1246,12 @@ def main(resume=False):
 
     print(f"[Master] Looking ahead: GAMMA {cfg.GAMMA} (~{1 / max(1 - cfg.GAMMA, 1e-9):.0f} steps), value rescaling "
           f"{'on' if getattr(cfg, 'VALUE_RESCALE', False) else 'off'}.")
-    shared_policy_net = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM).to(cpu_device)
+    print(f"[Master] Picking a tile: he looks at {cfg.CELL_VIEW}x{cfg.CELL_VIEW} tiles around each one (CELL_VIEW).")
+    shared_policy_net = new_network(cfg).to(cpu_device)
     shared_policy_net.share_memory()
     shared_average = None  # the averaged network for the greedy evals (weight_average.py)
     if float(getattr(cfg, "AVERAGE_WEIGHTS", 0) or 0) > 0:
-        shared_average = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM).to(cpu_device)
+        shared_average = new_network(cfg).to(cpu_device)
         shared_average.load_state_dict(shared_policy_net.state_dict())
         shared_average.share_memory()
         print(f"[Master] Averaged network: on, over about the last {cfg.AVERAGE_WEIGHTS:.0%} of the training. It plays "

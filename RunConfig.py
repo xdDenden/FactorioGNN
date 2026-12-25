@@ -176,6 +176,10 @@ class Config:
     # Model
     HIDDEN_DIM: int = 256
     LSTM_HIDDEN_DIM: int = 256
+    # How far he looks around a tile when he picks one to build on, insert into, ...: 9 = 9x9 tiles, 4 in every direction, just
+    # enough for assembler, inserter, assembler. 5 = as until Dec 25 2026 (FactorioHGNN, "cell head"). What he sees in all
+    # is still the 17x17 around him. The same number of weights either way, and they remember their own view
+    CELL_VIEW: int = 9
 
     # Factorio servers. "docker": one factoriotools/factorio container per actor (needs Docker Desktop / dockerd).
     # "process": the Factorio headless binary as a child process of each actor (Kubernetes pods, Linux without

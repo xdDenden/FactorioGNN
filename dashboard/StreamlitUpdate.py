@@ -542,6 +542,13 @@ with main_tabs[1]:
             st.subheader("Model Architecture")
             hidden_dim = st.number_input("HIDDEN_DIM", min_value=16, value=int(cfg.HIDDEN_DIM), step=16)
             lstm_hidden_dim = st.number_input("LSTM_HIDDEN_DIM", min_value=16, value=int(cfg.LSTM_HIDDEN_DIM), step=16)
+            cell_views = [9, 7, 5]
+            cell_view = st.selectbox("CELL_VIEW", cell_views,
+                                     index=cell_views.index(cfg.CELL_VIEW) if cfg.CELL_VIEW in cell_views else 0,
+                                     format_func=lambda v: f"{v} x {v} tiles",
+                                     help="How far he looks around a tile when he picks one to build on. 9 x 9 is just enough "
+                                          "for assembler, inserter, assembler. 5 x 5 = as before 25 Dec 2026, there the spot "
+                                          "for an assembler was out of sight. Weights remember their own view.")
             st.subheader("Sequence Replay & Eval")
             seq_len = st.number_input("SEQ_LEN", min_value=1, value=int(cfg.SEQ_LEN), step=5,
                                       help="Trained steps per replay sequence. BATCH_SIZE // SEQ_LEN sequences per update.")
@@ -697,6 +704,7 @@ with main_tabs[1]:
             cfg.AUTOSAVE_INTERVAL_SEC = float(autosave_interval)
             cfg.HIDDEN_DIM = int(hidden_dim)
             cfg.LSTM_HIDDEN_DIM = int(lstm_hidden_dim)
+            cfg.CELL_VIEW = int(cell_view)
             cfg.SAVES_POOL = saves_pool
             cfg.AUTOSAVE_PATH = autosave_path
             cfg.WEIGHTS_PATH = weights_path

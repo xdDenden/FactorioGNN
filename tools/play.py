@@ -123,7 +123,7 @@ def main(argv=None):
     device = torch.device("cpu")  # one small graph per step, like the actors; keeps the GPU for training
     model = load_policy(weights, cfg)
     print(f"[Play] Weights: {weights} (saved {time.strftime('%d.%m. %H:%M', time.localtime(os.path.getmtime(weights)))}), "
-          f"epsilon {args.epsilon}")
+          f"epsilon {args.epsilon}, looks at {model.cell_view}x{model.cell_view} tiles to pick one")
 
     maps = T.MapScheduler(cfg.SAVES_POOL, maps=[args.map] if args.map else None)
     actor = Actor.ActorWorker(PLAY_SLOT, cfg)

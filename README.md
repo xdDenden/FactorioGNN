@@ -150,14 +150,15 @@ real server (~1 min).
 
 #### Stages (from nothing to a small factory)
 
-Since Dec 18 2026 every episode starts with an empty inventory, and the way to a factory is cut into three stages
-(`stages.py`):
+Since Dec 18 2026 every episode starts with an empty inventory, and the way to a factory is cut into stages (`stages.py`,
+the fourth one since Dec 25):
 
 | Stage | Goal | Finished when |
 |---|---|---|
 | 1 gather | resources for a few drills and furnaces, plus coal | iron for 4 drills (36 plates, as plates, gears or drills), stone for 4 drills + 4 furnaces (40, as stone, furnaces or drills) and 40 coal in the inventory |
 | 2 automate | burner drill to furnace chains for iron AND copper | 10 iron plates and 10 copper plates made by automated chains |
 | 3 assemble | an assembling machine with power that runs by itself | 10 items made by an assembler that has power and is fed by an inserter, not by hand (it stops after 3 if nothing takes them out, so the output has to be emptied too) |
+| 4 circuits | two assemblers in a row that make green circuits | 10 circuits from an assembler that gets its copper cable from another assembler, through an inserter. The iron and copper plates may still come by hand, the ore fields are 71 tiles apart |
 
 Two things tell the agent where it is, both hand-written domain knowledge and both switchable for an ablation:
 
@@ -165,8 +166,8 @@ Two things tell the agent where it is, both hand-written domain knowledge and bo
   The item comes from a small planner over the recipe tree, which is known exactly: no furnace to `stone`, then
   `stone-furnace`, then `coal`, `iron-ore`, `iron-plate`, ... So what to get next is given, how to get it is
   learned (h-DQN with a scripted meta-controller).
-- **In the reward** (`STAGE_REWARDS`): progress inside a stage pays on every new record (4 / 8 / 4 per stage),
-  and finishing a stage pays once (4 / 8 / 8), which is the reward for reaching the next stage's starting state
+- **In the reward** (`STAGE_REWARDS`): progress inside a stage pays on every new record (4 / 8 / 8 / 8 per stage),
+  and finishing a stage pays once (4 / 8 / 8 / 12), which is the reward for reaching the next stage's starting state
   that skill chaining uses. Every part of a stage has its own record that never goes down, so using up coal or
   plates costs nothing and getting them again pays nothing. In stage 2 each metal pays in four rungs: standing at
   the ore with drill, furnace and coal, a drill that mines it, a linked furnace, the plates. Once one metal has its
@@ -182,8 +183,44 @@ every stage for now (`LOCKED_FOR_NOW`), and so are stone bricks (`LOCKED_ORES`: 
 on stone). Stone is still mined by hand for furnaces and drills.
 
 A later stage's goal also finishes the earlier ones (automating without the stockpile is fine). The headline
-number is **`stage2_done`**: the share of greedy episodes that automate iron and copper from nothing.
+number was **`stage2_done`** (the share of greedy episodes that automate iron and copper from nothing) until run
+20261223_190131 got it to 98%, now it's **`stage3_done`** and `stage4_done`.
 `python tools/test_stages.py` checks all of this without a game.
+
+#### From a fed assembler to a factory
+
+By run 20261224_130807 he had stage 2 (99% of the games), power (9%) and an assembler that worked (5%), but an inserter
+that feeds one came up in 3 of 588 practice games and never from nothing. Three changes since Dec 25 2026, each with its own switch
+for an ablation (all three off = exactly as before). None of them tells him where an inserter goes:
+
+- **The missing step** (`INSERTER_RUNG`). His first inserter that moves *anything* pays once per game, like the first
+  drill, furnace and assembler always did. Before, an inserter was a thing that does nothing: he had placed 210 in 28
+  recorded games and not one ever worked. "An inserter feeds the assembler" is also a rung of its own now (*Restarts*),
+  so a lucky hit is a place to practise from and not the end of it.
+- **Factory pay** (`FACTORY_PAY`). Plates pay less the more of their kind he has made: half after 300, a sixth after 1500.
+  What assemblers make pays more. One more drill for the 3000th plate used to beat everything new, which is why he built
+  fewer assemblers the better his plant got (81% of the games, then 38%). And what he puts into an assembler himself is
+  counted: it never makes automated products, also not next to an inserter that has moved something once.
+- **Stage 4** (`STAGE4`), the table above: the first product made of both metals, and nobody carries anything between
+  the two machines. Two more rungs lead there: an assembler makes cable, an inserter hands it to the next one.
+
+New columns: `inserters_worked`, `first_inserter_step`, `assembler_made_*`, `circuits_chained` and `chain_depth`, the
+most machines in a row that hand things on by themselves (drill to furnace is 2, green circuits from there are 4). The
+dashboard's *Factory* preset has them in order.
+
+`python tools/test_factory.py` plays the whole way with a scripted player and his own legal actions, from the first power
+pole to green circuits, and then again from every save on the way: without a server in a made up world (~15 s), with
+`--live` on a real one (~2 min).
+
+**The made up world** (`tools/factory_world.py`) is a small factory site that answers like the Factorio server. Everything
+else in it is the real code: environment, masks, rewards, restarts, actors and learner. It starts where stage 3 does and
+plays ~800 steps per second on a desktop PC, so an idea for the later stages can be compared to how it is now in minutes:
+
+```bash
+python tools/factory_world.py train before --minutes 9 --set INSERTER_RUNG=False FACTORY_PAY=False STAGE4=False
+python tools/factory_world.py train now --minutes 9
+python tools/factory_world.py show
+```
 
 #### Restarts (a reverse curriculum)
 
@@ -212,6 +249,10 @@ reached himself:
 | 5 `stage2` | finished stage 2, the energy interface is in his inventory |
 | 6 `powered` | connected an assembler to power |
 | 7 `assembler_ran` | got an assembler to make something |
+| 8 `assembler_fed` | got an inserter to feed it (`INSERTER_RUNG`) |
+| 9 `stage3` | finished stage 3 |
+| 10 `cables_made` | got an assembler to make copper cable (9 to 11 with `STAGE4`) |
+| 11 `cables_fed` | got an inserter to hand it to the next assembler, which makes circuits |
 
 A restart counts as `RESTART_STEPS / MAX_TIMESTEPS` (0.3) of an episode in `RUN_TOTAL_EPISODES`, so a run has the same
 number of steps with and without them. In the metrics, restarts have `start_save` set and the rung they began at in
@@ -253,7 +294,8 @@ The reward is defined in one place, the `REWARD` table at the top of `environmen
 every number next to it. The guiding rule: **pay for what the factory does, not for what it looks like.** Every
 term is tied to something the game itself reports (a machine *working*, a product *finished*, an item obtained):
 working machines per step, new records of *working* connections (log scale), first time bonuses per machine type
-and recipe, finished products valued by how far up the chain they are, small *one time* milestones (the first time an item is *gained* in an episode, so a kit item still pays when he
+and recipe, finished products valued by how far up the chain they are (plates less and less, see *From a fed assembler to a
+factory*), small *one time* milestones (the first time an item is *gained* in an episode, so a kit item still pays when he
 mines or crafts more of it),
 early hand-crafting (only furnace, gear and drill until he has a drill), two one-time chain bonuses (first crafted burner drill, first automated product), and tiny
 costs for failed actions, waiting in an idle factory, mining more of what he already has a stack of, and picking
@@ -286,7 +328,7 @@ copied to another machine as a whole.
 | Path | What it is |
 |---|---|
 | `train_dqn.py` | Entry point for training: the actor loop, the learner loop, start-up |
-| `stages.py` | The three stages: what finishes each, progress, and the planner for the next missing item |
+| `stages.py` | The four stages: what finishes each, progress, and the planner for the next missing item |
 | `restarts.py` | Restarts from saved game states: the ladder, the pool of saves, which rung to practise |
 | `weight_average.py` | The averaged network: what gets saved and plays a third of the greedy evals |
 | `curriculum.py` | Starting kit schedule (`KIT_SCHEDULE`) for training episodes, kit rotation for evals (shelved) |
@@ -319,12 +361,15 @@ copied to another machine as a whole.
 | `tools/test_rescale.py` | Checks the squeezed values (`VALUE_RESCALE`): the way there and back, and that the update learns the right value |
 | `tools/test_average.py` | Checks the averaged network (`weight_average.py`) and who plays with which weights, without Factorio |
 | `tools/test_walk.py` | Checks walking to a place by name (`WALK_TO_PLACES`), with `--live` on a real server |
+| `tools/test_view.py` | Checks how far he sees around a tile (`CELL_VIEW`), that old weights still play the same, and that he can learn an assembler's spot with it |
+| `tools/test_factory.py` | A scripted player goes from an assembler to green circuits, with `--live` on a real server |
+| `tools/factory_world.py` | A made up factory site under the real code: tries ideas for stage 3 and 4 in minutes, without a server |
 | `tools/play.py` | Watch trained weights play on their own server (the dashboard's Play section) |
 | `tools/graph_export.py` | Exports a running server's factory as a yEd graph (GraphML with icons) |
 | `docs/` | The diagrams in this README (Graphviz sources + SVGs) and the building icons |
 
 Created at runtime (not part of the repo): `factorio_data/` (per-actor servers), `metrics/runs/`,
-`restart_saves/<run_id>/` (saved game states, up to ~0.4 GB per run, not needed anymore once a run is over),
+`factory_world/` (runs in the made up world), `restart_saves/<run_id>/` (saved game states, up to ~0.6 GB per run, not needed anymore once a run is over),
 `autosave*.pth` and `jimbo_dqn_weights*.pth` (checkpoints), `user_config.json` (your saved settings),
 `dashboard_state.json` and `actor_*_state.json` (live dashboard data).
 
@@ -713,6 +758,8 @@ The ones you'll touch most:
 | `EVAL_EPSILON` | random actions in greedy evals (default 0.01, so one WAIT loop can't eat a whole eval episode) |
 | `KIT_SCHEDULE` | starting kit mix over the run's progress, e.g. `0:full=1` = always the full kit (see *Starting kits*) |
 | `WALK_TO_PLACES`, `EXPLORE_WALK_TO` | `moveto` can go to the nearest X by name (off = only cells in view), and how many of the random walks do that |
+| `CELL_VIEW` | how many tiles around a tile he looks at when he picks one: 9 (default, = 9×9), 7 or 5 (as until Dec 25 2026) |
+| `INSERTER_RUNG`, `FACTORY_PAY`, `STAGE4` | from a fed assembler to green circuits: the first working inserter pays and is a place to practise from, plates pay less the more he has made, the fourth stage (all default on, off = as until Dec 24 2026) |
 | `RESTART_SHARE`, `RESTART_STEPS`, `RESTART_KEEP` | restarts from saved game states: most of the steps they can get (0 = off, the default), their length, saves kept per rung and map |
 | `AUTOSAVE_INTERVAL_SEC`, `NUM_AUTOSAVES` | how often the learner saves, and how many rolling checkpoints are kept |
 | `CLUSTER_MODE`, `RUN_TOTAL_EPISODES`, `LEARNER_ADDRESS`, `WORKER_ACTORS` | cluster mode |

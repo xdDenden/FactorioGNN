@@ -48,6 +48,11 @@ ENTITY_FEATURE_DIM = (
 TASK_DIM = N_STAGE_SLOTS + 1 + N_ITEM_TYPES
 FEATURE_DIM = ENTITY_FEATURE_DIM + TASK_DIM
 
+# How many tiles the cell head sees when it scores a cell: that cell and (view - 1) / 2 tiles in every direction
+# (Config.CELL_VIEW, FactorioHGNN.set_cell_view). Bigger ones would leave gaps with only two convolutions
+CELL_VIEWS = (5, 7, 9)
+OLD_CELL_VIEW = 5  # weights that don't say which one they were trained with are from before Dec 25 2026
+
 
 def create_grid_hypergraph(entities: List[Any], grid_size: int = 4) -> torch.Tensor:
     """
@@ -335,7 +340,7 @@ class FactorioHGNN(nn.Module):
 
     The cell head is PER CELL (since Dec 2026): every node's embedding is put on the view cell it stands on, the
     [h, action, item] vector is added to every cell, and two 3x3 convolutions score each cell from what is on it
-    and around it (5x5 tiles). It used to be an MLP from the pooled vector h alone to 289 outputs, so "the cell
+    and around it (cell_view tiles). It used to be an MLP from the pooled vector h alone to 289 outputs, so "the cell
     next to that drill" had to be squeezed through one 256-d vector. Probed on run 20261214_234326_linux's weights:
     the furnace cell landed on the same 2 tiles wherever the drill stood (heatmaps 0.97-0.99 alike as the drill
     moved), and in a supervised test a per-cell head learned the placement after 32k examples where the old head
@@ -352,7 +357,8 @@ class FactorioHGNN(nn.Module):
                  n_actions: int = N_ACTIONS,
                  n_items: int = N_ITEM_TYPES,
                  cond_dim: int = 32,
-                 cell_channels: int = 64):
+                 cell_channels: int = 64,
+                 cell_view: int = 9):
         super().__init__()
 
         self.in_features = in_features
@@ -382,7 +388,7 @@ class FactorioHGNN(nn.Module):
             nn.Linear(lstm_hidden_dim // 2, n_items)
         )
         # Per-cell head (get_map_q): nodes -> their cell, [h, action, item] -> every cell, + the cell's own
-        # position (2 channels, so cells at the view's edge can be told apart), then 2 convs (5x5 tiles in view)
+        # position (2 channels, so cells at the view's edge can be told apart), then 2 convs (cell_view tiles in view)
         self.node_to_cell = nn.Linear(hidden_dim, cell_channels)
         self.cond_to_cell = nn.Linear(lstm_hidden_dim + 2 * cond_dim, cell_channels)
         self.cell_conv = nn.Sequential(
@@ -390,12 +396,36 @@ class FactorioHGNN(nn.Module):
             nn.Conv2d(cell_channels, cell_channels, 3, padding=1), nn.ReLU(),
         )
         self.cell_out = nn.Conv2d(cell_channels, 1, 1)
+        self.register_buffer('cell_view', torch.tensor(int(cell_view)))  # goes along with the weights
+        self.set_cell_view(cell_view)
         yy, xx = torch.meshgrid(torch.linspace(-1, 1, GRID), torch.linspace(-1, 1, GRID), indexing='ij')
         self.register_buffer('cell_pos', torch.stack([xx, yy]), persistent=False)  # (2, GRID, GRID)
         self.rotation_head = nn.Sequential(
             nn.Linear(lstm_hidden_dim + 2 * cond_dim + cell_channels, lstm_hidden_dim // 2), nn.ReLU(),
             nn.Linear(lstm_hidden_dim // 2, 4)
         )
+
+    def set_cell_view(self, tiles):
+        """
+        How many tiles the cell head sees around each cell (CELL_VIEWS). The second convolution looks at 3x3 places that
+        lie 1, 2 or 3 tiles apart, and each of them already knows its own neighbours from the first one: 5x5, 7x7 or 9x9
+        without gaps, with the same number of weights and (nearly) the same speed.
+        """
+        tiles = int(tiles)
+        if tiles not in CELL_VIEWS:
+            raise ValueError(f"CELL_VIEW has to be one of {CELL_VIEWS}, not {tiles}")
+        apart = (tiles - 3) // 2
+        self.cell_conv[2].dilation = self.cell_conv[2].padding = (apart, apart)
+        self.cell_view.fill_(tiles)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        """
+        The view comes with the weights: they'd still fit with another one, but he'd play nonsense. So old files (without
+        a note of it) keep playing as they were trained, whatever the settings say.
+        """
+        view = state_dict.setdefault(prefix + 'cell_view', torch.tensor(OLD_CELL_VIEW))
+        self.set_cell_view(view)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def encode(self, x, H, hidden_state=None, mask=None):
         """

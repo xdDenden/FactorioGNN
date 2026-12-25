@@ -135,8 +135,8 @@ def main():
                  ("large factory (250 nodes x 1200 hyperedges)", synthetic_seqs(24, 250, 1200, cfg, rng))]
 
     for name, buf in cases:
-        policy = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM).to(dev)
-        target = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM).to(dev)
+        policy, target = (FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM,
+                                       cell_view=cfg.CELL_VIEW).to(dev) for _ in range(2))
         target.load_state_dict(policy.state_dict())
         opt = torch.optim.Adam(policy.parameters(), lr=cfg.LR)
         parts = {k: [] for k in ("build batch + adjacency", "graph encoder + LSTM unroll (x2 nets)",
