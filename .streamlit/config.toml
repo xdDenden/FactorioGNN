@@ -1,0 +1,32 @@
+# How the dashboard looks. Streamlit reads this when it's started from the repo folder (launcher.py and kubeflow/dashboard.sh do)
+
+[client]
+toolbarMode = "viewer"  # no "Deploy" button in the corner
+
+[theme]
+baseRadius = "0.5rem"
+metricValueFontSize = "1.5rem"
+headingFontSizes = ["1.7rem", "1.35rem", "1.1rem", "1rem", "0.95rem", "0.875rem"]
+
+# The browser decides between the two. The dark background is also in metrics_view.SURFACE (the rings around the markers)
+[theme.dark]
+primaryColor = "#d06a14"
+backgroundColor = "#16181c"
+secondaryBackgroundColor = "#25282e"
+textColor = "#e9e7e4"
+borderColor = "#34383f"
+
+[theme.dark.sidebar]
+backgroundColor = "#1c1f24"
+secondaryBackgroundColor = "#2a2e35"
+
+[theme.light]
+primaryColor = "#b4560a"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f1f0ed"
+textColor = "#2b2a28"
+borderColor = "#dcdad5"
+
+[theme.light.sidebar]
+backgroundColor = "#f8f7f5"
+secondaryBackgroundColor = "#ecebe7"

@@ -1,14 +1,14 @@
 """
 (This whole file was written by Claude, not by me!)
 
-Live view of metrics/*.csv for the Streamlit dashboard (aggregated across all actors).
+The Charts tab of the dashboard: metrics/*.csv, aggregated across all actors.
 
 Data:   one CSV row per finished episode, per actor (run_metrics.append_episode_metrics).
         episodes_actor_*.csv = training, eval_actor_*.csv = greedy evaluation, *_old_* = archived earlier files.
         Training episodes that began at a saved game state (start_save, restarts.py) are a source of their own: they
         start further up, so mixed in they would make every curve look better than he is from nothing.
 Runs:   each training run writes to its own folder, metrics/runs/<run_id>/, with a run_info.json (machine,
-        device, settings). Export a run = copy its folder (or "Export selected runs" below the run picker);
+        device, settings). Export a run = copy its folder (or "Export" next to the run picker);
         import = put the folder anywhere below metrics/ on the other machine. The old flat metrics/*.csv
         are still read: there one file can hold several runs, split by run_id or where an actor's step
         counter resets.
@@ -18,13 +18,14 @@ Learner: metrics/runs/<run_id>/learner.csv (run_metrics.append_learner_metrics, 
         A drop in UTD below the cap together with a longer time per update = the GPU got slower, e.g. a shared
         GPU that someone else started using.
 """
-import glob
 import io
 import json
 import os
 import re
-import time
+import textwrap
+import threading
 import zipfile
+from collections import OrderedDict
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -42,7 +43,7 @@ PALETTE = {
     "light": ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948", "#7a7a7a"],
     "dark": ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#0ca30c", "#9085e9", "#e66767", "#a3a3a3"],
 }
-SURFACE = {"light": "#ffffff", "dark": "#0e1117"}
+SURFACE = {"light": "#ffffff", "dark": "#16181c"}  # the page behind the charts, .streamlit/config.toml
 GRID = {"light": "rgba(0,0,0,0.08)", "dark": "rgba(255,255,255,0.10)"}
 
 ACTIONS = ["moveto", "mine", "craft", "build", "insert_into", "take", "change_recipe", "wait", "deconstruct"]
@@ -153,25 +154,7 @@ PRESETS = {
     "Overview": ["episode_reward", "reward_core", "automated_machines_mean", "hand_fed_machines_mean",
                  "working_edges_final", "functional_edges_final", "automated_products", "production_weighted",
                  "failed_action_rate"],
-    "Actions": [f"share_{a}" for a in ACTIONS],
-    # moveto can fail since the pathfinding walk (no_path / stuck), before Dec 2026 it never reported anything
-    "Failures": ["failed_action_rate"] + [f"fail_rate_{a}" for a in ACTIONS if a != "wait"],
-    # (the shaping of runs before 1 Dec, reward_edge_shaping / reward_working_shaping, can still be picked by hand;
-    # reward_deconstruct too, its count is in the Actions preset)
-    "Rewards": ["episode_reward", "reward_core", "reward_failed_action", "reward_idle_wait", "reward_surplus_mine",
-                "reward_crafting_reward", "reward_milestone_reward", "reward_production_reward", "reward_edge_record",
-                "reward_working_reward", "reward_first_reward", "reward_chain_bonus"],
-    # Presets hold at most MAX_PANELS metrics (the multiselect raises past that), so health is split in two
-    "Health": ["utd_ratio", "learner_update_ms", "learner_update_share", "learner_unpack_share",
-               "learner_receive_share", "learner_waiting_share", "pod_cpu_throttled_share", "pod_mem_gib"],
-    "Replay & actors": ["replay_sampled_reward", "replay_buffer_reward", "replay_is_weight",
-                        "ticks_per_step_mean", "steps", "epsilon", "placeable_fallbacks",
-                        "sampled_share_empty", "buffer_share_empty", "sampled_share_full", "buffer_share_full"],
-    # The kit curriculum (Dec 2026): how far up the chain he gets from a small kit. Best with "Split by kit"
-    "From scratch": ["automated_products", "auto_products_iron-plate", "gained_stone", "gained_coal",
-                     "gained_iron-plate", "crafts_stone-furnace", "crafts_burner-mining-drill",
-                     "builds_burner-mining-drill", "drill_linked_steps", "fuel_drill_linked_steps",
-                     "first_gain_step_burner-mining-drill", "first_auto_product_step"],
+    # --- how far he gets
     # The stages (Dec 18 2026): gather -> automate iron + copper -> an automated assembler -> green circuits (Dec 25)
     "Stages": ["stages_done", "stage1_done", "stage2_done", "stage3_done", "stage4_done", "stage2_progress",
                "stage3_progress", "stage4_progress", "stage1_done_step", "stage2_done_step",
@@ -180,22 +163,43 @@ PRESETS = {
     "Factory": ["reached_powered", "reached_assembler_ran", "inserter_moved", "reached_assembler_fed", "stage3_done",
                 "reached_cables_made", "reached_cables_fed", "stage4_done", "chain_depth", "assembler_auto_products",
                 "assembler_made_iron-gear-wheel", "circuits_chained"],
+    # Reverse curriculum (from 23 Dec 2026): how far he gets from nothing, and how often he gets further from each rung
+    "Restarts": ["best_level"] + [f"further_from_{r}" for r in RUNGS if r != LAST_RUNG],
     # Stage 2 metal by metal, and whether he does what the goal says (from 21 Dec 2026)
-    "Copper & goal": ["stage2_iron", "stage2_copper", "auto_products_iron-plate", "auto_products_copper-plate",
+    "Stage 2": ["stage2_iron", "stage2_copper", "auto_products_iron-plate", "auto_products_copper-plate",
                       "iron_done_step", "copper_done_step", "goal_rate", "goal_rate_stone-furnace", "goal_rate_coal",
                       "goal_rate_iron-ore", "goal_rate_burner-mining-drill", "goal_steps_copper-plate"],
     # Does he find his way? Walks to a place by name are from 23 Dec 2026, the first two work for older runs too
     "Walking": ["found_ores", "stage1_done", "walk_right_rate", "walks_to_stone", "walks_to_coal", "walks_to_iron-ore",
                 "walks_to_copper-ore", "walks_to_stone-furnace", "walks_to_burner-mining-drill", "walks_to_cell",
                 "walks_to_steps", "walks_to_failed"],
-    # Reverse curriculum (from 23 Dec 2026): how far he gets from nothing, and how often he gets further from each rung
-    "Restarts": ["best_level"] + [f"further_from_{r}" for r in RUNGS if r != LAST_RUNG],
-    # One saved network against the averaged one and the newest weights, greedy evals (weight_average.py, 24 Dec 2026)
-    "Averaging": ["stage1_done", "stage2_done", "episode_reward", "stage3_progress", "stage2_done_step", "actions_wait",
-                  "reward_idle_wait", "learner_average_distance"],
+    # The first plates: what he gathers, crafts and builds on the way there
+    "Opening": ["automated_products", "auto_products_iron-plate", "gained_stone", "gained_coal",
+                "gained_iron-plate", "crafts_stone-furnace", "crafts_burner-mining-drill",
+                "builds_burner-mining-drill", "drill_linked_steps", "fuel_drill_linked_steps",
+                "first_gain_step_burner-mining-drill", "first_auto_product_step"],
+    # --- what he does and gets for it
+    "Actions": [f"share_{a}" for a in ACTIONS],
+    # moveto can fail since the pathfinding walk (no_path / stuck), before Dec 2026 it never reported anything
+    "Failures": ["failed_action_rate"] + [f"fail_rate_{a}" for a in ACTIONS if a != "wait"],
+    # (the shaping of runs before 1 Dec, reward_edge_shaping / reward_working_shaping, can still be picked by hand;
+    # reward_deconstruct too, its count is in the Actions preset)
+    "Rewards": ["episode_reward", "reward_core", "reward_failed_action", "reward_idle_wait", "reward_surplus_mine",
+                "reward_crafting_reward", "reward_milestone_reward", "reward_production_reward", "reward_edge_record",
+                "reward_working_reward", "reward_first_reward", "reward_chain_bonus"],
+    # --- how the learner is doing
     "Learning": ["learner_loss", "learner_loss_act", "learner_loss_item", "learner_loss_map", "learner_loss_rot",
                  "learner_grad_norm", "learner_grad_clipped_share", "learner_q_taken", "learner_td_abs_p95",
                  "learner_priority_p99", "learner_sample_age_min", "learner_buffer_span_min"],
+    # One saved network against the averaged one and the newest weights, greedy evals (weight_average.py, 24 Dec 2026)
+    "Averaging": ["stage1_done", "stage2_done", "episode_reward", "stage3_progress", "stage2_done_step", "actions_wait",
+                  "reward_idle_wait", "learner_average_distance"],
+    # Presets hold at most MAX_PANELS metrics (the multiselect raises past that), so health is split in two
+    "Health": ["utd_ratio", "learner_update_ms", "learner_update_share", "learner_unpack_share",
+               "learner_receive_share", "learner_waiting_share", "pod_cpu_throttled_share", "pod_mem_gib"],
+    "Replay": ["replay_sampled_reward", "replay_buffer_reward", "replay_is_weight",
+                        "ticks_per_step_mean", "steps", "epsilon", "placeable_fallbacks",
+                        "sampled_share_restarts", "buffer_share_restarts"],
 }
 # Parts that guide the agent towards building. Without them, runs with different shaping can be compared:
 # what is left is failures, crafting, milestones and production.
@@ -204,11 +208,10 @@ SHAPING = ["reward_edge_shaping", "reward_working_shaping",                     
            "reward_idle_wait",                                                       # from mid Dec 2026
            "reward_surplus_mine", "reward_deconstruct", "reward_chain_bonus",        # from 16 Dec 2026
            "reward_stage_progress", "reward_stage_bonus"]                            # from 18 Dec 2026
-KPIS = [("reward_core", "normal"), ("automated_machines_mean", "normal"), ("working_edges_final", "normal"),
-        ("production_weighted", "normal"), ("products_per_machine", "normal"), ("failed_action_rate", "inverse")]
 # Failure rates are pooled (all failures / all attempts): {rate column: attempts column}
 POOLED = {"failed_action_rate": "steps", **{f"fail_rate_{a}": f"actions_{a}" for a in ACTIONS},
           "walk_right_rate": "ore_walks_told"}
+# What a metric means: point at the title of its panel
 HELP = {"reward_core": "Failures, crafting, milestones and production only, so runs with different shaping are comparable.",
         "working_edges_final": "Connections between machines that have actually run (what the edge reward pays for). "
                                "Recorded from 2 Dec; older runs show –.",
@@ -291,7 +294,19 @@ TRAINING = ("train", "restart")  # both count into the run's steps and episodes
 # What a preset switches on because it can't be read without it (walks: training has random walks to every ore in it)
 SHOWN_WITH = {"Restarts": ("restart",), "Walking": ("eval", "eval_fixed", "eval_average"),
               "Averaging": ("eval", "eval_fixed", "eval_average")}
-X_AXES = {"Training steps (all actors)": "global_steps", "Time": "timestamp", "Episodes finished": "episode_no"}
+X_AXES = {"Training steps": "global_steps", "Time": "timestamp", "Episodes finished": "episode_no"}
+AUTO = "Automatic"
+WINDOWS = [AUTO, 1, 5, 12, 25, 50, 100, 200, 400]  # episodes a point of a curve is the mean of
+
+
+def theme():
+    """"dark" or "light", what the browser shows the dashboard in."""
+    return "dark" if getattr(st.context.theme, "type", "light") == "dark" else "light"
+
+
+def short(n):
+    """8.53M, 312k, 940"""
+    return f"{n / 1e6:.2f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e4 else f"{n:,.0f}"
 
 
 def label(col):
@@ -322,24 +337,42 @@ def is_rate(col):
 
 
 # ---------------------------------------------------------------- loading
-@st.cache_data(show_spinner=False, max_entries=256)
-def _read_csv(path, mtime, size):
-    """Cached per file version. Survives half-written last lines and malformed archived files."""
-    try:
-        df = pd.read_csv(path, on_bad_lines="skip", dtype={"run_id": "string"})
-    except (OSError, ValueError):  # ValueError covers pandas' EmptyDataError / ParserError
-        return pd.DataFrame()
-    if not {"timestamp", "actor_id", "steps"}.issubset(df.columns):
-        return pd.DataFrame()
-    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", format="ISO8601")
-    for c in df.columns.difference(["timestamp", "run_id", "experiment", "map", "top_failure_reasons", "kit",
-                                    "eval_kind", "eval_weights", "start_rung", "best_rung", "start_save"]):
-        df[c] = pd.to_numeric(df[c], errors="coerce")
-    return df.dropna(subset=["timestamp", "actor_id", "steps"])
+TEXT_COLUMNS = {"timestamp", "run_id", "experiment", "map", "top_failure_reasons", "kit", "eval_kind", "eval_weights",
+                "start_rung", "best_rung", "start_save"}
 
 
-@st.cache_data(show_spinner=False, max_entries=64)
-def _read_learner_csv(path, mtime, size):
+def _read_csvs(paths):
+    """
+    The rows of many actors' files, one frame per kind of header. Files with the same header are read as if they were one: a
+    run with 188 actors takes 0.1 s that way and took 4 s file by file (every 30 s during a run, next to the learner).
+    A last line that's only half written is left out until it's complete, malformed lines of archived files are skipped.
+    """
+    parts, frames = {}, []
+    for path in paths:
+        try:
+            with open(path, "rb") as f:
+                header, _, rows = f.read().partition(b"\n")
+        except OSError:
+            continue
+        rows = rows[:rows.rfind(b"\n") + 1]
+        # A quote that's never closed would swallow the next file's rows: such a file is read on its own
+        parts.setdefault((header, path if rows.count(b'"') % 2 else ""), []).append(rows)
+    for (header, _), rows in parts.items():
+        try:
+            df = pd.read_csv(io.BytesIO(header + b"\n" + b"".join(rows)), on_bad_lines="skip", dtype={"run_id": "string"},
+                             low_memory=False)
+        except ValueError:  # covers pandas' EmptyDataError / ParserError
+            continue
+        if not {"timestamp", "actor_id", "steps"}.issubset(df.columns):
+            continue
+        df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", format="ISO8601")
+        for c in df.columns[df.dtypes == object].difference(list(TEXT_COLUMNS)):
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+        frames.append(df.dropna(subset=["timestamp", "actor_id", "steps"]))
+    return frames
+
+
+def _read_learner_csv(path):
     """learner.csv as {timestamp + LEARNER_COLUMNS}, sorted by time, or an empty frame."""
     try:
         df = pd.read_csv(path, on_bad_lines="skip")
@@ -357,12 +390,7 @@ def _read_learner_csv(path, mtime, size):
 
 def _with_learner(d, folder):
     """Adds the learner's values (learner.csv of this run folder) at the time each episode finished."""
-    path = os.path.join(folder, "learner.csv")
-    try:
-        stat = os.stat(path)
-    except OSError:
-        return d
-    lr = _read_learner_csv(path, stat.st_mtime_ns, stat.st_size)
+    lr = _read_learner_csv(os.path.join(folder, "learner.csv"))
     if lr.empty:
         return d
     d = d.sort_values("timestamp", kind="stable")
@@ -456,57 +484,34 @@ def _signature(paths):
     return tuple(out)
 
 
-@st.cache_data(show_spinner=False, max_entries=256)
-def _load_folder(folder, metrics_dir, signature):
-    """
-    All episodes of one folder, runs assigned, learner values added. Cached per version of its files
-    (signature), so while a run is going only ITS folder is processed again, not every run ever recorded.
-    """
+def _load_folder(folder, metrics_dir, paths):
+    """All episodes of one folder with every derived column, runs assigned, learner values added. Or an empty frame."""
     frames = []
-    for path, mtime, size in signature:
-        name = os.path.basename(path)
-        if name in ("learner.csv", "run_info.json"):
-            continue
-        d = _read_csv(path, mtime, size)
-        if len(d):
-            source = "train" if name.startswith("episodes") else "eval"
-            if source == "train" and "start_save" in d:  # began at a saved game state (from 23 Dec 2026)
+    for kind in ("train", "eval"):
+        for d in _read_csvs([p for p in paths if os.path.basename(p).startswith("episodes" if kind == "train" else "eval_")]):
+            source = kind
+            if kind == "train" and "start_save" in d:  # began at a saved game state (from 23 Dec 2026)
                 source = ["restart" if isinstance(v, str) and v else "train" for v in d["start_save"]]
-            if source == "eval" and "eval_weights" in d:  # what played it (from 24 Dec 2026), a curve each
+            if kind == "eval" and "eval_weights" in d:  # what played it (from 24 Dec 2026), a curve each
                 source = [EVAL_SOURCES.get(v, "eval") for v in d["eval_weights"]]
-            elif source == "eval" and "eval_fixed" in d:  # one network all episode (from 21 Dec 2026), its own curve
+            elif kind == "eval" and "eval_fixed" in d:  # one network all episode (from 21 Dec 2026), its own curve
                 source = ["eval_fixed" if v == 1 else "eval" for v in d["eval_fixed"]]
             frames.append(d.assign(source=source))
+    frames = [d for d in frames if len(d)]
     if not frames:
         return pd.DataFrame()
     d = _with_learner(_assign_runs(pd.concat(frames, ignore_index=True)), folder)
+    if d.empty:
+        return pd.DataFrame()
     rel = os.path.relpath(folder, metrics_dir)
     d = d.assign(origin=_folder_origin(folder, metrics_dir), folder="" if rel == "." else rel)
     if rel != ".":
         d["run"] = rel.replace(os.sep, "/") + "/" + d["run"].astype(str)
-    return d
+    return _derived(d.copy())
 
 
-def load_metrics(metrics_dir=METRICS_DIR):
-    """
-    All episodes of all runs with derived columns, or an empty frame.
-    Every folder is read on its own: metrics/runs/<run_id>/ (one per training run, written by train_dqn),
-    anything copied in from another machine (any folder below metrics/), and the old flat metrics/*.csv.
-    Runs are found per folder, so two machines' runs never merge, even if they ran at the same time.
-    Only checks the files' sizes and times when nothing changed (the dashboard calls this on every refresh).
-    """
-    signatures = tuple((folder, _signature(paths + [os.path.join(folder, "learner.csv"),
-                                                    os.path.join(folder, "run_info.json")]))
-                       for folder, paths in _metric_folders(metrics_dir).items())
-    return _combine(signatures, metrics_dir)
-
-
-@st.cache_data(show_spinner=False, max_entries=4)
-def _combine(signatures, metrics_dir):
-    parts_by_folder = [d for d in (_load_folder(folder, metrics_dir, sig) for folder, sig in signatures) if len(d)]
-    if not parts_by_folder:
-        return pd.DataFrame()
-    df = pd.concat(parts_by_folder, ignore_index=True)
+def _derived(df):
+    """The columns that are made from the others, and where in its run each episode is (global_steps, episode_no)."""
     for a in ACTIONS:
         if f"actions_{a}" in df:
             df[f"share_{a}"] = df[f"actions_{a}"] / df["steps"].where(df["steps"] > 0)
@@ -571,7 +576,56 @@ def _combine(signatures, metrics_dir):
         g["global_steps"] = g["steps"].where(is_train, 0).cumsum()
         g["episode_no"] = _episode_share(g).where(is_train, 0).cumsum()
         out.append(g)
-    return pd.concat(out, ignore_index=True) if out else pd.DataFrame()
+    return pd.concat(out, ignore_index=True)
+
+
+# The dashboard asks for the same runs at every click and every 30 s. A folder is read again when one of its files changed, and
+# only the newest version of the last few folders stays in memory (a run that's going has a new version every 30 s, and keeping
+# them all took gigabytes next to the learner)
+KEEP_FOLDERS = 8
+_frames, _frames_lock = OrderedDict(), threading.Lock()  # {folder: (signature, frame)}, shared by all open dashboards
+
+
+def run_files(metrics_dir=METRICS_DIR):
+    """{folder: signature}: metrics/runs/<run_id>/ (one per training run, written by train_dqn), anything copied in from
+    another machine (any folder below metrics/), and the old flat metrics/*.csv."""
+    return {folder: _signature(paths + [os.path.join(folder, "learner.csv"), os.path.join(folder, "run_info.json")])
+            for folder, paths in _metric_folders(metrics_dir).items()}
+
+
+def folder_frame(folder, signature, metrics_dir=METRICS_DIR):
+    """_load_folder, or what it gave last time if nothing changed since. Don't change the frame in place."""
+    with _frames_lock:
+        have = _frames.get(folder)
+        if have is None or have[0] != signature:
+            have = (signature, _load_folder(folder, metrics_dir, [path for path, *_ in signature]))
+        _frames[folder] = have
+        _frames.move_to_end(folder)
+        while len(_frames) > KEEP_FOLDERS:
+            _frames.popitem(last=False)
+        return have[1]
+
+
+def load_metrics(metrics_dir=METRICS_DIR):
+    """
+    All episodes of all runs with derived columns, or an empty frame. Every folder is read on its own, so two machines' runs
+    never merge, even if they ran at the same time. (The dashboard itself only loads the runs that are picked.)
+    """
+    frames = [folder_frame(folder, files, metrics_dir) for folder, files in run_files(metrics_dir).items()]
+    frames = [d for d in frames if len(d)]
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+@st.cache_data(show_spinner=False, max_entries=512)
+def _runs_in(folder, signature, metrics_dir):
+    """What the run picker shows of a folder: {run: when it began, episodes, steps, where, experiment}."""
+    df, out = folder_frame(folder, signature, metrics_dir), {}
+    for run, g in df.groupby("run") if len(df) else ():
+        train = g[g["source"].isin(TRAINING)]
+        out[run] = {"folder": folder, "began": g["timestamp"].min(), "episodes": round(_episode_share(train).sum()),
+                    "steps": float(train["steps"].sum()), "origin": str(g["origin"].iloc[0]),
+                    "experiment": str(g["experiment"].iloc[0]) if "experiment" in g else ""}
+    return out
 
 
 def _episode_share(g):
@@ -579,17 +633,23 @@ def _episode_share(g):
     return g["episode_share"].fillna(1.0) if "episode_share" in g else pd.Series(1.0, index=g.index)
 
 
-def run_labels(df):
-    """{run: label}, newest first."""
-    info = []
-    for run, g in df.groupby("run"):
-        n = round(_episode_share(g)[g["source"].isin(TRAINING)].sum())
-        exp = str(g["experiment"].iloc[0]) if "experiment" in g else ""
-        origin = str(g["origin"].iloc[0]) if "origin" in g else ""
-        exp = f"{origin} · {exp}" if origin else exp
-        info.append((g["timestamp"].min(), run, n, exp, g.loc[g["source"].isin(TRAINING), "steps"].sum()))
-    return {run: f"{t:%d %b %H:%M} · {exp} · {n} ep · {steps / 1000:,.0f}k steps"
-            for t, run, n, exp, steps in sorted(info, reverse=True)}
+def all_runs(files, metrics_dir=METRICS_DIR):
+    """{run: _runs_in's facts and its label}, newest first."""
+    runs = {run: info for folder, signature in files.items() for run, info in _runs_in(folder, signature, metrics_dir).items()}
+    several = len({info["experiment"] for info in runs.values()}) > 1  # the same name everywhere says nothing
+    for info in runs.values():
+        parts = [f"{info['began']:%d %b %H:%M}", f"{short(info['steps'])} steps", f"{info['episodes']:,} episodes",
+                 info["origin"], info["experiment"] if several else ""]
+        info["label"] = " · ".join(p for p in parts if p)
+    return dict(sorted(runs.items(), key=lambda r: r[1]["began"], reverse=True))
+
+
+def auto_window(episodes):
+    """
+    How many episodes to smooth over, from the length of the run. A yes/no value like "finishes stage 3" jumps between 0 and
+    100% over 12 episodes, and a cluster run has thousands.
+    """
+    return next((w for w in (12, 25, 50, 100) if w >= episodes / 40), 200)
 
 
 def rolling_mean(g, col, window):
@@ -673,8 +733,12 @@ def trend_panels(df, runs, names, metrics, x, window, band, points, mode):
     cols = 1 if len(metrics) == 1 else 2 if len(metrics) <= 6 else 3
     rows = -(-len(metrics) // cols)
     height = 420 if len(metrics) == 1 else 60 + 250 * rows
-    fig = make_subplots(rows=rows, cols=cols, subplot_titles=[label(m) for m in metrics],
+    fig = make_subplots(rows=rows, cols=cols, subplot_titles=[label(m) + (" ⓘ" if m in HELP else "") for m in metrics],
                         vertical_spacing=min(0.12, 70 / height), horizontal_spacing=0.06)
+    for title, m in zip(fig.layout.annotations, metrics):
+        title.font.size = 14
+        if m in HELP:
+            title.hovertext = "<br>".join(textwrap.wrap(HELP[m], 70))
     seen = set()
     for k, m in enumerate(metrics):
         pos = dict(row=k // cols + 1, col=k % cols + 1)
@@ -703,8 +767,9 @@ def trend_panels(df, runs, names, metrics, x, window, band, points, mode):
                                   **pos)
                     continue
                 r = rolling(g, m, x, window)
-                # The band is per episode, so it doesn't fit around a rate pooled over attempts
-                if band and m not in POOLED and source == "train":
+                # The band is per episode, so it doesn't fit around a rate pooled over attempts, and for a yes/no value it's
+                # only ever 0 or 100%
+                if band and m not in POOLED and source == "train" and not g[m].dropna().isin((0, 1)).all():
                     for edge, fill in (("hi", None), ("lo", "tonexty")):
                         fig.add_trace(go.Scatter(x=r["x"], y=r[edge], mode="lines", line=dict(width=0), fill=fill,
                                                  fillcolor=_rgba(color, 0.15), legendgroup=name, showlegend=False,
@@ -761,105 +826,54 @@ def bar_chart(series, mode):
 
 
 # ---------------------------------------------------------------- page section
-def _live_strip():
-    """What is happening right now (the CSV only gets a row when an episode finishes)."""
-    live = []
-    for path in glob.glob("actor_*_state.json"):
-        try:
-            if time.time() - os.path.getmtime(path) < 120:
-                with open(path) as f:
-                    live.append(json.load(f))
-        except (OSError, ValueError):
-            continue
-    if not live:
-        return
-    c = st.columns(4)
-    c[0].metric("Episodes running now", len(live))
-    c[1].metric("Avg reward so far", f"{sum(a.get('episode_reward', 0) for a in live) / len(live):.2f}")
-    c[2].metric("Avg step in episode", f"{sum(a.get('step', 0) for a in live) / len(live):,.0f}")
-    c[3].metric("Steps / sec (all actors)", f"{sum(a.get('steps_per_sec', 0) for a in live):.1f}")
+# What the controls of this tab are set to at first
+CHOICES = {"mv_runs": [], "mv_x": next(iter(X_AXES)), "mv_span": "Everything", "mv_window": AUTO, "mv_live": True,
+           # Only the training curves: the evals are single points per episode and bury them. (The Restarts preset switches its
+           # episodes on: apply_preset)
+           "mv_sources": ["train"], "mv_view": "Trends", "mv_preset": None, "mv_metrics": PRESETS["Overview"],
+           "mv_band": True, "mv_points": False, "mv_eps": (0.0, 1.0), "mv_maps": [], "mv_kits": [], "mv_split_kits": False}
 
 
 def render_metrics(metrics_dir=METRICS_DIR):
-    h1, h2 = st.columns([4, 1], vertical_alignment="bottom")
-    h1.header("Live Training Metrics")
-    # Streamlit rebuilds a Plotly chart whenever its data changes, which resets zoom and hidden legend
-    # entries. Switching this off freezes the data, so the chart stays put while you inspect it.
-    live = h2.toggle("Live updates", True, key="mv_live",
-                     help="New episodes show up within 30 s, and each redraw resets the zoom. Switch off to "
-                          "freeze the charts while you zoom in.")
-    _live_strip()
-    if live or "mv_snapshot" not in st.session_state:
-        st.session_state["mv_snapshot"] = load_metrics(metrics_dir)
-    df = st.session_state["mv_snapshot"]
-    if df.empty:
-        st.info("No finished episodes yet. The charts appear here as soon as an actor finishes its first episode.")
-        return
+    """
+    The whole tab. Streamlit forgets what a control is set to as soon as it isn't drawn once: in another view, or when a button
+    in the sidebar restarts the page before it gets here. So the choices are kept on the side.
+    """
+    kept = st.session_state.setdefault("mv_kept", dict(CHOICES))
+    for key in CHOICES:
+        st.session_state[key] = st.session_state.get(key, kept[key])
+    try:
+        _render(metrics_dir)
+    finally:
+        kept.update({key: st.session_state[key] for key in CHOICES if key in st.session_state})
 
-    mode = "dark" if getattr(st.context.theme, "type", "light") == "dark" else "light"
-    names = run_labels(df)
 
-    # Streamlit forgets a widget's value while it isn't drawn (other view): re-assigning keeps it
-    for key in ("mv_metrics", "mv_preset"):
-        if key in st.session_state:
-            st.session_state[key] = st.session_state[key]
+def _pick_runs(runs):
+    """Keeps the picked runs up to date: follows a newly started run by itself, unless other runs were picked by hand."""
+    newest, previous = next(iter(runs)), st.session_state.get("mv_newest")
+    if previous is None or (newest != previous and st.session_state["mv_runs"] == [previous]):
+        st.session_state["mv_runs"] = [newest]
+    st.session_state["mv_newest"] = newest
+    st.session_state["mv_runs"] = [r for r in st.session_state["mv_runs"] if r in runs]  # files may be deleted
 
-    # Follow a newly started run automatically, unless other runs were picked by hand
-    newest_run = next(iter(names))
-    previous = st.session_state.get("mv_newest")
-    if "mv_runs" not in st.session_state or (newest_run != previous and st.session_state["mv_runs"] == [previous]):
-        st.session_state["mv_runs"] = [newest_run]
-    st.session_state["mv_newest"] = newest_run
-    st.session_state["mv_runs"] = [r for r in st.session_state["mv_runs"] if r in names]  # files may be deleted
-    map_options = sorted(df["map"].dropna().astype(str).unique()) if "map" in df else []
-    st.session_state["mv_maps"] = [m for m in st.session_state.get("mv_maps", []) if m in map_options]
 
-    # --- Filters (scope everything below) ---
-    f1, f2, f3, f4 = st.columns([3, 2, 2, 2])
-    picked = f1.multiselect("Runs", list(names), format_func=names.get,
-                            max_selections=MAX_RUNS, key="mv_runs", help="Pick several to compare them.")
-    x_name = f2.selectbox("X axis", list(X_AXES), key="mv_x")
-    span = f3.selectbox("Range", ["Everything", "Last hour", "Last 3 hours", "Last 12 hours",
-                                  "Last 50 episodes", "Last 200 episodes"], key="mv_span")
-    window = f4.slider("Smoothing (episodes)", 1, 100, 12, key="mv_window",
-                       help="Rolling mean over this many finished episodes, all actors together.")
-    with st.expander("More filters"):
-        m1, m2, m3 = st.columns([2, 2, 3])
-        # Only the training curves at first: the evals are single points per episode and bury them. (Set here and not
-        # as the pills' default, because the Restarts preset switches its episodes on: apply_preset)
-        if "mv_sources" not in st.session_state:
-            st.session_state["mv_sources"] = ["train"]
-        sources = m1.pills("Episodes", list(SOURCES), selection_mode="multi", format_func=SOURCES.get, key="mv_sources",
-                           help="Training: from nothing (or a starting kit). Restarts: training episodes that began at "
-                                "a saved game state, so further up (from 23 Dec 2026). Greedy eval: plays the learner's newest weights as they change, ~14 versions per "
-                                "episode (all evals before 21 Dec 2026). Saved network: one version plays the whole "
-                                "episode, in a sweep the file in sweep_weights/. That's how good a network is that "
-                                "you save and play. Averaged network: the same with the running average over about the "
-                                "last tenth of the training, what jimbo_dqn_weights.pth holds (from 24 Dec 2026). "
-                                "Evals show one point per sweep, hover to see how many games are in it.")
-        eps = m2.slider("Epsilon of the episode", 0.0, 1.0, (0.0, 1.0), 0.01, key="mv_eps",
-                        help="Each actor explores differently. Lower the top end to see only the actors that mostly exploit.")
-        maps = m3.multiselect("Maps", map_options, placeholder="All maps", key="mv_maps")
-        k1, k2 = st.columns([3, 2])
-        kits = k1.pills("Starting kits", KITS, selection_mode="multi", key="mv_kits",
-                        help="Kit curriculum (Dec 2026). None picked = all. Older runs always had the full kit.")
-        split_kits = k2.toggle("Split by kit", False, key="mv_split_kits",
-                               help="Trends: one line per kit of each run instead of one per run.")
-        o1, o2 = st.columns(2)
-        band = o1.toggle("Show spread (25–75%)", True, key="mv_band")
-        points = o2.toggle("Show single episodes", False, key="mv_points")
+def _more_filters(df):
+    """The filters one rarely needs: ((lowest, highest epsilon), maps, kits, a line per kit?, spread?, single episodes?)."""
+    maps = sorted(df["map"].dropna().astype(str).unique()) if "map" in df else []
+    st.session_state["mv_maps"] = [m for m in st.session_state["mv_maps"] if m in maps]
+    band = st.toggle("Show spread (25–75%)", key="mv_band")
+    points = st.toggle("Show single episodes", key="mv_points")
+    eps = st.slider("Epsilon of the episode", 0.0, 1.0, step=0.01, key="mv_eps",
+                    help="Each actor explores differently. Lower the top end to see only the actors that mostly exploit.")
+    picked_maps = st.multiselect("Maps", maps, placeholder="All maps", key="mv_maps")
+    kits, split = [], False
+    if len(set(df["kit"].dropna()) if "kit" in df else ()) > 1:  # only the runs of the kit curriculum (Dec 16-18 2026)
+        kits = st.pills("Starting kits", KITS, selection_mode="multi", key="mv_kits", help="None picked = all.")
+        split = st.toggle("A line per kit", key="mv_split_kits", help="Trends: one line per kit of each run.")
+    return eps, picked_maps, kits, split, band, points
 
-    runs = [r for r in names if r in picked]
-    if not runs:
-        st.info("Pick at least one run.")
-        return
-    folders = sorted({f for f in df.loc[df["run"].isin(runs), "folder"].dropna() if f}) if "folder" in df else []
-    if folders:
-        # A callable: zipped when clicked, not on every refresh
-        st.download_button(f"Export selected runs ({len(folders)} folder{'s' if len(folders) > 1 else ''}, .zip)",
-                           lambda: _zip_folders(folders, metrics_dir), "factorio_runs.zip", "application/zip",
-                           key="mv_export",
-                           help="Unzip into the metrics folder of another machine to see these runs there.")
+
+def _filtered(df, runs, sources, eps, maps, kits, span):
     data = df[df["run"].isin(runs) & df["source"].isin(sources or [])]
     if "epsilon" in data:
         data = data[data["epsilon"].isna() | data["epsilon"].between(*eps)]
@@ -879,39 +893,95 @@ def render_metrics(metrics_dir=METRICS_DIR):
             else:
                 parts.append(g[g["episode_no"] > g["episode_no"].max() - n])
         data = pd.concat(parts) if parts else data
+    return data
+
+
+def _render(metrics_dir):
+    # Streamlit rebuilds a Plotly chart whenever its data changes, which resets zoom and hidden legend entries. With "Live"
+    # off the runs stay as they were at that moment, so the charts stay put while you inspect them.
+    if st.session_state["mv_live"] or "mv_files" not in st.session_state:
+        st.session_state["mv_files"], st.session_state["mv_frames"] = run_files(metrics_dir), {}
+    files, frames = st.session_state["mv_files"], st.session_state["mv_frames"]
+    runs_there = all_runs(files, metrics_dir) if files else {}
+    if not runs_there:
+        st.info("No finished episodes yet. The charts appear here as soon as an actor finishes its first episode.")
+        return
+    names = {run: info["label"] for run, info in runs_there.items()}
+    mode = theme()
+    _pick_runs(runs_there)
+
+    # --- What to look at (scopes everything below) ---
+    f1, f2, f3, f4 = st.columns([4, 2, 2, 2])
+    picked = f1.multiselect("Runs", list(names), format_func=names.get, max_selections=MAX_RUNS, key="mv_runs",
+                            help="Pick several to compare them.")
+    x_name = f2.selectbox("X axis", list(X_AXES), key="mv_x")
+    span = f3.selectbox("Range", ["Everything", "Last hour", "Last 3 hours", "Last 12 hours",
+                                  "Last 50 episodes", "Last 200 episodes"], key="mv_span")
+    window = f4.selectbox("Smoothing", WINDOWS, key="mv_window",
+                          format_func=lambda w: w if w == AUTO else f"{w} episode{'s' if w > 1 else ''}",
+                          help="Rolling mean over this many finished episodes, all actors together. Automatic: the longer the "
+                               "run, the more (12 for a small one, 100 for 4000 episodes).")
+    runs = [r for r in names if r in picked]
+    if window == AUTO:
+        window = auto_window(max((runs_there[r]["episodes"] for r in runs), default=0))
+    for folder in {runs_there[r]["folder"] for r in runs}:
+        if folder not in frames:
+            frames[folder] = folder_frame(folder, files[folder], metrics_dir)
+    loaded = [frames[folder] for folder in sorted({runs_there[r]["folder"] for r in runs})]
+    df = pd.concat(loaded, ignore_index=True) if loaded else pd.DataFrame()
+
+    with st.container(horizontal=True, vertical_alignment="bottom"):
+        sources = st.pills("Games", list(SOURCES), selection_mode="multi", format_func=SOURCES.get, key="mv_sources",
+                           help="**Training**: from nothing (or a starting kit). **Restarts**: training episodes that began at "
+                                "a saved game state, so further up (from 23 Dec 2026).\n\nThe others don't explore and play "
+                                "on maps he never trains on. **Greedy eval**: the learner's newest weights as they change, ~14 "
+                                "versions per episode (all evals before 21 Dec 2026). **Saved network**: one version plays the "
+                                "whole episode, in a sweep the file in sweep_weights/. That's how good a network is that you "
+                                "save and play. **Averaged network**: the same with the running average over about the last "
+                                "tenth of the training, what jimbo_dqn_weights.pth holds (from 24 Dec 2026). They show one "
+                                "point per sweep, hover to see how many games are in it.")
+        st.space("stretch")
+        with st.popover("More filters", icon=":material/tune:"):
+            eps, maps, kits, split_kits, band, points = _more_filters(df)
+        folders = sorted({os.path.relpath(runs_there[r]["folder"], metrics_dir) for r in runs} - {"."})
+        # (a callable: zipped when clicked, not on every refresh)
+        st.download_button("Export", lambda: _zip_folders(folders, metrics_dir), "factorio_runs.zip", "application/zip",
+                           key="mv_export", icon=":material/download:", disabled=not folders,
+                           help="The picked runs as a .zip. Unzip it into the metrics folder of another machine to see them there.")
+        st.toggle("Live", key="mv_live", help="New episodes show up within 30 s, and each redraw resets the zoom. "
+                                                    "Switch it off to freeze the charts while you zoom in.")
+    if not runs:
+        st.info("Pick at least one run.")
+        return
+    data = _filtered(df, runs, sources, eps, maps, kits, span) if len(df) else df  # (empty: its folder was just deleted)
     if data.empty:
         st.warning("No episodes match these filters.")
         return
-
     x = X_AXES[x_name]
     newest = data[(data["run"] == runs[0]) & (data["source"] == "train")]
 
-    # --- Headline numbers of the newest selected run ---
-    if len(newest):
-        kpi_cols = st.columns(len(KPIS))
-        for c, (m, color) in zip(kpi_cols, KPIS):
-            if m not in newest or newest[m].notna().sum() == 0:
-                c.metric(label(m), "–")
-                continue
-            s = rolling_mean(newest, m, window)
-            now, before = s.iloc[-1], s.iloc[-1 - window] if len(s) > window else None
-            unit = (lambda v: f"{v:.1%}") if is_rate(m) else (lambda v: f"{v:,.2f}")
-            c.metric(label(m), unit(now), help=HELP.get(m), delta= None if before is None else
-                     (f"{(now - before) * 100:+.1f} pts" if is_rate(m) else f"{now - before:+,.2f}"),
-                     delta_color=color, border=True,
-                     chart_data=s.tail(100).tolist() if len(s) > 1 else None)
-        age = str(pd.Timestamp.now() - df["timestamp"].max()).split(".")[0].replace("0 days ", "")
-        st.caption(f"Mean of the last {min(window, len(newest))} training episodes vs. the {window} before, "
-                   f"run {names[runs[0]].split(' · ')[0]}. Last episode finished "
-                   f"{age} ago." + ("" if live else " **Paused:** new episodes are not shown."))
-
-    view = st.segmented_control("View", ["Trends", "Compare shapes", "Action mix", "Failure reasons", "Table"],
-                                default="Trends", key="mv_view", label_visibility="collapsed") or "Trends"
-
+    # --- How to look at it ---
     # (the Restarts preset is offered as soon as a picked run has restarts, also while they aren't shown)
     scope = df[df["run"].isin(runs)]
-    numeric = [c for c in data.columns if pd.api.types.is_numeric_dtype(data[c]) and c not in NOT_METRICS | {"episode_no"}
-               and (data[c].notna().any() or (c in PRESETS["Restarts"] and scope[c].notna().any()))]
+    numeric = sorted((c for c in data.columns
+                      if pd.api.types.is_numeric_dtype(data[c]) and c not in NOT_METRICS | {"episode_no"}
+                      and (data[c].notna().any() or (c in PRESETS["Restarts"] and scope[c].notna().any()))),
+                     key=lambda c: label(c).lower())
+    metrics = []
+    with st.container(horizontal=True, vertical_alignment="center"):
+        view = st.segmented_control("View", ["Trends", "Compare shapes", "Action mix", "Failure reasons", "Table"],
+                                    key="mv_view", label_visibility="collapsed") or "Trends"
+        if view in ("Trends", "Compare shapes"):
+            # Drop saved metrics the current selection doesn't have (older runs have fewer columns), and never keep
+            # more than the multiselect allows (a session saved before a preset got trimmed would raise otherwise)
+            st.session_state["mv_metrics"] = [m for m in st.session_state["mv_metrics"] if m in numeric][:MAX_PANELS]
+            st.space("stretch")
+            with st.popover("Choose metrics", icon=":material/checklist:"):
+                metrics = st.multiselect(f"Up to {MAX_PANELS}, type to search. Empty = the preset", numeric, format_func=label,
+                                         key="mv_metrics", max_selections=MAX_PANELS)
+            # (Escape empties the list, and without this all charts would be gone)
+            metrics = metrics or [m for m in PRESETS[st.session_state.get("mv_preset") or "Overview"] if m in numeric]
+
     if view in ("Trends", "Compare shapes"):
         def apply_preset():
             p = st.session_state.get("mv_preset")
@@ -923,16 +993,10 @@ def render_metrics(metrics_dir=METRICS_DIR):
                 st.session_state["mv_metrics"] = [m for m in PRESETS[p]
                                                   if m in st.session_state["mv_options"]][:MAX_PANELS]
         st.session_state["mv_options"] = numeric
-        if "mv_metrics" not in st.session_state:
-            st.session_state["mv_metrics"] = [m for m in PRESETS["Overview"] if m in numeric]
-        # Drop saved metrics the current selection doesn't have (older runs have fewer columns), and never keep
-        # more than the multiselect allows (a session saved before a preset got trimmed would raise otherwise)
-        st.session_state["mv_metrics"] = [m for m in st.session_state["mv_metrics"] if m in numeric][:MAX_PANELS]
         st.pills("Presets", [p for p, ms in PRESETS.items() if any(m in numeric for m in ms)], key="mv_preset",
-                 on_change=apply_preset)
-        metrics = st.multiselect("Metrics", numeric, format_func=label, key="mv_metrics", max_selections=MAX_PANELS)
+                 on_change=apply_preset, label_visibility="collapsed")
         if not metrics:
-            st.info("Pick at least one metric.")
+            st.info("The picked runs don't have these numbers. Pick another preset or metric.")
         elif view == "Trends":
             t_data, t_runs, t_names = data, runs, names
             if split_kits:  # one pseudo-run per (run, kit); deepest kit first, at most 8 lines (the palette)
@@ -944,8 +1008,9 @@ def render_metrics(metrics_dir=METRICS_DIR):
                                if len(runs) > 1 else f"kit {r.split('|')[1]}") for r in t_runs}
             st.plotly_chart(trend_panels(t_data, t_runs, t_names, metrics, x, window, band, points, mode),
                             width="stretch", key="mv_trends", config={"displaylogo": False})
-            st.caption("Drag to zoom all panels together, double-click to reset, click a legend entry to hide it. "
-                       "Failure rates count all failures over all attempts in the smoothing window.")
+            st.caption(f"Every point is the mean of {window} episodes. Drag to zoom all panels together, double-click to reset, "
+                       "click a legend entry to hide it, point at a title with ⓘ to see what it means. Failure rates count all "
+                       "failures over all attempts in those episodes.")
         else:
             if len(runs) > 1:
                 st.caption(f"Showing run {names[runs[0]].split(' · ')[0]} only.")

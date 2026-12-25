@@ -37,7 +37,7 @@ class Config:
     BATCH_SIZE: int = 128  # trained steps per update (= BATCH_SIZE // SEQ_LEN sequences per batch)
     # Replay capacity in trained steps (= BUFFER_SIZE // SEQ_LEN sequences). Since the compact replay format
     # (replay.py, Dec 2026) a sequence takes ~150 KiB in the learner's memory on a small factory (was ~600 KiB;
-    # run 20261214_234326_linux needed 20 GiB for 300k steps). 1M steps on the cluster is ~45 min of play at
+    # run 20261214_234326_linux needed 20 GiB for 300k steps). 1M steps on the cluster is ~45 min of play atæ
     # 80 actors, where 300k held ~13 min
     BUFFER_SIZE: int = 50000
     EPSILON_START: float = 1.0  # epsilon at the start of the decay
