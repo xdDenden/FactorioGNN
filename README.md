@@ -307,8 +307,19 @@ episode next to the shaped return, and those are what experiments are compared o
 
 ### 6. Monitoring
 
-`dashboard/StreamlitUpdate.py` is the control panel: start/stop training, edit every setting, watch each actor
-live, see the learner's pace and bottlenecks, and browse the metrics of past runs (`dashboard/metrics_view.py`).
+`dashboard/StreamlitUpdate.py` is the control panel. The buttons are on the left, the progress of the current run (time left,
+steps, speed) always on top, and below it are three tabs:
+
+- **Charts** (`metrics_view.py`): the metrics of this run and of past ones, up to four next to each other. The presets go from
+  how far he gets (*Stages*, *Factory*, *Restarts*) over what he does to how the learner is doing. Point at a title with ⓘ to
+  see what it means.
+- **Live details** (`live_view.py`): who is waiting for whom, where the games start, the workers and actors, and whether the
+  run really uses the settings that are saved.
+- **Startup Parameters** (`settings_view.py`): the settings of the next run, sorted by what they do. Nothing counts before
+  *Save*: the bar on top says what isn't saved yet, and *Start Train* asks. A new setting in `RunConfig.py` needs a line in
+  there, `python tools/test_dashboard.py` notices if it's missing.
+
+The colours are in `.streamlit/config.toml`.
 Every run writes
 its own folder `metrics/runs/<run_id>/` (episode CSVs per actor, `learner.csv`, `run_info.json`), so a run can be
 copied to another machine as a whole.
@@ -347,7 +358,8 @@ copied to another machine as a whole.
 | `features.py`, `parsers.py`, `mappings.py` | Raw game data → feature rows; id tables for items, machines, recipes, research |
 | `GNNtoFactorio.py` | Turns a chosen action into RCON commands |
 | `RunConfig.py` | All settings (`Config`), loaded from `user_config.json` and `FGNN_*` environment variables |
-| `dashboard/` | `StreamlitUpdate.py` (the dashboard) and `metrics_view.py` (metrics browser) |
+| `dashboard/` | `StreamlitUpdate.py` (the dashboard and its buttons), `metrics_view.py` (Charts), `live_view.py` (progress and Live details), `settings_view.py` (Startup Parameters) |
+| `.streamlit/config.toml` | How the dashboard looks |
 | `launcher.py` | One entry point for the dashboard and training (also used for PyInstaller builds) |
 | `rcon_bridge/` | The Factorio mod (Lua) and its Python RCON client |
 | `SAVES_POOL/` | The training and evaluation maps |
@@ -361,6 +373,7 @@ copied to another machine as a whole.
 | `tools/test_rescale.py` | Checks the squeezed values (`VALUE_RESCALE`): the way there and back, and that the update learns the right value |
 | `tools/test_average.py` | Checks the averaged network (`weight_average.py`) and who plays with which weights, without Factorio |
 | `tools/test_walk.py` | Checks walking to a place by name (`WALK_TO_PLACES`), with `--live` on a real server |
+| `tools/test_dashboard.py` | Clicks through the dashboard without a browser: do the settings stick, are the live numbers right, does every chart draw |
 | `tools/test_view.py` | Checks how far he sees around a tile (`CELL_VIEW`), that old weights still play the same, and that he can learn an assembler's spot with it |
 | `tools/test_factory.py` | A scripted player goes from an assembler to green circuits, with `--live` on a real server |
 | `tools/factory_world.py` | A made up factory site under the real code: tries ideas for stage 3 and 4 in minutes, without a server |
@@ -383,7 +396,7 @@ Created at runtime (not part of the repo): `factorio_data/` (per-actor servers),
 > RCON password is the default one in `RunConfig.py`, which is public in this repo. Anyone on the same network
 > (a café, a university Wi-Fi, ...) can connect to RCON and control those servers while training runs.
 > Only run it on a network you trust or behind a firewall that blocks those ports, and set your own
-> `RCON_PASSWORD` in the dashboard's *Startup Parameters*.
+> `RCON_PASSWORD` in the dashboard's *Startup Parameters* (*Rarely changed*).
 
 The `process` backend (Kubeflow, Linux without Docker) listens on `127.0.0.1` only, and the cluster port is
 protected by the cluster key, see [Things worth knowing on Kubeflow](#things-worth-knowing-on-kubeflow).
@@ -462,8 +475,8 @@ We do recommend using the launcher.py as its easier and more convenient but not 
 
 - **Startup Parameters** tab: set `NUM_ACTORS` (start small, e.g. 2), `NUM_EPISODES`, `MAX_TIMESTEPS` and so on,
   then save. Settings are stored in `user_config.json`.
-- **Sidebar → Start Training**: launches `train_dqn.py` in the background.
-- **Live Telemetry**: one tab per actor, the learner's status, and the metrics of current and past runs.
+- **Start Train** on the left launches `train_dqn.py` in the background.
+- Then the run's progress shows up on top, and the **Charts** fill up with every finished episode.
 
 ### 5. Or train without the dashboard
 
@@ -537,7 +550,8 @@ its actor process dies.
 The dashboard's sidebar can open an **ngrok** tunnel so you can watch a run from elsewhere. Be careful: whoever
 has that link and the login can also start/stop training and change settings @hussarrar. The tunnel always asks
 for a login: user `jimbo` and a fresh random password for every tunnel, shown in the sidebar of the dashboard
-that started it. Needs ngrok v3 (`ngrok version`).
+that started it. Needs ngrok v3 (`ngrok version`). On the cluster the dashboard doesn't offer it (nor *Play*, nobody can join
+a server inside a pod): there you open it through the notebook's own address.
 
 ---
 
@@ -712,7 +726,7 @@ admins to allow TCP port 5555 between the namespace's notebooks (Istio Authoriza
    ```
    The worker sizes its actor count from its CPUs and memory SO SET YOUR LIMITS FOR CPU AND RAM BEFOREHAND!!!!! (or `FGNN_WORKER_ACTORS=20`), stays on standby
    between runs and joins the next run by itself. Later, `worker.sh start` without an address reuses the last one.
-3. The dashboard shows the run's progress, a **Cluster Workers** table and one tab per playing actor.
+3. The dashboard shows the run's progress on top, and the workers and actors under **Live details**.
 4. **Stop** in the dashboard ends the run everywhere: workers hear it within 5 s, actors finish and stop their
    servers, the learner saves. `worker.sh stop` only takes that one worker out.
 
