@@ -342,7 +342,7 @@ class ActorWorker:
         while not (os.path.exists(path) and zipfile.is_zipfile(path)):  # half a zip isn't one: the index comes last
             if time.time() > deadline:
                 raise TimeoutError(f"no {name}.zip after {SAVE_TIMEOUT_SEC:.0f} s")
-            time.sleep(0.05)
+            time.sleep(0.01)  # he saves every Config.RUN_UP steps, and it's usually done after ~0.03 s
         with open(path, "rb") as f:
             save = f.read()
         os.remove(path)

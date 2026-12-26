@@ -386,10 +386,10 @@ class Hub:
         with self.lock:
             self.started = max(0.0, self.started - cost)
 
-    def put_start(self, level, map_name, blob, actor_id):
-        """A saved game state from a worker's training episode (train_dqn.save_start), for everyone to start from."""
+    def put_start(self, level, map_name, blob, actor_id, run_up=0):
+        """A saved game state from a worker's training episode (train_dqn.save_start, RunUp), for everyone to start from."""
         if self.pool is not None:
-            self.pool.add(level, map_name, blob, actor_id)
+            self.pool.add(level, map_name, blob, actor_id, run_up)
 
     def get_start(self, save_id):
         return self.pool.load(save_id) if self.pool is not None else None
@@ -553,8 +553,8 @@ class RemoteLink:
     def episode_aborted(self, actor_id, cost=1.0):
         self.hub.episode_aborted(actor_id, cost)
 
-    def put_start(self, level, map_name, blob, actor_id):
-        self.hub.put_start(level, map_name, blob, actor_id)
+    def put_start(self, level, map_name, blob, actor_id, run_up=0):
+        self.hub.put_start(level, map_name, blob, actor_id, run_up)
 
     def get_start(self, save_id):
         return self.hub.get_start(save_id)

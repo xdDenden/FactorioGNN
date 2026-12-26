@@ -103,6 +103,10 @@ COLUMNS = [[
                            "0 = off, every episode starts from nothing.", low=0.0, high=1.0, step=0.1, format="%.2f"),
         S("RESTART_STEPS", "Steps of a practice game. It counts as RESTART_STEPS / MAX_TIMESTEPS of an episode.", low=1,
           step=100, when=lambda value: value("RESTART_SHARE") > 0),
+        S("RUN_UP", "From stage 2 on the running game is remembered every this many steps. When he gets somewhere new, the game "
+                    "from up to 1, 2, 4 and 8 times as many steps before goes in as well, so he can practise how he got there: "
+                    "from close first, from further back once he makes it. 0 = off, as before 26 Dec 2026.",
+          low=0, step=10, when=lambda value: value("RESTART_SHARE") > 0),
     ]),
     Card("Saving", "So a crash doesn't cost the run.", [
         S("AUTOSAVE_INTERVAL_SEC", "Seconds between autosaves. There's one more at every Stop.", low=60.0, step=300.0,

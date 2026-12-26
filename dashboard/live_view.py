@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pandas as pd
 import streamlit as st
 
-from metrics_view import RUNGS, short
+from metrics_view import BEFORE, RUNGS, short
 from run_metrics import read_run_info
 from settings_view import render_active
 
@@ -219,21 +219,22 @@ def pace(state):
 
 
 def _starts_from(rung):
-    return RUNGS.get(rung, rung or "nothing")
+    return RUNGS.get(rung) or BEFORE.get(rung) or rung or "nothing"
 
 
 def restart_table(rungs):
     """The reverse curriculum right now (restarts.RestartPool.status): where training episodes start, and why."""
     st.subheader("Where the games start", anchor=False,
-                 help="Practice games start from states he reached himself (restarts.py). Got further: how many of the last 60 "
-                      "from there reached a later point. The less often that happens, the more it's practised.")
+                 help="Practice games start from states he reached himself, or from up to so many steps before that "
+                      "(restarts.py). Got further: how many of the last 60 from there reached a later point. The less often "
+                      "that happens, the more it's practised.")
     if len(rungs) < 2:
         st.caption("Always from nothing so far. The first saved state comes with the first episode that finishes stage 1.")
         return
     st.dataframe(pd.DataFrame([{"Starts from": _starts_from(r["rung"]), "Saves": r["saves"], "Episodes": r["tries"],
                                 "Got further": r["further"], "Share of the steps": r["share"]} for r in rungs]),
                  hide_index=True, width="stretch", height=38 + 35 * len(rungs), placeholder="", column_config={
-                     "Starts from": st.column_config.TextColumn(width=190), "Saves": st.column_config.NumberColumn(width=55),
+                     "Starts from": st.column_config.TextColumn(width=290), "Saves": st.column_config.NumberColumn(width=55),
                      "Episodes": st.column_config.NumberColumn(width=70),
                      "Got further": st.column_config.NumberColumn(format="percent", width=85),
                      "Share of the steps": st.column_config.ProgressColumn(min_value=0.0, max_value=1.0, format="percent")})
@@ -291,7 +292,7 @@ def render_details(cfg, run):
     tables = [(draw, rows) for draw, rows in tables if rows is not None]
     if tables:
         st.space("small")
-        for column, (draw, rows) in zip(st.columns([4, 3] if len(tables) == 2 else 1, gap="medium"), tables):
+        for column, (draw, rows) in zip(st.columns([3, 2] if len(tables) == 2 else 1, gap="medium"), tables):
             with column:
                 draw(rows)
 

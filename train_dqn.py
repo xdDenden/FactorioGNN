@@ -234,9 +234,9 @@ class LocalLink:
     def episode_aborted(self, actor_id, cost=1.0):
         pass
 
-    def put_start(self, level, map_name, blob, actor_id):
+    def put_start(self, level, map_name, blob, actor_id, run_up=0):
         if self.pool:
-            self.pool.add(level, map_name, blob, actor_id)
+            self.pool.add(level, map_name, blob, actor_id, run_up)
 
     def get_start(self, save_id):
         return self.pool.load(save_id) if self.pool else None
@@ -323,18 +323,74 @@ def actor_epsilon(cfg, actor_id, actor_steps):
     return max(floor, start - (start - floor) * (actor_steps / max(1, cfg.EPSILON_DECAY)))
 
 
+def game_state(actor, builder):
+    """
+    The running game as it is right now, as bytes another episode can start from (restarts.py): the server's own save, what
+    the environment has to remember with it, and the last observations for the LSTM.
+    """
+    return pickle.dumps({"v": restarts.STATE_VERSION, "env": actor.env.export_state(),
+                         "warm_up": builder.tail(restarts.WARM_UP), "save": actor.save_game()},
+                        protocol=pickle.HIGHEST_PROTOCOL)
+
+
+class RunUp:
+    """
+    Remembers the running game every Config.RUN_UP steps, and when he reaches a new rung, hands in the game as it was
+    before, from close to far (restarts.RUN_UPS). One lucky hit becomes many tries at exactly that part this way ^^
+    """
+
+    def __init__(self, cfg, start=None):
+        """start: the saved state this episode began with (run_episode), None = from nothing."""
+        self.every = int(getattr(cfg, "RUN_UP", 0) or 0) if restarts.enabled(cfg) else 0
+        # An episode that began shortly before a rung gives no new start for that same rung: it would be the same factory
+        # again, and soon most of the saves on this map
+        self.from_level = max(restarts.RUN_UP_FROM,
+                              start["level"] + 1 if start and start["rung"].startswith(restarts.BEFORE) else 0)
+        self.top = restarts.top(cfg)  # after the last rung there's nothing left to run up to
+        self.states = []  # (step, level, game_state()), the oldest one first
+        self.not_before = 0.0  # the last one took so long that the next one has to wait until then (restarts.RUN_UP_TIME)
+
+    def remember(self, actor_id, actor, builder):
+        """After every step that didn't bring a new rung."""
+        env, now = actor.env, time.time()
+        if (not self.every or not self.from_level <= env.level < self.top or env.steps % self.every
+                or now < self.not_before):
+            return
+        try:
+            # (one more than the farthest one needs: the newest can be too close to the new rung)
+            self.states = (self.states + [(env.steps, env.level, game_state(actor, builder))])[-restarts.RUN_UPS[-1] - 1:]
+            self.not_before = now + (time.time() - now) / restarts.RUN_UP_TIME
+        except Exception as e:  # noqa: BLE001
+            self.every, self.states = 0, []  # not again in this episode: every try could cost Actor.SAVE_TIMEOUT_SEC
+            print(f"[Actor {actor_id}] WARNING: could not remember the game ({e}), no run-up saves in this episode.")
+
+    def hand_in(self, actor_id, env, link, target_save):
+        """He has just reached a new rung."""
+        early = [s for s in self.states if env.steps - s[0] >= restarts.RUN_UP_MIN][::-1]
+        self.states = []  # from here on it's the way to the next rung
+        given = []
+        try:
+            for i, n in enumerate(restarts.RUN_UPS, 1):
+                if len(early) >= n:
+                    step, level, blob = early[n - 1]
+                    link.put_start(level, target_save, blob, actor_id, i)
+                    given.append(env.steps - step)
+            if given:
+                print(f"[Actor {actor_id}] ... and the game from {', '.join(map(str, given))} steps before it.")
+        except Exception as e:  # noqa: BLE001
+            print(f"[Actor {actor_id}] WARNING: could not hand in the game from before "
+                  f"{restarts.RUNGS[env.level]} ({e}), playing on.")
+
+
 def save_start(actor_id, actor, link, builder, target_save):
     """
-    Saves the game as it is right now, as a place for later training episodes to start from (restarts.py): the
-    server's own save, what the environment has to remember with it, and the last observations for the LSTM.
+    Saves the game as it is right now, as a place for later training episodes to start from.
     If it goes wrong, this episode plays on and there's one start less.
     """
     env = actor.env
     rung = restarts.RUNGS[env.level]
     try:
-        blob = pickle.dumps({"v": restarts.STATE_VERSION, "env": env.export_state(),
-                             "warm_up": builder.tail(restarts.WARM_UP), "save": actor.save_game()},
-                            protocol=pickle.HIGHEST_PROTOCOL)
+        blob = game_state(actor, builder)
         link.put_start(env.level, target_save, blob, actor_id)
         print(f"[Actor {actor_id}] Reached {rung} at step {env.steps}, saved as a start ({len(blob) // 1024} KB).")
     except Exception as e:  # noqa: BLE001
@@ -367,8 +423,9 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
     weights (see eval_weights): "newest" pulls the learner's newest weights every SYNC_INTERVAL steps, always so in
     training. "fixed" and "average": one version plays the whole episode, the trained network or the averaged one as it
     is now or, with sweep_snapshot, as it was when the eval sweep began.
-    start: a saved game state (save_start's dict and its "level") to go on from, for RESTART_STEPS steps, instead of
-    an empty inventory. Training episodes save the game at every new rung they reach (restarts.py).
+    start: a saved game state (game_state's dict, and "level" and "rung" from RestartPool.draw) to go on from, for
+    RESTART_STEPS steps, instead of an empty inventory. Training episodes save the game at every new rung they reach, and
+    the game from shortly before it (restarts.py).
     Returns (steps, episode_reward, last_epsilon, task_metrics) or None if the episode could not start.
     """
     if start is None:
@@ -390,6 +447,7 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
     max_steps = cfg.MAX_TIMESTEPS if start is None else min(int(cfg.RESTART_STEPS), cfg.MAX_TIMESTEPS)
     saves_starts = collect and restarts.enabled(cfg)
     saved_level = env.level
+    run_up = RunUp(cfg, start) if saves_starts else None
     pending, pending_steps = [], 0
 
     def send(seqs, force=False):
@@ -498,6 +556,9 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
                     saved_level = env.level
                     if saved_level < restarts.top(cfg):
                         save_start(actor_id, actor, link, builder, target_save)
+                    run_up.hand_in(actor_id, env, link, target_save)
+                elif saves_starts:
+                    run_up.remember(actor_id, actor, builder)
                 send(builder.pop_ready())
             hidden_state = next_hidden
 
@@ -1154,7 +1215,7 @@ def run_cluster_learner(cfg, shared_policy_net, gpu_device, resume=None, shared_
 # Settings a run from before they existed doesn't have in its run_info.json, with the value that is how things were then.
 # Without this, resuming it would finish it with today's defaults, i.e. as another experiment
 SETTINGS_BEFORE = {"WALK_TO_PLACES": False, "RESTART_SHARE": 0.0, "AVERAGE_WEIGHTS": 0.0, "VALUE_RESCALE": False,
-                   "INSERTER_RUNG": False, "FACTORY_PAY": False, "STAGE4": False, "CELL_VIEW": 5}
+                   "INSERTER_RUNG": False, "FACTORY_PAY": False, "STAGE4": False, "CELL_VIEW": 5, "RUN_UP": 0}
 
 
 def resume_plan(cfg):

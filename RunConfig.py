@@ -140,6 +140,11 @@ class Config:
     RESTART_STEPS: int = 1500  # steps of such an episode. It counts as RESTART_STEPS / MAX_TIMESTEPS of an episode in
     #                            RUN_TOTAL_EPISODES, so a run has the same number of steps with and without restarts
     RESTART_KEEP: int = 3  # saves kept per rung and map, the newest ones
+    # RUN_UP: from stage 2 on, the running game is remembered every this many steps (~0.1 s each). When he reaches a new rung,
+    # the game from before goes into the pool too, so he can practise the step itself and not only what comes after it: from up
+    # to 40 steps before it first, once he makes it from there up to 80, 160, 320 (Backplay, restarts.py). 0 = off, as until
+    # Dec 25 2026
+    RUN_UP: int = 40
     TARGET_UPDATE: int = 200  # gradient steps between target-net updates (also when the actors get new weights)
     MAX_REPLAY_RATIO: float = 8.0  # max trained steps per new actor step; the learner waits beyond it (0 = no cap)
     EMPTY_CACHE_EVERY: int = 100  # release PyTorch's cached-but-unused GPU memory every N updates (0 = never)

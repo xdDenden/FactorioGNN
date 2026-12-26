@@ -238,6 +238,11 @@ reached himself:
 - **Saving:** when a training episode reaches a new rung of the ladder below, the server saves the game right there
   (`/save_state`, ~0.1 s, ~370 KB). The newest `RESTART_KEEP` (3) saves per rung and map are kept in
   `restart_saves/<run id>/` on the learner, for all actors of the run.
+- **... and how he got there** (`RUN_UP`, from Dec 26 2026): a save at a rung only teaches what comes after it. So from stage 2
+  on the running game is remembered every 40 steps (~0.06 s), and when he reaches a new rung, the game as it was up to 40, 80,
+  160 and 320 steps before goes in as well (folders `before_assembler_fed/`, `before_assembler_fed_x2/`, ...). One lucky hit
+  becomes many tries at the step itself. No rule and no nudge, he can still do anything from there. He starts from close first,
+  and from further back once he makes it from closer every other time. How it goes from each is counted on its own.
 - **Starting from a save:** such an episode is `RESTART_STEPS` (1500) steps long. What was paid before the save doesn't
   pay again, what comes after it pays as always, and the LSTM is warmed up on the last 16 to 20 observations from
   before the save. With the same actions it pays exactly the same as the original episode, step by step.
@@ -261,9 +266,10 @@ reached himself:
 | 11 `cables_fed` | got an inserter to hand it to the next assembler, which makes circuits |
 
 A restart counts as `RESTART_STEPS / MAX_TIMESTEPS` (0.3) of an episode in `RUN_TOTAL_EPISODES`, so a run has the same
-number of steps with and without them. In the metrics, restarts have `start_save` set and the rung they began at in
-`start_rung`; the dashboard draws them as curves of their own (off at first, the *Restarts* preset switches them on),
-so the normal training curves are still episodes from nothing and compare to runs without restarts. In the replay each
+number of steps with and without them. In the metrics, restarts have `start_save` set (`before_...` for one from shortly
+before a rung) and the rung they began at in `start_rung`; the dashboard draws them as curves of their own (off at first, the
+*Restarts* and *Run-ups* presets switch them on), so the normal training curves are still episodes from nothing and compare to
+runs without restarts. In the replay each
 starting rung is a priority group of its own, like the kits were. `RESTART_SHARE = 0` switches all of it off.
 
 `python tools/test_restarts.py` checks this without a game, `python tools/test_restarts.py --live` on a real server
@@ -317,7 +323,7 @@ episode next to the shaped return, and those are what experiments are compared o
 steps, speed) always on top, and below it are three tabs:
 
 - **Charts** (`metrics_view.py`): the metrics of this run and of past ones, up to four next to each other. The presets go from
-  how far he gets (*Stages*, *Factory*, *Restarts*) over what he does to how the learner is doing. Point at a title with ⓘ to
+  how far he gets (*Stages*, *Factory*, *Restarts*, *Run-ups*) over what he does to how the learner is doing. Point at a title with ⓘ to
   see what it means.
 - **Live details** (`live_view.py`): who is waiting for whom, where the games start, the workers and actors, and whether the
   run really uses the settings that are saved.
@@ -389,7 +395,7 @@ copied to another machine as a whole.
 | `docs/` | The diagrams in this README (Graphviz sources + SVGs) and the building icons |
 
 Created at runtime (not part of the repo): `factorio_data/` (per-actor servers), `metrics/runs/`,
-`factory_world/` (runs in the made up world), `restart_saves/<run_id>/` (saved game states, up to ~0.6 GB per run, not needed anymore once a run is over),
+`factory_world/` (runs in the made up world), `restart_saves/<run_id>/` (saved game states, up to ~2 GB per run, not needed anymore once a run is over),
 `autosave*.pth` and `jimbo_dqn_weights*.pth` (checkpoints), `user_config.json` (your saved settings),
 `dashboard_state.json` and `actor_*_state.json` (live dashboard data).
 
@@ -782,6 +788,7 @@ The ones you'll touch most:
 | `CELL_VIEW` | how many tiles around a tile he looks at when he picks one: 9 (default, = 9×9), 7 or 5 (as until Dec 25 2026) |
 | `INSERTER_RUNG`, `FACTORY_PAY`, `STAGE4` | from a fed assembler to green circuits: the first working inserter pays and is a place to practise from, plates pay less the more he has made, the fourth stage (all default on, off = as until Dec 24 2026) |
 | `RESTART_SHARE`, `RESTART_STEPS`, `RESTART_KEEP` | restarts from saved game states: most of the steps they can get (0 = off, the default), their length, saves kept per rung and map |
+| `RUN_UP` | with restarts: every how many steps the running game is remembered, so the way to a new rung can be practised too, from up to 1, 2, 4 and 8 times that many steps before it (default 40, 0 = off as until Dec 25 2026) |
 | `AUTOSAVE_INTERVAL_SEC`, `NUM_AUTOSAVES` | how often the learner saves, and how many rolling checkpoints are kept |
 | `CLUSTER_MODE`, `RUN_TOTAL_EPISODES`, `LEARNER_ADDRESS`, `WORKER_ACTORS` | cluster mode |
 

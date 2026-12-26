@@ -56,6 +56,9 @@ RUNGS = {"stage1": "stage 1 done", "first_metal": "10 automated iron plates", "s
          "cables_fed": "an inserter hands the cable on", "stage4": "stage 4 done"}
 START_RUNGS = ["nothing", *RUNGS]
 LAST_RUNG = "stage4"  # nothing starts there
+# ... and on the way to one, from stage 2 on (restarts.PLACES, from 26 Dec 2026). With RUN_UP 40, that's what it is by itself
+BEFORE = {f"before_{r}" + (f"_x{n}" if n > 1 else ""): f"{40 * n} steps before: {name}"
+          for r, name in list(RUNGS.items())[list(RUNGS).index("stage2") + 1:] for n in (1, 2, 4, 8)}
 STAGES = (1, 2, 3, 4)
 
 # column -> (label, plotly tick format)
@@ -139,6 +142,7 @@ LABELS = {
     "best_level": ("Best rung reached (0 nothing - 12 stage 4)", ".2f"),
     **{f"reached_{r}": (f"Episodes that reach: {n}", ".1%") for r, n in RUNGS.items()},
     **{f"further_from_{r}": (f"Got further from: {n}", ".0%") for r, n in RUNGS.items() if r != LAST_RUNG},
+    **{f"further_from_{b}": (f"From {n}", ".0%") for b, n in BEFORE.items()},
     "sampled_share_restarts": ("Trained-on share: restarts", ".0%"),
     "buffer_share_restarts": ("Buffer share: restarts", ".0%"),
     # from one fed assembler to a factory (from 25 Dec 2026)
@@ -165,6 +169,10 @@ PRESETS = {
                 "assembler_made_iron-gear-wheel", "circuits_chained"],
     # Reverse curriculum (from 23 Dec 2026): how far he gets from nothing, and how often he gets further from each rung
     "Restarts": ["best_level"] + [f"further_from_{r}" for r in RUNGS if r != LAST_RUNG],
+    # The two steps that were stuck, from shortly before they worked, from longer before, and from their rung (from 26 Dec 2026)
+    "Run-ups": [f"further_from_{start}" for rung, step in (("assembler_ran", "before_assembler_fed"),
+                                                           ("cables_made", "before_cables_fed"))
+                for start in (step, f"{step}_x2", f"{step}_x4", f"{step}_x8", rung)],
     # Stage 2 metal by metal, and whether he does what the goal says (from 21 Dec 2026)
     "Stage 2": ["stage2_iron", "stage2_copper", "auto_products_iron-plate", "auto_products_copper-plate",
                       "iron_done_step", "copper_done_step", "goal_rate", "goal_rate_stone-furnace", "goal_rate_coal",
@@ -251,6 +259,9 @@ HELP = {"reward_core": "Failures, crafting, milestones and production only, so r
                       "3 at the other ore with a kit, 4 its drill feeds a furnace, 5 stage 2, 6 assembler has power, "
                       "7 it has worked, 8 an inserter feeds it, 9 stage 3, 10 an assembler makes cable, 11 an inserter "
                       "hands it to the next assembler, 12 stage 4. From 23 Dec 2026 (8 and 10-12 from 25 Dec).",
+        **{f"further_from_{b}": "Practice games from the game as it was up to that many steps before he got there once (with "
+                                "RUN_UP 40). The longer ones begin once he makes it from closer every other time. The rungs' "
+                                "own numbers don't count these, so they can be compared with older runs." for b in BEFORE},
         "found_ores": "Share of the episodes from nothing in which he had mined stone, coal AND iron ore by step 1000. THE "
                       "early number to watch from 23 Dec 2026, in Greedy eval and Saved network: at the first sweep (3M "
                       "steps) the runs of 20, 21 and 23 Dec had 4%, 0% and 15%. Training episodes say little since "
@@ -292,7 +303,7 @@ SOURCES = {"train": "Training", "restart": "Restarts", "eval": "Greedy eval", "e
 EVAL_SOURCES = {"newest": "eval", "fixed": "eval_fixed", "average": "eval_average"}  # column eval_weights -> source
 TRAINING = ("train", "restart")  # both count into the run's steps and episodes
 # What a preset switches on because it can't be read without it (walks: training has random walks to every ore in it)
-SHOWN_WITH = {"Restarts": ("restart",), "Walking": ("eval", "eval_fixed", "eval_average"),
+SHOWN_WITH = {"Restarts": ("restart",), "Run-ups": ("restart",), "Walking": ("eval", "eval_fixed", "eval_average"),
               "Averaging": ("eval", "eval_fixed", "eval_average")}
 X_AXES = {"Training steps": "global_steps", "Time": "timestamp", "Episodes finished": "episode_no"}
 AUTO = "Automatic"
@@ -516,6 +527,11 @@ def _derived(df):
         if f"actions_{a}" in df:
             df[f"share_{a}"] = df[f"actions_{a}"] / df["steps"].where(df["steps"] > 0)
 
+    # Practice games from shortly before a rung (Config.RUN_UP) are easy on purpose. They have numbers of their own
+    # (further_from_before_...) and are left out of the shares below, or those would go up without him getting better
+    place = (df["start_save"].astype(str).str.partition("/")[0] if "start_save" in df else pd.Series("", index=df.index))
+    run_up = place.str.startswith("before_")
+
     # Stages: "finished at step" is empty when he never got there, so the share of episodes that did is its own
     # column (runs without stages stay empty)
     for k in STAGES:
@@ -523,7 +539,7 @@ def _derived(df):
             # (a restart from after that stage says nothing about it: it was done before the save, at step 0)
             before = (df["source"] == "restart") & (df[f"stage{k}_done_step"] == 0)
             df[f"stage{k}_done"] = df[f"stage{k}_done_step"].notna().astype(float).where(
-                df[f"stage{k}_progress"].notna() & ~before)  # (no progress at all: a run without that stage)
+                df[f"stage{k}_progress"].notna() & ~before & ~run_up)  # (no progress at all: a run without that stage)
 
     # The ladder of restarts.py: did he reach this rung (only episodes that started below it), did he get further
     # than where he started (one column per starting rung)
@@ -539,13 +555,17 @@ def _derived(df):
         for k, rung in enumerate(START_RUNGS):
             known = stage4 | (k <= number["stage3"])  # runs without stage 4 stay empty there instead of showing 0%
             if k:
-                df[f"reached_{rung}"] = (best >= k).astype(float).where((start < k) & known)
+                df[f"reached_{rung}"] = (best >= k).astype(float).where((start < k) & known & ~run_up)
             if rung != LAST_RUNG and k:
-                df[f"further_from_{rung}"] = (best > k).astype(float).where((start == k) & (df["source"] == "restart"))
+                df[f"further_from_{rung}"] = (best > k).astype(float).where(
+                    (start == k) & (df["source"] == "restart") & ~run_up)
+        if run_up.any():
+            for folder in BEFORE:
+                df[f"further_from_{folder}"] = (best > start).astype(float).where(place == folder)
 
     if "first_inserter_step" in df and "chain_depth" in df:  # (runs from before don't have either)
         before = (df["source"] == "restart") & (df["first_inserter_step"] == 0)
-        df["inserter_moved"] = df["first_inserter_step"].notna().astype(float).where(df["chain_depth"].notna() & ~before)
+        df["inserter_moved"] = df["first_inserter_step"].notna().astype(float).where(df["chain_depth"].notna() & ~before & ~run_up)
 
     steps = [c for c in df if c.startswith("goal_steps_")]
     if steps:
@@ -961,11 +981,11 @@ def _render(metrics_dir):
     newest = data[(data["run"] == runs[0]) & (data["source"] == "train")]
 
     # --- How to look at it ---
-    # (the Restarts preset is offered as soon as a picked run has restarts, also while they aren't shown)
+    # (these two presets are offered as soon as a picked run has restarts, also while they aren't shown)
     scope = df[df["run"].isin(runs)]
     numeric = sorted((c for c in data.columns
                       if pd.api.types.is_numeric_dtype(data[c]) and c not in NOT_METRICS | {"episode_no"}
-                      and (data[c].notna().any() or (c in PRESETS["Restarts"] and scope[c].notna().any()))),
+                      and (data[c].notna().any() or (c in PRESETS["Restarts"] + PRESETS["Run-ups"] and scope[c].notna().any()))),
                      key=lambda c: label(c).lower())
     metrics = []
     with st.container(horizontal=True, vertical_alignment="center"):
