@@ -92,6 +92,9 @@ COLUMNS = [[
         S("INSERTER_RUNG", "His first inserter that moves something pays once per game, like the first drill, furnace and "
                            "assembler do. With restarts he can also practise from an assembler that an inserter feeds. Off = "
                            "as before 25 Dec 2026."),
+        S("CONNECT_PAY", "Points for the right spot, once per game: an inserter between a furnace and an assembler that has "
+                         "power and needs its plates, whether it has moved any yet or not. 0 = off, as before 27 Dec 2026.",
+          low=0.0, step=1.0, format="%.1f"),
         S("FACTORY_PAY", "Plates pay less the more of their kind he has made (half after 300, a sixth after 1500), what "
                          "assemblers make pays more. Off = as before 25 Dec 2026."),
         S("KIT_SCHEDULE", "What he starts with, over the run's progress: `<progress>:<kit>=<weight>,...;...` with the kits "
@@ -105,7 +108,8 @@ COLUMNS = [[
           step=100, when=lambda value: value("RESTART_SHARE") > 0),
         S("RUN_UP", "From stage 2 on the running game is remembered every this many steps. When he gets somewhere new, the game "
                     "from up to 1, 2, 4 and 8 times as many steps before goes in as well, so he can practise how he got there: "
-                    "from close first, from further back once he makes it. 0 = off, as before 26 Dec 2026.",
+                    "from close first, from further back once he makes it. 0 = off, the default again since 27 Dec 2026: the "
+                    "run with it wasn't better.",
           low=0, step=10, when=lambda value: value("RESTART_SHARE") > 0),
     ]),
     Card("Saving", "So a crash doesn't cost the run.", [
@@ -147,6 +151,10 @@ COLUMNS = [[
            step=0.1, format="%.2f")),
         S("PRIORITY_PER_KIT", "Sequences only compete with others of the same starting kit. Off = one pool, where the full kit "
                               "wins because it pays more."),
+        S("RARE_SHARE", "Rare moments get a small memory of their own, and at most this much of every batch comes from it: the "
+                        "steps around every new rung from an assembler with power on, and around the first inserter in the "
+                        "right spot. The big memory has forgotten them after ~25 minutes. 0 = off, as before 27 Dec 2026.",
+          low=0.0, high=0.5, step=0.05, format="%.2f"),
     ]),
 ], [
     Card("Exploration", "How often an actor does something random.", [

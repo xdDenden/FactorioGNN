@@ -113,6 +113,10 @@ LABELS = {
     "learner_sample_age_min": ("Age of a trained-on sequence (min)", ".1f"),
     "learner_buffer_span_min": ("How far back the buffer reaches (min)", ".1f"),
     "learner_average_distance": ("Newest network vs the averaged one", ".1%"),  # weight_average.py, from 24 Dec 2026
+    # the memory for rare moments (replay.RareMoments, from 27 Dec 2026)
+    "learner_rare_seqs": ("Sequences in the memory for rare moments", ".0f"),
+    "learner_rare_share": ("Trained-on share: rare moments", ".1%"),
+    "learner_rare_priority_mean": ("Mean replay priority: rare moments", ".3f"),
     # stages (stages.py, from 18 Dec 2026)
     "stages_done": ("Stages finished (0-4)", ".2f"),
     **{f"stage{k}_done": (f"Episodes that finish stage {k} ({n})", ".0%")
@@ -149,6 +153,8 @@ LABELS = {
     "inserter_moved": ("Episodes where an inserter moves something", ".1%"),
     "inserters_worked": ("Inserters at the end that have moved something", ".2f"),
     "first_inserter_step": ("First inserter that moves something at step", ".0f"),
+    "connected": ("Episodes with an inserter in the right spot", ".1%"),  # from 27 Dec 2026
+    "first_connection_step": ("First inserter in the right spot at step", ".0f"),
     "chain_depth": ("Machines in a row that work together", ".2f"),
     "circuits_chained": ("Circuits with cable from the next assembler", ".2f"),
     **{f"assembler_made_{i}": (f"Made by his assemblers: {n}", ".1f")
@@ -164,9 +170,9 @@ PRESETS = {
                "stage3_progress", "stage4_progress", "stage1_done_step", "stage2_done_step",
                "reward_stage_progress", "reward_stage_bonus"],
     # From the first assembler with power to green circuits, step by step (from 25 Dec 2026, a few are older)
-    "Factory": ["reached_powered", "reached_assembler_ran", "inserter_moved", "reached_assembler_fed", "stage3_done",
+    "Factory": ["reached_powered", "reached_assembler_ran", "inserter_moved", "connected", "reached_assembler_fed", "stage3_done",
                 "reached_cables_made", "reached_cables_fed", "stage4_done", "chain_depth", "assembler_auto_products",
-                "assembler_made_iron-gear-wheel", "circuits_chained"],
+                "circuits_chained"],
     # Reverse curriculum (from 23 Dec 2026): how far he gets from nothing, and how often he gets further from each rung
     "Restarts": ["best_level"] + [f"further_from_{r}" for r in RUNGS if r != LAST_RUNG],
     # The two steps that were stuck, from shortly before they worked, from longer before, and from their rung (from 26 Dec 2026)
@@ -191,7 +197,7 @@ PRESETS = {
     # moveto can fail since the pathfinding walk (no_path / stuck), before Dec 2026 it never reported anything
     "Failures": ["failed_action_rate"] + [f"fail_rate_{a}" for a in ACTIONS if a != "wait"],
     # (the shaping of runs before 1 Dec, reward_edge_shaping / reward_working_shaping, can still be picked by hand;
-    # reward_deconstruct too, its count is in the Actions preset)
+    # reward_deconstruct too, its count is in the Actions preset, and reward_connection: how often is in the Factory preset)
     "Rewards": ["episode_reward", "reward_core", "reward_failed_action", "reward_idle_wait", "reward_surplus_mine",
                 "reward_crafting_reward", "reward_milestone_reward", "reward_production_reward", "reward_edge_record",
                 "reward_working_reward", "reward_first_reward", "reward_chain_bonus"],
@@ -207,7 +213,7 @@ PRESETS = {
                "learner_receive_share", "learner_waiting_share", "pod_cpu_throttled_share", "pod_mem_gib"],
     "Replay": ["replay_sampled_reward", "replay_buffer_reward", "replay_is_weight",
                         "ticks_per_step_mean", "steps", "epsilon", "placeable_fallbacks",
-                        "sampled_share_restarts", "buffer_share_restarts"],
+                        "sampled_share_restarts", "buffer_share_restarts", "learner_rare_seqs", "learner_rare_share"],
 }
 # Parts that guide the agent towards building. Without them, runs with different shaping can be compared:
 # what is left is failures, crafting, milestones and production.
@@ -215,7 +221,8 @@ SHAPING = ["reward_edge_shaping", "reward_working_shaping",                     
            "reward_edge_record", "reward_working_reward", "reward_first_reward",     # current reward
            "reward_idle_wait",                                                       # from mid Dec 2026
            "reward_surplus_mine", "reward_deconstruct", "reward_chain_bonus",        # from 16 Dec 2026
-           "reward_stage_progress", "reward_stage_bonus"]                            # from 18 Dec 2026
+           "reward_stage_progress", "reward_stage_bonus",                            # from 18 Dec 2026
+           "reward_connection"]                                                      # from 27 Dec 2026
 # Failure rates are pooled (all failures / all attempts): {rate column: attempts column}
 POOLED = {"failed_action_rate": "steps", **{f"fail_rate_{a}": f"actions_{a}" for a in ACTIONS},
           "walk_right_rate": "ore_walks_told"}
@@ -248,6 +255,11 @@ HELP = {"reward_core": "Failures, crafting, milestones and production only, so r
                           "sign to look for from 25 Dec 2026: before, not one did in 28 recorded games, and he had placed "
                           "210. Restarts only count if it hadn't happened before the save.",
         "inserters_worked": "Inserters standing at the end of the episode that have moved something. From 25 Dec 2026.",
+        "connected": "Share of the episodes in which an inserter stood between a furnace and an assembler that has power and "
+                     "needs its plates, whether it moved any or not. That's what CONNECT_PAY pays for, and THE number to watch "
+                     "from 27 Dec 2026: does he learn to aim? Restarts only count if there wasn't one before the save.",
+        "learner_rare_share": "How much of what the learner trains on comes from the memory for rare moments. RARE_SHARE is the "
+                              "most it can be, with only a few moments in there it's less. From 27 Dec 2026.",
         "chain_depth": "The most machines in a row that hand things on by themselves and have worked: drill -> furnace is "
                        "2, with an assembler behind it 3, green circuits from there 4. From 25 Dec 2026.",
         "circuits_chained": "Green circuits from an assembler that gets its copper cable from another assembler through an "
@@ -284,7 +296,8 @@ LEARNER_COLUMNS = {"utd_ratio": "utd_ratio", "update_ms": "learner_update_ms", "
                    "buffer_seq_reward": "replay_buffer_reward", "is_weight_mean": "replay_is_weight",
                    **{c: f"learner_{c}" for c in ("loss_act", "loss_item", "loss_map", "loss_rot", "grad_norm",
                                                   "grad_clipped_share", "q_taken", "td_abs_p95", "priority_p99",
-                                                  "sample_age_min", "buffer_span_min", "average_distance")},
+                                                  "sample_age_min", "buffer_span_min", "average_distance",
+                                                  "rare_seqs", "rare_share", "rare_priority_mean")},
                    "loss_mean": "learner_loss",
                    # kit curriculum (Dec 2026): each kit's share of the buffer and of what the learner trained on
                    **{f"{w}_{k}": f"{w}_{k}" for w in ("sampled_share", "buffer_share", "priority_mean")
@@ -566,6 +579,10 @@ def _derived(df):
     if "first_inserter_step" in df and "chain_depth" in df:  # (runs from before don't have either)
         before = (df["source"] == "restart") & (df["first_inserter_step"] == 0)
         df["inserter_moved"] = df["first_inserter_step"].notna().astype(float).where(df["chain_depth"].notna() & ~before & ~run_up)
+    if "first_connection_step" in df and "reward_connection" in df:  # (a number in every row, also when it's 0)
+        before = (df["source"] == "restart") & (df["first_connection_step"] == 0)
+        df["connected"] = df["first_connection_step"].notna().astype(float).where(
+            df["reward_connection"].notna() & ~before & ~run_up)
 
     steps = [c for c in df if c.startswith("goal_steps_")]
     if steps:

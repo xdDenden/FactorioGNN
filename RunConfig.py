@@ -72,6 +72,10 @@ class Config:
     FACTORY_PAY: bool = True
     # STAGE4: green circuits from two assemblers in a row (stages.py). Off = the run ends its stages with the fed assembler
     STAGE4: bool = True
+    # What the right connection pays by itself, once per game: an inserter between a furnace and an assembler with power that
+    # needs its plates, whether it has moved any yet or not (environment.REWARD, CONNECTION). Until Dec 27 2026 only what
+    # came out of it paid, and that was hardly ever anything, so he never learned to aim. 0 = off, as until then
+    CONNECT_PAY: float = 5.0
     # How many of the RANDOM walks go to such a place, the rest to a random cell in view. Drawn evenly over the names it
     # would be up to 6 of 7, and every one takes him ~10 steps away from whatever he was building
     EXPLORE_WALK_TO: float = 0.2
@@ -87,6 +91,11 @@ class Config:
     # Priorities only compete within a kit, every kit gets its buffer share of each batch (rewards and so TD errors
     # aren't comparable between kits: the full kit took 52% of the samples with 19% of the buffer, replay.py)
     PRIORITY_PER_KIT: bool = True
+    # The memory for rare moments (replay.RareMoments): this much of every batch, at most, comes from a small store of its own
+    # with the steps around everything he hardly ever manages, from an assembler with power on, and around the first right
+    # connection (CONNECT_PAY). In the replay such a moment is 5 sequences of 75,000, and gone after ~25 minutes. 0 = off, as
+    # until Dec 27 2026
+    RARE_SHARE: float = 0.2
 
     # Greedy evaluation (a clean learning curve without exploration noise), always on the held-out maps.
     # Run 20261214_234326_linux had 4 eval episodes in total: 0 of 4 is still compatible with a true success rate
@@ -143,8 +152,8 @@ class Config:
     # RUN_UP: from stage 2 on, the running game is remembered every this many steps (~0.1 s each). When he reaches a new rung,
     # the game from before goes into the pool too, so he can practise the step itself and not only what comes after it: from up
     # to 40 steps before it first, once he makes it from there up to 80, 160, 320 (Backplay, restarts.py). 0 = off, as until
-    # Dec 25 2026
-    RUN_UP: int = 40
+    # Dec 25 2026 and again since Dec 27: run 20261226_002749_linux had it at 40 and wasn't better for it
+    RUN_UP: int = 0
     TARGET_UPDATE: int = 200  # gradient steps between target-net updates (also when the actors get new weights)
     MAX_REPLAY_RATIO: float = 8.0  # max trained steps per new actor step; the learner waits beyond it (0 = no cap)
     EMPTY_CACHE_EVERY: int = 100  # release PyTorch's cached-but-unused GPU memory every N updates (0 = never)

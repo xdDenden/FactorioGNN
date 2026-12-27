@@ -4,6 +4,7 @@ Autosaves of the learner: what is written, how it's kept from filling the disk, 
     autosave.pth                     networks + optimizer of the newest full save
     autosave_buffer/part_*.pth       ... and its REPLAY BUFFER, in parts of BUFFER_PART_SEQS sequences
     autosave_buffer/priorities.pth   ... and the buffer's replay priorities, oldest sequence first
+    autosave_buffer/rare_<kind>.pth  ... and the memory for rare moments (replay.RareMoments), a file per kind
     autosave_u<updates>_<time>.pth   networks + optimizer, rolling (NUM_AUTOSAVES), ~20 MB each
     jimbo_dqn_weights[_u...].pth     weights only, to play with: the averaged network (weight_average.py), or the policy if
                                      averaging is off. Rolling (NUM_WEIGHTAUTOSAVE)
@@ -81,11 +82,11 @@ def _size_gb(path):
     return sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(path) for f in fs) / 1e9
 
 
-def _save_buffer(memory, base_path):
+def _save_buffer(memory, base_path, rare=None):
     """
-    The replay buffer as <stem>_buffer/part_00000.pth, ... (BUFFER_PART_SEQS sequences each). Written into
-    <stem>_buffer.tmp/ and swapped in at the end, so a crash mid-save leaves the last complete buffer alone.
-    Returns how many sequences were saved.
+    The replay buffer as <stem>_buffer/part_00000.pth, ... (BUFFER_PART_SEQS sequences each), and rare (replay.RareMoments)
+    next to it. Written into <stem>_buffer.tmp/ and swapped in at the end, so a crash mid-save leaves the last complete
+    buffer alone. Returns how many sequences of the buffer were saved.
     """
     import numpy as np
     final = _buffer_dir(base_path)
@@ -107,6 +108,8 @@ def _save_buffer(memory, base_path):
         # NaN = never trained on yet (items() gives None), so it loads as a new sequence again
         torch.save(torch.from_numpy(np.asarray([np.nan if p is None else p for p in prios], dtype=np.float64)),
                    os.path.join(tmp, "priorities.pth"))
+        for kind, seqs in rare.kinds.items() if rare is not None else ():
+            torch.save(list(seqs), os.path.join(tmp, f"rare_{kind}.pth"))
         with open(os.path.join(tmp, "complete"), "w") as f:  # load_checkpoint ignores a folder without this
             f.write(str(n))
         # Swap: two renames, the old buffer is only deleted once the new one is in place
@@ -142,6 +145,18 @@ def _load_buffer(base_path):
     return out, (prios if prios is not None and len(prios) == len(out) else None)
 
 
+def _load_rare(base_path, rare):
+    """Fills rare (replay.RareMoments) from the files next to the buffer. A broken one costs only its own kind."""
+    rare.kinds.clear()
+    for path in sorted(glob.glob(os.path.join(_buffer_dir(base_path), "rare_*.pth"))):
+        try:
+            for seq in torch.load(path, weights_only=False):
+                if seq.get("v") == SEQ_FORMAT_VERSION:
+                    rare.push(seq)
+        except Exception as e:
+            print(f"{path} unreadable ({e}), these rare moments are gone.")
+
+
 def _free_gb(path):
     try:
         return shutil.disk_usage(os.path.dirname(os.path.abspath(path)) or ".").free / 1e9
@@ -150,9 +165,10 @@ def _free_gb(path):
 
 
 def save_checkpoint(base_path, policy_net, target_net, optimizer, memory, total_steps_ingested, updates_done, cfg,
-                    average=None):
+                    average=None, rare=None):
     """
     average: the run's weight_average.WeightAverage or None. It goes into the autosave and is what the weights files hold.
+    rare: its replay.RareMoments or None, saved next to the buffer.
     Writes all three kinds of file (see the module docstring). The buffer is the big part, so it only goes into
     autosave.pth (in parts, see the module docstring): keeping it in every rolling copy too multiplied the disk use.
     Before the buffer is written, the free disk space is checked; if it's short, the buffer is skipped with a
@@ -191,7 +207,7 @@ def save_checkpoint(base_path, policy_net, target_net, optimizer, memory, total_
     else:
         try:
             t = time.time()
-            n = _save_buffer(memory, base_path)
+            n = _save_buffer(memory, base_path, rare)
             _atomic_torch_save({**nets, 'buffer_seqs': n}, base_path)
             print(f"[Autosave] Replay buffer saved: {n} sequences in {time.time() - t:.0f} s.")
         except Exception as e:
@@ -284,10 +300,10 @@ def archive_autosaves(base_path, weights_path, archive_root="old_runs"):
     return dest
 
 
-def load_checkpoint(base_path, policy_net, target_net, optimizer, memory, average=None):
+def load_checkpoint(base_path, policy_net, target_net, optimizer, memory, average=None, rare=None):
     """
     Loads the newest valid checkpoint. Returns (total_steps_ingested, updates_done), (0, 0) for a fresh start.
-    average: a weight_average.WeightAverage to fill as well, None = averaging is off.
+    average: a weight_average.WeightAverage to fill as well, None = averaging is off. rare: a replay.RareMoments to fill.
     autosave.pth wins unless a rolling checkpoint is newer (e.g. the buffer save was skipped or failed).
     The replay buffer is the last complete autosave_buffer/ either way: it doesn't have to match the networks'
     exact version (replay is off-policy anyway), and an older buffer beats an empty one.
@@ -328,6 +344,8 @@ def load_checkpoint(base_path, policy_net, target_net, optimizer, memory, averag
                     memory.push(seq, None if prio is None or prio != prio else prio)  # NaN: not trained on yet
             if len(memory) < min(len(old_buf), memory.capacity):
                 print(f"Dropped {min(len(old_buf), memory.capacity) - len(memory)} replay entries in an old format.")
+            if rare is not None:
+                _load_rare(base_path, rare)
             print(f"Successfully loaded checkpoint: {path}")
             return checkpoint.get('total_steps_ingested', 0), checkpoint.get('updates_done', 0)
         except Exception as e:

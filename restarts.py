@@ -84,6 +84,7 @@ RUN_UP_MIN = 5       # steps before the new rung, at least
 RUN_UP_NEXT = 0.5    # he starts from longer before a rung once he makes it this often from closer ...
 RUN_UP_TRIES = 10    # ... in at least this many games
 RUN_UP_TIME = 0.05  # of an actor's time, at most. Normally it's 1 to 2%. On a slow disk it remembers less often instead
+RARE_FROM = RUNGS.index("powered")  # from this rung on a new one is a rare moment (Config.RARE_SHARE, replay.RareMoments)
 
 POOL_DIR = "restart_saves"  # restart_saves/<run id>/<folder>/<time>_<actor>@<map>.pkl, up to ~0.5 MB each
 STATE_VERSION = 2           # of the dict in such a file (train_dqn.save_start). 2: stage 4 and its rungs (Dec 24 2026)

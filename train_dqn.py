@@ -44,7 +44,7 @@ from curriculum import KitScheduler, eval_kit, parse_schedule, schedule_kits
 from dqn_update import pack_batch, start_update, UPDATE_STATS
 from mappings import BUILD, DECONSTRUCT, MOVETO, ID_TO_ACTION, cell_to_norm, get_available_items
 from rcon_bridge.rcon_bridge import KIT_LEVEL
-from replay import SequenceBuilder, SequenceReplay, pack_masks, unpack_into
+from replay import RareMarker, RareMoments, SequenceBuilder, SequenceReplay, pack_masks, unpack_into
 from run_metrics import (PodStats, read_run_info, run_progress, run_finished,
                          append_episode_metrics, append_learner_metrics, container_cpu_limit,
                          run_metrics_dir, shareable_settings, write_actor_state, write_dashboard_state,
@@ -413,6 +413,12 @@ def warm_up(model, tail, device):
     return hidden
 
 
+def rare_kinds(env):
+    """What he has just managed in this step that belongs into the memory for rare moments (replay.RareMoments)."""
+    new_rung = env.level >= restarts.RARE_FROM and env.level_steps.get(env.level) == env.steps
+    return [restarts.RUNGS[env.level]] * new_rung + ["connection"] * (env.first_connection_step == env.steps)
+
+
 def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
                 epsilon_fn, collect=True, on_step=None, kit="empty", weights="newest", sweep_snapshot=False,
                 start=None):
@@ -448,12 +454,15 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
     saves_starts = collect and restarts.enabled(cfg)
     saved_level = env.level
     run_up = RunUp(cfg, start) if saves_starts else None
+    rare = RareMarker() if collect and float(getattr(cfg, "RARE_SHARE", 0) or 0) > 0 else None
     pending, pending_steps = [], 0
 
-    def send(seqs, force=False):
+    def send(seqs, force=False, new=()):
         nonlocal pending, pending_steps
         pending.extend(seqs)
         pending_steps += sum(sq["train_len"] for sq in seqs)
+        if rare is not None:  # the steps around something rare go along a second time
+            pending.extend(rare.mark(seqs, new))
         if pending and (force or pending_steps >= cfg.CHUNK_SIZE):
             # Sent as plain bytes, not as torch tensors: torch would move every tensor of the chunk into its own
             # shared memory segment, and the learner keeps one memory mapping per segment alive for as long as
@@ -559,7 +568,7 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
                     run_up.hand_in(actor_id, env, link, target_save)
                 elif saves_starts:
                     run_up.remember(actor_id, actor, builder)
-                send(builder.pop_ready())
+                send(builder.pop_ready(), new=rare_kinds(env))
             hidden_state = next_hidden
 
         steps_since_sync += 1
@@ -851,10 +860,12 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
           f"(burn-in {cfg.BURN_IN}, {cfg.N_STEP}-step returns), {seqs_per_batch} sequences per update, "
           + (f"prioritized (alpha {memory.alpha}, beta {memory.beta}, eta {memory.eta}"
              + (", per kit)." if memory.stratify else ").") if memory.alpha else "uniform."))
+    rare = RareMoments(getattr(cfg, "RARE_SHARE", 0))
+    print("[Learner] Memory for rare moments: " + (f"up to {rare.share:.0%} of every batch." if rare.share else "off."))
 
     # Only a resumed run loads the autosave (main archives it for a fresh one, see checkpoints.py)
     total_steps_ingested, updates_done = (load_checkpoint(cfg.AUTOSAVE_PATH, policy_net, target_net, optimizer,
-                                                          memory, average) if resume else (0, 0))
+                                                          memory, average, rare) if resume else (0, 0))
     if resume and updates_done == 0:
         print("[Learner] WARNING: resuming, but no checkpoint could be loaded: this run goes on with fresh weights.")
     if updates_done == 0:
@@ -887,7 +898,7 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
     log = {"t": time.time(), "steps": total_steps_ingested, "rows": 0, "updates": 0, "update_s": 0.0, "waited": 0.0,
            "get_s": 0.0, "unpack_s": 0.0, "seqs": 0, "sampled": 0, "sampled_reward": 0.0, "weight_sum": 0.0,
            "loss_sum": 0.0, "stats": dict.fromkeys(UPDATE_STATS, 0.0), "grad_max": 0.0, "clipped": 0, "age_sum": 0,
-           "age_s_sum": 0.0, "kit_sampled": np.zeros(N_GROUPS, dtype=np.int64)}
+           "age_s_sum": 0.0, "kit_sampled": np.zeros(N_GROUPS, dtype=np.int64), "rare": 0, "rare_priority": 0.0}
     pod = PodStats()
 
     # Replay ratio cap: trained steps per NEW step from the actors. Without it the learner trains as fast as the
@@ -910,7 +921,9 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
         nonlocal current_loss
         update, idx, seqs = under_way.popleft()
         current_loss, _, priorities, stats = update.result()
-        memory.update_priorities(idx, priorities, seqs)
+        memory.update_priorities(idx, priorities, seqs)  # (the rare ones come behind them and don't have any)
+        log["rare"] += len(priorities) - len(idx)
+        log["rare_priority"] += float(priorities[len(idx):].sum())
         log["updates"] += 1
         log["loss_sum"] += current_loss
         for k, v in stats.items():
@@ -932,6 +945,9 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                 chunk = pickle.loads(blob)  # see run_episode.send: bytes, not shared tensors
                 # Deliberately NOT inside a try: a malformed sequence must crash loudly, not silently vanish
                 for seq in chunk:
+                    if "rare" in seq:  # a second copy, for the memory for rare moments. No new steps
+                        rare.push(seq)
+                        continue
                     memory.push(seq)
                     total_steps_ingested += seq["train_len"]
                 chunks_unrolled += 1
@@ -949,7 +965,9 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
             ahead_of_data = ratio_cap > 0 and rows_trained_session >= ratio_cap * (total_steps_ingested - steps_at_start)
             if len(memory) >= min_seqs and not ahead_of_data:
                 t_update = time.perf_counter()
-                idx, seqs, is_weights = memory.sample(seqs_per_batch)
+                from_rare = rare.sample(seqs_per_batch)
+                idx, seqs, is_weights = memory.sample(seqs_per_batch - len(from_rare))
+                seqs, is_weights = seqs + from_rare, np.concatenate([is_weights, np.ones(len(from_rare), np.float32)])
                 packed = pack_batch(seqs, cfg, is_weights if memory.alpha else None)
                 rows_trained = packed["R"]
                 under_way.append((start_update(policy_net, target_net, optimizer, packed, cfg, device), idx, seqs))
@@ -963,7 +981,7 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                 log["sampled_reward"] += float(memory.reward_sums[idx].sum())
                 kits = memory.kits[idx]
                 log["kit_sampled"] += np.bincount(kits[kits >= 0], minlength=N_GROUPS)[:N_GROUPS]
-                log["weight_sum"] += float(is_weights.sum())
+                log["weight_sum"] += float(is_weights[:len(idx)].sum())
                 if len(under_way) > 1:
                     finish_update()
                 # The CPU's part, and what it had to wait for the GPU: together that's the time one update takes
@@ -1077,6 +1095,11 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                     "sampled_seq_reward": round(log["sampled_reward"] / log["sampled"], 4) if log["sampled"] else "",
                     "buffer_seq_reward": round(float(memory.reward_sums[:len(memory)].mean()), 4) if len(memory) else "",
                     "is_weight_mean": round(log["weight_sum"] / log["sampled"], 3) if log["sampled"] else "",
+                    # The memory for rare moments (replay.RareMoments): sequences in it, their share of the trained-on ones,
+                    # and how badly he still predicts them (like priority_mean_ below, which is what it compares with)
+                    "rare_seqs": len(rare),
+                    "rare_share": round(log["rare"] / (log["rare"] + log["sampled"]), 3) if log["sampled"] else "",
+                    "rare_priority_mean": round(log["rare_priority"] / log["rare"], 5) if log["rare"] else "",
                     # How far the network is from its running average, relative to its size (weight_average.py)
                     "average_distance": round(average.distance(policy_net), 5) if average is not None else "",
                     # What the updates did (means over the interval; "loss" above is only the last update's).
@@ -1103,12 +1126,12 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
                 log.update(t=current_time, steps=total_steps_ingested, rows=0, updates=0, update_s=0.0, waited=0.0,
                            get_s=0.0, unpack_s=0.0, seqs=0, sampled=0, sampled_reward=0.0, weight_sum=0.0,
                            loss_sum=0.0, stats=dict.fromkeys(UPDATE_STATS, 0.0), grad_max=0.0, clipped=0, age_sum=0,
-                           age_s_sum=0.0, kit_sampled=np.zeros(N_GROUPS, dtype=np.int64))
+                           age_s_sum=0.0, kit_sampled=np.zeros(N_GROUPS, dtype=np.int64), rare=0, rare_priority=0.0)
 
             if updates_done > 0 and time.time() - last_autosave_time >= cfg.AUTOSAVE_INTERVAL_SEC:
                 save_checkpoint(
                     cfg.AUTOSAVE_PATH, policy_net, target_net, optimizer,
-                    memory, total_steps_ingested, updates_done, cfg, average
+                    memory, total_steps_ingested, updates_done, cfg, average, rare
                 )
                 last_autosave_time = time.time()
 
@@ -1117,7 +1140,7 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
             print("\n[Learner] Shutting down — saving final rolling checkpoint and weights...")
             save_checkpoint(
                 cfg.AUTOSAVE_PATH, policy_net, target_net, optimizer,
-                memory, total_steps_ingested, updates_done, cfg, average
+                memory, total_steps_ingested, updates_done, cfg, average, rare
             )
 
 
@@ -1215,7 +1238,8 @@ def run_cluster_learner(cfg, shared_policy_net, gpu_device, resume=None, shared_
 # Settings a run from before they existed doesn't have in its run_info.json, with the value that is how things were then.
 # Without this, resuming it would finish it with today's defaults, i.e. as another experiment
 SETTINGS_BEFORE = {"WALK_TO_PLACES": False, "RESTART_SHARE": 0.0, "AVERAGE_WEIGHTS": 0.0, "VALUE_RESCALE": False,
-                   "INSERTER_RUNG": False, "FACTORY_PAY": False, "STAGE4": False, "CELL_VIEW": 5, "RUN_UP": 0}
+                   "INSERTER_RUNG": False, "FACTORY_PAY": False, "STAGE4": False, "CELL_VIEW": 5, "RUN_UP": 0,
+                   "CONNECT_PAY": 0.0, "RARE_SHARE": 0.0}
 
 
 def resume_plan(cfg):

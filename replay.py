@@ -1,9 +1,10 @@
 """
 What the replay stores and how an episode becomes replay data (R2D2-style sequence replay).
 
-Actor side:   SequenceBuilder cuts an episode into overlapping sequences while it is being played.
+Actor side:   SequenceBuilder cuts an episode into overlapping sequences while it is being played, RareMarker sends
+              the ones around a rare moment twice.
 Learner side: SequenceReplay holds them and hands out batches (dqn_update.py trains on them), the surprising
-              ones more often (prioritized replay, see SequenceReplay).
+              ones more often (prioritized replay, see SequenceReplay). RareMoments keeps the second copies.
 
 Everything here is about keeping that data small: node features and incidence matrices are almost all zeros,
 so they are stored sparse (pack_sparse), and masks as one bit-packed array per state (pack_masks).
@@ -421,6 +422,74 @@ class SequenceReplay:
 
     def __len__(self):
         return self.size
+
+
+class RareMoments:
+    """
+    The memory for rare moments (Config.RARE_SHARE): a small store next to the replay with the steps around what he hardly
+    ever manages. That's every new rung from an assembler with power on (restarts.RARE_FROM), and the first inserter that
+    stands right between a furnace and an assembler ("connection", environment._is_connected). Those sequences reach the
+    learner twice (RareMarker), so the replay itself works as if this wasn't here.
+
+    Why: in the replay such a moment is 5 sequences of 75,000, and gone after ~25 minutes. In the made up world
+    (tools/factory_world.py) the reward for the connection hardly taught him to aim that way: he rated the right tile above
+    69% of the others, 43% without the reward, 50% is chance. With a store like this it was 95%, in situations he hadn't
+    seen (docs/next_steps_v2.md, He doesn't aim his inserters yet).
+
+    Every kind gets the same part of it, however common it is by now: in that test he had power in thousands of games and the
+    right connection in 20. A quarter is the most, or early in a run power alone would get all of it. Of each kind the newest
+    KEEP sequences stay, and one of them comes up in every PACE-th update at most, or the very first lucky hit would be trained
+    on several times a second. So a kind only gets its whole part once there's enough of it (8 kinds, 25 sequences per batch:
+    ~13 moments). Within a kind it's plain luck which one is drawn, there are no priorities, and they count in full: importance
+    weight 1, where a normal sequence has ~0.45 on average. So 20% of the sequences are about a third of the training.
+
+    Demonstrations in the replay work like that too (DQfD, Hester 2018, and R2D3, Paine 2019), only that these are from his
+    own games.
+    """
+    KEEP = 400   # sequences per kind, that's 80 moments. All kinds together are about 1 GB at most, normally half of that
+    PACE = 100
+
+    def __init__(self, share):
+        self.share = float(share or 0)
+        self.kinds = {}  # what it was -> its sequences, the oldest one first
+
+    def push(self, seq):
+        self.kinds.setdefault(seq["rare"], deque(maxlen=self.KEEP)).append(flatten_sequence(seq))
+
+    def sample(self, k):
+        """The rare part of a batch of k sequences: share * k of them on average, fewer while there isn't much in here."""
+        out = []
+        for seqs in self.kinds.values() if self.share > 0 else ():
+            part = min(self.share * k / max(4, len(self.kinds)), len(seqs) / self.PACE)
+            out += random.sample(seqs, int(part + random.random()))  # (0.6 of a sequence: one in 60% of the batches)
+        random.shuffle(out)
+        return out[:k // 2]  # half of a batch at most, whatever the settings say
+
+    def __len__(self):
+        return sum(map(len, self.kinds.values()))
+
+
+class RareMarker:
+    """
+    The actor's side of RareMoments: when he has just managed something rare, the last BEFORE sequences and the next AFTER ones
+    go out a second time, marked with what it was. The one with the moment itself is always among the next ones, a sequence
+    only goes out a few steps after its last one.
+    """
+    BEFORE, AFTER = 3, 2
+
+    def __init__(self):
+        self.last = deque(maxlen=self.BEFORE)  # the sequences that went out last
+        self.open = []                         # (kind, how many of the next ones still belong to it)
+
+    def mark(self, seqs, new=()):
+        """The marked copies to send along. seqs: what goes out now, new: what he has managed in this step."""
+        copies = [{**seq, "rare": kind} for kind in new for seq in self.last]
+        self.open += [(kind, self.AFTER) for kind in new]
+        for seq in seqs:
+            copies += [{**seq, "rare": kind} for kind, _ in self.open]
+            self.open = [(kind, n - 1) for kind, n in self.open if n > 1]
+            self.last.append(seq)
+        return copies
 
 
 class SequenceBuilder:

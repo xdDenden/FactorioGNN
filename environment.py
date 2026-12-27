@@ -299,6 +299,20 @@ REWARD = {
     "first_auto_product": 3.0,
 
     # --------------------------------------------------------------------------------------------------------
+    # CONNECTION  (once per episode, the size is Config.CONNECT_PAY, since Dec 27 2026)
+    # Intent: the right spot for an inserter pays by itself, like the drill that reaches a furnace does in stage 2, and that
+    # one he learned quickly. Before, only what came out of it paid, and that was hardly ever anything: of 95 inserters that
+    # stood right in the made up world (tools/factory_world.py) 76 never got anything done. He had stuffed the assembler by
+    # hand (then an inserter adds nothing, checked on a real server), the power was gone or the furnace empty. The other 19
+    # took 98 steps. So to him the right tile was worth as much as any other: 1 of 317 inserters went there.
+    # What counts (_is_connected): an inserter that takes from a furnace and puts into an assembler that has power and a
+    # recipe with that furnace's plates in it. Whether it moves anything yet doesn't matter, that pays as always.
+    # Why it can't be farmed: once per episode, picking it up and building it again pays nothing, and a saved state knows
+    # that it was paid (CARRIED_ONCE). It's no rule and no nudge either: he can still put it anywhere, and he has to find the
+    # spot himself.
+    # --------------------------------------------------------------------------------------------------------
+
+    # --------------------------------------------------------------------------------------------------------
     # PRODUCTION  (every product a machine finished since the last step)
     # Intent: the actual objective. Automated output, valued by how far up the chain it is (a circuit needs
     # cables and plates, a plate only ore), so a longer chain is worth more than many short ones.
@@ -528,7 +542,7 @@ class FactorioEnv:
     CARRIED_STEPS = ("failed_walks", "failed_places", "recipe_changes", "placed_at")  # {key: step}, moved to the new
     #                                                                                   episode's step 0
     # step or None: "already happened" becomes 0
-    CARRIED_ONCE = ("first_auto_product_step", "power_tier_step", "first_inserter_step")
+    CARRIED_ONCE = ("first_auto_product_step", "power_tier_step", "first_inserter_step", "first_connection_step")
 
     def __init__(self, config, rcon_port=None, actor_id=0):
         """config: the run's Config. rcon_port: this actor's server (default: config.RCON_PORT)."""
@@ -632,6 +646,7 @@ class FactorioEnv:
         self._keep = {}                    # plate -> what's left of its pay this step (REWARD FACTORY PAY)
         self.chain_depth = 0               # most machines in a row that worked together, telemetry (_chain_depth)
         self.first_inserter_step = None    # the step an inserter of his first moved something
+        self.first_connection_step = None  # ... and the step one first stood right (REWARD CONNECTION), also if that pays nothing
         self.power_tier_step = None        # the step stage 3 started at: he got the energy interface (once)
         self.research_changed = False      # the actor loop asks /scan_research again (train_dqn.run_episode)
         self.pre_drill_crafts = 0          # crafts that didn't pay because he had no drill yet
@@ -666,6 +681,7 @@ class FactorioEnv:
             "surplus_mine": {"sum": 0.0, "count": 0},
             "deconstruct": {"sum": 0.0, "count": 0},
             "chain_bonus": {"sum": 0.0, "count": 0},
+            "connection": {"sum": 0.0, "count": 0},
             "crafting_reward": {"sum": 0.0, "count": 0},
             "edge_record": {"sum": 0.0, "count": 0},
             "working_reward": {"sum": 0.0, "count": 0},
@@ -801,6 +817,8 @@ class FactorioEnv:
             self._record_tick()
             self._note_placed(baseline=True)
             self._new_production()  # only notes the products_finished counters, nothing is paid
+            if self.first_connection_step is None and self._is_connected():
+                self.first_connection_step = 0  # a save from before Dec 27 2026 doesn't say so, but it stood there already
             self._inv_prev = self._inventory_counts()
             self.stages.update(self._stage_state(self._automated_keys()), 0)
             self.start_level = self.level = saved["level"]
@@ -1150,6 +1168,22 @@ class FactorioEnv:
                 incoming.setdefault(self._entity_key(e.get('to_name'), e.get('to_x'), e.get('to_y')), []).append(
                     self._entity_key(e.get('from_name'), e.get('from_x'), e.get('from_y')))
         return incoming
+
+    def _is_connected(self):
+        """
+        Does an inserter stand between a furnace and an assembler with power that needs its plates (REWARD CONNECTION)?
+        A furnace that has never smelted anything doesn't say yet what it's for, so it doesn't count.
+        """
+        needs = {self._entity_key(e.get('machine_name'), e.get('x'), e.get('y')): RECIPES.get(e.get('recipe_name'), {})
+                 for e in self._last_raw_entities if e.get('machine_name') in ASSEMBLERS and is_powered(e)}
+        if not any(needs.values()):
+            return False
+        plates = {self._entity_key(e.get('machine_name'), e.get('x'), e.get('y')): self._machine_plate(e)
+                  for e in self._last_raw_entities if e.get('machine_name') in FURNACES}
+        incoming = self._item_edges()
+        return any(plates.get(source) in need for assembler, need in needs.items()
+                   for feeder in incoming.get(assembler, ()) if feeder[0] in INSERTERS
+                   for source in incoming.get(feeder, ()))
 
     def _sources(self, machine, incoming):
         """
@@ -1644,6 +1678,13 @@ class FactorioEnv:
             reward += self._add("edge_record", r)
             self.max_edges = edges
 
+        # ... and the first inserter that stands right, whether it moves anything yet or not (REWARD CONNECTION)
+        if self.first_connection_step is None and self._is_connected():
+            self.first_connection_step = self.steps
+            pay = float(getattr(self.cfg, "CONNECT_PAY", 0) or 0)
+            if pay:
+                reward += self._add("connection", pay)
+
         # 4. Machines working right now (hand-fed ones at hand_fed_factor), new products, and firsts
         automated = self._automated_keys()
         paid_auto = paid_hand = 0
@@ -1923,11 +1964,12 @@ class FactorioEnv:
             "power_tier_step": self.power_tier_step,
             "assembler_auto_products": sum(self.auto_products_by_machine[a] - self._machine_base[a] for a in ASSEMBLERS),
             # From a fed assembler to a factory: his inserters standing at the end that have moved something, the step the
-            # first one did (0: before the save), what his assemblers made (by hand or not), circuits with cable from the
-            # next assembler (stage 4), and the most machines in a row that worked together. Restarts include what was
-            # there before the save
+            # first one did (0: before the save), the step the first one stood right (_is_connected), what his assemblers made
+            # (by hand or not), circuits with cable from the next assembler (stage 4), and the most machines in a row that
+            # worked together. Restarts include what was there before the save
             "inserters_worked": sum(k[0] in INSERTERS for k in self._worked),
             "first_inserter_step": self.first_inserter_step,
+            "first_connection_step": self.first_connection_step,
             **{f"assembler_made_{k}": self.assembler_made[k] for k in ASSEMBLER_TRACKED},
             "circuits_chained": self.chained_circuits,
             "chain_depth": self.chain_depth,
