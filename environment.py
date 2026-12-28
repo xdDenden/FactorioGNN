@@ -18,7 +18,7 @@ import Edging
 import rcon_bridge.rcon_bridge as bridge
 import restarts
 from FactorioHGNN import (preprocess_features_for_gnn, create_functional_hypergraph, create_grid_hypergraph,
-                          write_task_block, N_STAGE_SLOTS)
+                          pick_relations, write_task_block, N_STAGE_SLOTS)
 from GNNtoFactorio import translateGNNtoFactorio
 from OrePatchDetector import OrePatchDetector
 from features import transform_entities, map_items, compute_bounds, unnormalize_coord
@@ -34,7 +34,7 @@ from mappings import (GRID, ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP
 # ============================================================================================================
 # REWARD DEFINITION
 # ============================================================================================================
-# Kept in one place so it is identical across all RQ1 ablations (H_grid only / pairwise / dual hypergraph).
+# Kept in one place so it is identical across all RQ1 variants (Config.RELATIONS: both, squares, connections, none).
 #
 # Guiding principle: the agent is paid for what the FACTORY does, not for what it looks like. Every structural
 # signal that could be satisfied without anything happening in the game has been exploited so far:
@@ -1044,7 +1044,9 @@ class FactorioEnv:
                 padding = torch.zeros((H_grid.shape[0] - H_func.shape[0], H_func.shape[1]))
                 H_func = torch.cat([H_func, padding], dim=0)
 
-        H = torch.cat([H_grid, H_func], dim=1)
+        # RQ1 (Config.RELATIONS): this only decides what the network sees. Both are always built, because the rewards, the
+        # restarts and the metrics go by self._functional_edges
+        H = pick_relations(H_grid, H_func, getattr(self.cfg, "RELATIONS", "both"))
 
         return node_features, H
 

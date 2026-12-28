@@ -97,15 +97,18 @@ def wait_for_learner(cfg, key):
     return None
 
 
-def play_run(cfg, key, n_actors, host):
-    """Joins the learner's current run with n_actors actor processes. False if there was no run to join."""
+def play_run(cfg, key, n_actors, host, started_with):
+    """
+    Joins the learner's current run with n_actors actor processes. False if there was no run to join.
+    started_with: fingerprint of the code this worker has in memory (a git pull since then only changed the files).
+    """
     hub = wait_for_learner(cfg, key)
     if hub is None:
         return False
     worker_id = f"{host}-{os.getpid()}-{int(time.time()) % 100000}"
     try:
         reply = hub.hello({"worker": worker_id, "host": host, "actors": n_actors,
-                           "fingerprint": cluster.code_fingerprint()})
+                           "fingerprint": cluster.code_fingerprint(), "started_with": started_with})
     except (OSError, EOFError) as e:
         print(f"[Worker] Lost the learner while joining ({e}); trying again.")
         time.sleep(10)
@@ -193,12 +196,13 @@ def main():
     T.limit_threads_to_container()
     n_actors = actor_count(cfg)
     host = socket.gethostname()
+    started_with = cluster.code_fingerprint()
     _remove(STOP_WORKER_FILE)
     print(f"[Worker] {host}: {n_actors} actors for the learner at {cfg.LEARNER_ADDRESS} "
           f"(Factorio servers: {cfg.SERVER_BACKEND}).", flush=True)
     try:
         while not stop_requested():
-            if play_run(cfg, key, n_actors, host) and args.once:
+            if play_run(cfg, key, n_actors, host, started_with) and args.once:
                 break
     except KeyboardInterrupt:
         print("[Worker] Ctrl+C: stopping.")

@@ -81,8 +81,27 @@ def apply_mask_to_logits(logits, mask):
 
 
 def new_network(cfg):
-    """An untrained network with this run's sizes. (Loaded weights bring their own cell view, see FactorioHGNN.)"""
-    return FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM, cell_view=cfg.CELL_VIEW)
+    """An untrained network with this run's sizes. (Loaded weights bring their own cell view and relations, see FactorioHGNN.)"""
+    return FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM, cell_view=cfg.CELL_VIEW,
+                        relations=cfg.RELATIONS)
+
+
+# What a run is called in the metrics (EXPERIMENT_NAME) for each Config.RELATIONS, unless somebody has given it another name
+EXPERIMENTS = {"both": "dual_hypergraph", "squares": "only_squares", "connections": "only_connections", "none": "no_relations"}
+
+
+def name_experiment(cfg):
+    if cfg.RELATIONS not in EXPERIMENTS:
+        raise SystemExit(f"[Master] RELATIONS has to be one of {', '.join(EXPERIMENTS)}, not {cfg.RELATIONS!r}.")
+    if cfg.EXPERIMENT_NAME in EXPERIMENTS.values():
+        cfg.EXPERIMENT_NAME = EXPERIMENTS[cfg.RELATIONS]
+
+
+def check_relations(net, cfg):
+    """Weights only make sense with the graph they were trained on. With another one they'd still run, but play nonsense."""
+    built = getattr(cfg, "RELATIONS", "both")
+    if net.sees != built:
+        raise SystemExit(f"These weights were trained with RELATIONS = {net.sees}, but the graph is built with {built}.")
 
 
 def select_action(model, node_feats, H, hidden_state, epsilon, device, masks, deconstruct_weight=1.0, walk_to=0.2):
@@ -478,6 +497,7 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
         link.sync_average(local_policy)
     else:
         link.sync(local_policy)
+    check_relations(local_policy, env.cfg)
     if start is not None and start.get("warm_up"):
         hidden_state = warm_up(local_policy, start["warm_up"], device)
     steps_since_sync = 0
@@ -873,6 +893,7 @@ def learner_loop(shared_policy, exp_queue, device, cfg, actor_processes, hub=Non
         target_net.load_state_dict(policy_net.state_dict())
         if average is not None:  # nothing of a checkpoint that broke halfway through loading stays in it
             average.load_state_dict(None, policy_net, 0)
+    check_relations(policy_net, cfg)  # before the actors get to see it
 
     def hand_out_weights():
         """The trained network and its average to the actors (shared memory / the cluster's workers)."""
@@ -1239,7 +1260,7 @@ def run_cluster_learner(cfg, shared_policy_net, gpu_device, resume=None, shared_
 # Without this, resuming it would finish it with today's defaults, i.e. as another experiment
 SETTINGS_BEFORE = {"WALK_TO_PLACES": False, "RESTART_SHARE": 0.0, "AVERAGE_WEIGHTS": 0.0, "VALUE_RESCALE": False,
                    "INSERTER_RUNG": False, "FACTORY_PAY": False, "STAGE4": False, "CELL_VIEW": 5, "RUN_UP": 0,
-                   "CONNECT_PAY": 0.0, "RARE_SHARE": 0.0}
+                   "CONNECT_PAY": 0.0, "RARE_SHARE": 0.0, "RELATIONS": "both"}
 
 
 def resume_plan(cfg):
@@ -1308,6 +1329,7 @@ def main(resume=False):
         moved = archive_autosaves(cfg.AUTOSAVE_PATH, getattr(cfg, "WEIGHTS_PATH", "jimbo_dqn_weights.pth"))
         if moved:
             print(f"[Master] New run: the previous autosave was moved to {moved}/ (Resume would have continued it).")
+    name_experiment(cfg)
 
     # Same id in every actor's CSV rows and the name of the run's metrics folder (inherited by spawn).
     # The OS tag keeps runs started at the same second on two machines apart once they are copied together.
@@ -1344,6 +1366,7 @@ def main(resume=False):
     print(f"[Master] Looking ahead: GAMMA {cfg.GAMMA} (~{1 / max(1 - cfg.GAMMA, 1e-9):.0f} steps), value rescaling "
           f"{'on' if getattr(cfg, 'VALUE_RESCALE', False) else 'off'}.")
     print(f"[Master] Picking a tile: he looks at {cfg.CELL_VIEW}x{cfg.CELL_VIEW} tiles around each one (CELL_VIEW).")
+    print(f"[Master] Relations in his graph: {cfg.RELATIONS} (RELATIONS). The run's name in the metrics: {cfg.EXPERIMENT_NAME}.")
     shared_policy_net = new_network(cfg).to(cpu_device)
     shared_policy_net.share_memory()
     shared_average = None  # the averaged network for the greedy evals (weight_average.py)

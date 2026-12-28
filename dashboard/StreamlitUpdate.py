@@ -367,12 +367,15 @@ def play_status():
     if not ps:
         st.caption("Starting the server...")
         return
+    score = f"production score **{ps['score']:,}**, " if "score" in ps else ""  # a play.py from before it had one
     st.success(f"**{os.path.basename(ps.get('weights', ''))}** on {ps.get('map')}: step {ps.get('step')} of "
-               f"{ps.get('max_steps')}, reward {ps.get('reward')}, {ps.get('episodes', 0)} episodes done")
+               f"{ps.get('max_steps')}, reward {ps.get('reward')}, {score}{ps.get('episodes', 0)} episodes done")
     if ps.get("last"):
         last = ps["last"]
+        score = (f", production score {last['score']:,} ({last['machines']:,} by machines), with the prices in FLE's code "
+                 f"{last['fle_score']:,} ({last['fle_machines']:,})") if "score" in last else ""
         st.caption(f"Last episode: {last['map']} reward {last['reward']}, working {last['working']}, "
-                   f"edges {last['edges']}, production {last['production']}")
+                   f"edges {last['edges']}, production (weighted) {last['production']}{score}")
     if ps.get("backend") == "docker":
         st.caption(f"Watch: Factorio > Multiplayer > Connect to address > `{ps.get('join')}` "
                    "(new server each map: reconnect after a map change)")

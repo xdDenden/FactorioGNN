@@ -75,6 +75,12 @@ below), and plays `MAX_TIMESTEPS` agent steps. Some training episodes go on from
   - `H_grid`: spatial neighbourhoods (everything in the same 10×10 tile cell),
   - `H_func`: functional links from `Edging.py`: belts, inserters, pipes, power wires and power supply areas,
     i.e. "what actually feeds what". It is only rebuilt when the set of buildings changes.
+- **Which of the two he gets to see** is a setting for my thesis (`RELATIONS`, from Dec 28 2026): `both` (default), `squares`,
+  `connections` or `none`. It changes nothing but the matrix the network gets: both are still built, because rewards, restarts
+  and metrics need the connections. Weights remember their variant, and `tools/play.py` builds the matching graph. Even with
+  `none` he isn't blind to neighbours: he sees the 9×9 tiles around the tile he picks, and stage, progress and next item in
+  every machine's features are partly computed from the connections. So a comparison shows what the graph adds on top of that
+  (details: `docs/next_steps_v2.md`, *RQ1*). `python tools/test_relations.py --show` prints the four matrices of one small factory.
 - **The view window** is 17×17 tiles around the player. Every positional action targets one of these 289 cells. This is to allow the agent to have a reach without encountering numeric variance issues.
 
 ### 3. The network
@@ -214,6 +220,23 @@ New columns: `inserters_worked`, `first_inserter_step`, `assembler_made_*`, `cir
 most machines in a row that hand things on by themselves (drill to furnace is 2, green circuits from there are 4). The
 dashboard's *Factory* preset has them in order.
 
+**Learning to aim** (from Dec 27 2026). After three runs with all of that, stage 3 was still stuck at 1 to 4% of the games from
+nothing: there is a tile where an inserter would connect a furnace and an assembler in a quarter of the time he has power, and 1
+of 317 inserters went there. The right decision hardly ever paid. Of 95 inserters that stood right 76 never got anything done,
+because he had stuffed the assembler by hand (then an inserter adds nothing), the power was gone or the furnace was empty. Two
+changes, each with its own switch:
+
+- **The connection pays** (`CONNECT_PAY`, 5 points, once per game), as soon as an inserter stands between a furnace and an
+  assembler that has power and needs its plates, whether it moves any yet or not. It's the link that already paid in stage 2,
+  one step further up. No rule and no nudge: he can still build it anywhere and has to find the spot himself.
+- **A memory for rare moments** (`RARE_SHARE`, `replay.RareMoments`). In the replay such a moment is 5 sequences of 75,000,
+  and gone after ~25 minutes. So the steps around every new rung from an assembler with power on, and around the first
+  connection, go into a small store of their own as well, which nothing else pushes out. Up to 20% of every batch comes from
+  there, the same for every kind of moment, however common it is. It's only ever his own games.
+
+New column: `first_connection_step`. The dashboard's *Factory* preset has the share of the games with an inserter in the right
+spot, *Replay* what comes out of the memory. `python tools/test_rare.py` checks the memory without a game.
+
 `python tools/test_factory.py` plays the whole way with a scripted player and his own legal actions, from the first power
 pole to green circuits, and then again from every save on the way: without a server in a made up world (~15 s), with
 `--live` on a real one (~2 min).
@@ -238,7 +261,8 @@ reached himself:
 - **Saving:** when a training episode reaches a new rung of the ladder below, the server saves the game right there
   (`/save_state`, ~0.1 s, ~370 KB). The newest `RESTART_KEEP` (3) saves per rung and map are kept in
   `restart_saves/<run id>/` on the learner, for all actors of the run.
-- **... and how he got there** (`RUN_UP`, from Dec 26 2026): a save at a rung only teaches what comes after it. So from stage 2
+- **... and how he got there** (`RUN_UP`, from Dec 26 2026, off again since Dec 27: run 20261226_002749 wasn't better with it): a
+  save at a rung only teaches what comes after it. With `RUN_UP` 40, from stage 2
   on the running game is remembered every 40 steps (~0.06 s), and when he reaches a new rung, the game as it was up to 40, 80,
   160 and 320 steps before goes in as well (folders `before_assembler_fed/`, `before_assembler_fed_x2/`, ...). One lucky hit
   becomes many tries at the step itself. No rule and no nudge, he can still do anything from there. He starts from close first,
@@ -389,6 +413,8 @@ copied to another machine as a whole.
 | `tools/test_dashboard.py` | Clicks through the dashboard without a browser: do the settings stick, are the live numbers right, does every chart draw |
 | `tools/test_view.py` | Checks how far he sees around a tile (`CELL_VIEW`), that old weights still play the same, and that he can learn an assembler's spot with it |
 | `tools/test_factory.py` | A scripted player goes from an assembler to green circuits, with `--live` on a real server |
+| `tools/test_relations.py` | Checks the four graph variants (`RELATIONS`): same game, same rewards and metrics, only the graph differs. `--show` prints it |
+| `tools/test_rare.py` | Checks the memory for rare moments (`RARE_SHARE`): what goes in, how much of a batch it is, and that a crash doesn't cost it |
 | `tools/factory_world.py` | A made up factory site under the real code: tries ideas for stage 3 and 4 in minutes, without a server |
 | `tools/play.py` | Watch trained weights play on their own server (the dashboard's Play section) |
 | `tools/graph_export.py` | Exports a running server's factory as a yEd graph (GraphML with icons) |
@@ -540,6 +566,17 @@ eval, default 0.02) and how many episodes. Join it in Factorio via Multiplayer >
 `localhost:35196` (GAME_PORT + 999; every map starts a new server, so reconnect after a map change). It runs
 next to a training without touching it; nothing it plays goes into the replay buffer or the metrics. Weights
 from an older version of the network (other features or actions) only play on the commit they were trained with.
+
+While he plays you can read Factorio's **production score** (FLE calls it "PS"): every 50 steps in the terminal and in the
+dashboard's Play section, from 0 at the start of each game. At the end of an episode it also says how much of it machines
+made, the rest he mined and crafted by hand. It only exists here, training doesn't know about it. Before you compare it:
+
+- FLE's code doesn't use the prices from their paper. For every further ingredient it takes a factor of 2, the paper (and
+  the game) 1.025, so a burner drill is worth 282 instead of 81. The number while he plays uses the paper's prices. The end
+  of an episode has both, the second one is the one to compare with FLE's results.
+- The game's own script would be wrong for him. Our servers have Space Age, which makes an iron plate cheaper than its ore,
+  and what he crafts by hand or gets out of trees and rocks isn't in the game's statistics. `tools/play.py` takes the prices
+  of the base game and adds the rest (`ProductionScore`).
 
 ### Linux without Docker
 
@@ -786,9 +823,12 @@ The ones you'll touch most:
 | `KIT_SCHEDULE` | starting kit mix over the run's progress, e.g. `0:full=1` = always the full kit (see *Starting kits*) |
 | `WALK_TO_PLACES`, `EXPLORE_WALK_TO` | `moveto` can go to the nearest X by name (off = only cells in view), and how many of the random walks do that |
 | `CELL_VIEW` | how many tiles around a tile he looks at when he picks one: 9 (default, = 9×9), 7 or 5 (as until Dec 25 2026) |
+| `RELATIONS` | which relations between his machines he gets to see (RQ1): `both` (default), `squares`, `connections` or `none` |
 | `INSERTER_RUNG`, `FACTORY_PAY`, `STAGE4` | from a fed assembler to green circuits: the first working inserter pays and is a place to practise from, plates pay less the more he has made, the fourth stage (all default on, off = as until Dec 24 2026) |
+| `CONNECT_PAY` | points for the first inserter between a furnace and an assembler that has power and needs its plates, once per game, whether it moves any yet or not (default 5, 0 = off as until Dec 26 2026) |
+| `RARE_SHARE` | how much of every batch, at most, comes from the memory for rare moments (default 0.2, 0 = off as until Dec 26 2026) |
 | `RESTART_SHARE`, `RESTART_STEPS`, `RESTART_KEEP` | restarts from saved game states: most of the steps they can get (0 = off, the default), their length, saves kept per rung and map |
-| `RUN_UP` | with restarts: every how many steps the running game is remembered, so the way to a new rung can be practised too, from up to 1, 2, 4 and 8 times that many steps before it (default 40, 0 = off as until Dec 25 2026) |
+| `RUN_UP` | with restarts: every how many steps the running game is remembered, so the way to a new rung can be practised too, from up to 1, 2, 4 and 8 times that many steps before it (default 0 = off; 40 in run 20261226_002749) |
 | `AUTOSAVE_INTERVAL_SEC`, `NUM_AUTOSAVES` | how often the learner saves, and how many rolling checkpoints are kept |
 | `CLUSTER_MODE`, `RUN_TOTAL_EPISODES`, `LEARNER_ADDRESS`, `WORKER_ACTORS` | cluster mode |
 

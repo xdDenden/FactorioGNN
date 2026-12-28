@@ -123,6 +123,11 @@ COLUMNS = [[
         S("CELL_VIEW", "How far he looks around a tile when he picks one to build on. 9 x 9 is just enough for assembler, "
                        "inserter, assembler. 5 x 5 = as before 25 Dec 2026, there the spot for an assembler was out of sight. "
                        "Weights remember their own view.", options={9: "9 x 9 tiles", 7: "7 x 7 tiles", 5: "5 x 5 tiles"}),
+        S("RELATIONS", "Which relations between his machines are in the graph he sees (RQ1): squares = who is near whom, "
+                       "connections = who is connected to whom. Rewards and metrics don't change. In every variant he still "
+                       "sees the tiles around the one he picks. Weights remember theirs.",
+          options={"both": "both (as always)", "squares": "only the squares", "connections": "only the connections",
+                   "none": "none"}),
         S("WALK_TO_PLACES", "He can walk to the nearest X by name (an ore, his furnace, his drill) in one decision. Off = only "
                             "to tiles in view, as before 23 Dec 2026."),
         (S("HIDDEN_DIM", "Size of the network that reads the factory.", low=16, step=16),

@@ -262,13 +262,21 @@ class Hub:
                 "evaluators": sorted(aid for aid in running if self.actors[aid]["eval_role"]),
                 "eval_sweep": self._sweep(), "stopping": self.stop}
 
-    # ---- workers (WORKER_API)
+    #  workers
     def hello(self, info):
         """First call of a worker. Returns the run's id and settings, or why it is refused."""
+        refused = None
         if info.get("fingerprint") != self.fingerprint:
-            return {"refused": "The training code on this worker differs from the learner's "
-                               f"(worker {info.get('fingerprint')}, learner {self.fingerprint}). "
-                               "Run 'git pull' in both notebooks (same branch) and start again."}
+            refused = ("The training code on this worker differs from the learner's "
+                       f"(worker {info.get('fingerprint')}, learner {self.fingerprint}). "
+                       "Run 'git pull' in both notebooks (same branch) and start again.")
+        elif info.get("started_with") != self.fingerprint:
+            #if an update to the code hasnt been amde
+            refused = ("This worker was started before the last 'git pull', so what it has in memory differs from the "
+                       "learner's code. Start it again: bash kubeflow/worker.sh stop, then start.")
+        if refused:
+            print(f"[Hub] Worker on {info.get('host', '?')} turned away. {refused}")
+            return {"refused": refused}
         if self.stop or self.budget_reached():
             return {"refused": "This run is finishing; waiting for the next one."}
         if not self.ready.wait(timeout=600):  # the learner is still loading its autosave

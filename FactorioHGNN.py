@@ -53,6 +53,10 @@ FEATURE_DIM = ENTITY_FEATURE_DIM + TASK_DIM
 CELL_VIEWS = (5, 7, 9)
 OLD_CELL_VIEW = 5  # weights that don't say which one they were trained with are from before Dec 25 2026
 
+# Which relations the network gets to see (Config.RELATIONS, pick_relations). Weights remember the place in this list, so a new
+# one goes at the end
+RELATIONS = ("both", "squares", "connections", "none")
+
 
 def create_grid_hypergraph(entities: List[Any], grid_size: int = 4) -> torch.Tensor:
     """
@@ -213,6 +217,25 @@ def write_task_block(node_features: torch.Tensor, stage: int, progress: float, g
     node_features[:, start + N_STAGE_SLOTS + 1 + goal] = 1.0
 
 
+def pick_relations(H_squares, H_connections, relations="both"):
+    """
+    The incidence matrix the network gets, out of the two kinds of relations: the squares (create_grid_hypergraph: who is near
+    whom) and the connections (create_functional_hypergraph: who is connected to whom). RQ1 of the thesis: which of them does he
+    need? "none" is one hyperedge with nobody in it, then only the skip connection is left of every convolution, and each
+    machine is described by itself alone. (The tile head sees the same tiles around a tile in every variant, but the machines
+    on them as they come out of the convolutions, see cells_of_nodes.)
+    """
+    if relations == "both":
+        return torch.cat([H_squares, H_connections], dim=1)
+    if relations == "squares":
+        return H_squares
+    if relations == "connections":
+        return H_connections.clone()  # the environment keeps the original for the next steps
+    if relations == "none":
+        return torch.zeros((H_squares.shape[0], 1))
+    raise ValueError(f"RELATIONS has to be one of {RELATIONS}, not {relations!r}")
+
+
 def hypergraph_adjacency(H):
     """
     Node-to-node mixing matrix of a hypergraph conv: A = D_v^-1 H D_e^-1 H^T, i.e. "average over my hyperedges of
@@ -362,8 +385,11 @@ class FactorioHGNN(nn.Module):
                  n_items: int = N_ITEM_TYPES,
                  cond_dim: int = 32,
                  cell_channels: int = 64,
-                 cell_view: int = 9):
+                 cell_view: int = 9,
+                 relations: str = "both"):
         super().__init__()
+        if relations not in RELATIONS:
+            raise ValueError(f"RELATIONS has to be one of {RELATIONS}, not {relations!r}")
 
         self.in_features = in_features
         self.hidden_dim = hidden_dim
@@ -402,6 +428,7 @@ class FactorioHGNN(nn.Module):
         self.cell_out = nn.Conv2d(cell_channels, 1, 1)
         self.register_buffer('cell_view', torch.tensor(int(cell_view)))  # goes along with the weights
         self.set_cell_view(cell_view)
+        self.register_buffer('relations', torch.tensor(RELATIONS.index(relations)))  # so does this. In words: self.sees
         yy, xx = torch.meshgrid(torch.linspace(-1, 1, GRID), torch.linspace(-1, 1, GRID), indexing='ij')
         self.register_buffer('cell_pos', torch.stack([xx, yy]), persistent=False)  # (2, GRID, GRID)
         self.rotation_head = nn.Sequential(
@@ -422,13 +449,21 @@ class FactorioHGNN(nn.Module):
         self.cell_conv[2].dilation = self.cell_conv[2].padding = (apart, apart)
         self.cell_view.fill_(tiles)
 
+    @property
+    def sees(self):
+        """Which relations these weights were trained with (RELATIONS). The graph has to be built with the same ones."""
+        return RELATIONS[int(self.relations)]
+
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         """
         The view comes with the weights: they'd still fit with another one, but he'd play nonsense. So old files (without
-        a note of it) keep playing as they were trained, whatever the settings say.
+        a note of it) keep playing as they were trained, whatever the settings say. The same goes for the relations, only
+        that the environment builds the graph: whoever loads weights to play them tells it (tools/play.py), and
+        train_dqn.check_relations notices if nobody did.
         """
         view = state_dict.setdefault(prefix + 'cell_view', torch.tensor(OLD_CELL_VIEW))
         self.set_cell_view(view)
+        state_dict.setdefault(prefix + 'relations', torch.tensor(0))
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def encode(self, x, H, hidden_state=None, mask=None):
