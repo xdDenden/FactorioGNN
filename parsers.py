@@ -136,6 +136,15 @@ def parse_transport_belt(t: str, kv: Dict[str, str]) -> Entity:
     return TransportBelt(type=t, **_pos(kv), rotation=_int(kv.get("rotation")))
 
 
+@register("wooden-chest")
+def parse_chest(t: str, kv: Dict[str, str]) -> Entity:
+    """What's in it goes where a drill says what it digs: the only place where the network can see that something is coal"""
+    e = default_parser(t, kv)
+    if kv.get("output_item"):
+        setattr(e, "mining_target", kv["output_item"])
+    return e
+
+
 # Same fields, so same parser
 register_many(["assembling-machine-2", "assembling-machine-3"])(parse_assembling_machine)
 register_many(["fast-transport-belt", "express-transport-belt"])(parse_transport_belt)

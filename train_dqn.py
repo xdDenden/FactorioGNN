@@ -39,7 +39,7 @@ import restarts
 from ActionMasking import get_action_masks
 from FactorioHGNN import FactorioHGNN
 from RunConfig import Config
-from checkpoints import load_checkpoint, save_checkpoint, autosave_actions, autosave_info, archive_autosaves
+from checkpoints import load_checkpoint, save_checkpoint, autosave_knows, autosave_info, archive_autosaves
 from curriculum import KitScheduler, eval_kit, parse_schedule, schedule_kits
 from dqn_update import pack_batch, start_update, UPDATE_STATS
 from mappings import BUILD, CONNECT, DECONSTRUCT, MOVETO, ID_TO_ACTION, cell_to_norm, get_available_items
@@ -83,7 +83,8 @@ def apply_mask_to_logits(logits, mask):
 def new_network(cfg):
     """An untrained network with this run's sizes. (Loaded weights bring their own cell view and relations, see FactorioHGNN.)"""
     return FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM, cell_view=cfg.CELL_VIEW,
-                        relations=cfg.RELATIONS, n_actions=CONNECT + bool(getattr(cfg, "CONNECT_ACTION", False)))
+                        relations=cfg.RELATIONS, n_actions=CONNECT + bool(getattr(cfg, "CONNECT_ACTION", False)),
+                        supply=bool(getattr(cfg, "SUPPLY", False)))
 
 
 # What a run is called in the metrics (EXPERIMENT_NAME) for each Config.RELATIONS, unless somebody has given it another name
@@ -109,6 +110,9 @@ def check_actions(net, cfg):
     has_it = bool(getattr(cfg, "CONNECT_ACTION", False))
     if net.can_connect != has_it:
         raise SystemExit(f"These weights were trained with CONNECT_ACTION = {net.can_connect}, but this run has {has_it}.")
+    supply = bool(getattr(cfg, "SUPPLY", False))
+    if net.has_supply != supply:
+        raise SystemExit(f"These weights were trained with SUPPLY = {net.has_supply}, but this run has {supply}.")
 
 
 def select_action(model, node_feats, H, hidden_state, epsilon, device, masks, deconstruct_weight=1.0, walk_to=0.2):
@@ -1269,7 +1273,8 @@ def run_cluster_learner(cfg, shared_policy_net, gpu_device, resume=None, shared_
 # Without this, resuming it would finish it with today's defaults, i.e. as another experiment
 SETTINGS_BEFORE = {"WALK_TO_PLACES": False, "RESTART_SHARE": 0.0, "AVERAGE_WEIGHTS": 0.0, "VALUE_RESCALE": False,
                    "INSERTER_RUNG": False, "FACTORY_PAY": False, "STAGE4": False, "CELL_VIEW": 5, "RUN_UP": 0,
-                   "CONNECT_PAY": 0.0, "RARE_SHARE": 0.0, "RELATIONS": "both", "CONNECT_ACTION": False}
+                   "CONNECT_PAY": 0.0, "RARE_SHARE": 0.0, "RELATIONS": "both", "CONNECT_ACTION": False,
+                   "SUPPLY": False}
 
 
 def resume_plan(cfg):
@@ -1303,11 +1308,11 @@ def resume_plan(cfg):
         if getattr(cfg, key) != value:
             changed[key] = (getattr(cfg, key), value)
             setattr(cfg, key, value)
-    # This one the autosave knows by itself, and with the wrong one its network wouldn't fit
-    n_actions = autosave_actions(cfg.AUTOSAVE_PATH) if run_info is None else None
-    if n_actions and cfg.CONNECT_ACTION != (n_actions > CONNECT):
-        changed["CONNECT_ACTION"] = (cfg.CONNECT_ACTION, n_actions > CONNECT)
-        cfg.CONNECT_ACTION = n_actions > CONNECT
+    # These the autosave knows by itself, and with the wrong ones its network wouldn't fit
+    for key, value in (autosave_knows(cfg.AUTOSAVE_PATH) if run_info is None else {}).items():
+        if getattr(cfg, key) != value:
+            changed[key] = (getattr(cfg, key), value)
+            setattr(cfg, key, value)
     if run_info is not None and run_finished(progress, vars(cfg), cfg.NUM_ACTORS):
         print(f"[Resume] Run {run_id} has played all its episodes already ({progress['episodes']:.0f}): nothing to "
               "finish. Use Start Train for a new run.")
@@ -1381,7 +1386,8 @@ def main(resume=False):
           f"{'on' if getattr(cfg, 'VALUE_RESCALE', False) else 'off'}.")
     print(f"[Master] Picking a tile: he looks at {cfg.CELL_VIEW}x{cfg.CELL_VIEW} tiles around each one (CELL_VIEW).")
     print(f"[Master] Relations in his graph: {cfg.RELATIONS} (RELATIONS). The run's name in the metrics: {cfg.EXPERIMENT_NAME}.")
-    print(f"[Master] Connecting as an action of its own: {'on' if cfg.CONNECT_ACTION else 'off'} (CONNECT_ACTION).")
+    print(f"[Master] Connecting as an action of its own: {'on' if cfg.CONNECT_ACTION else 'off'} (CONNECT_ACTION). "
+          f"Coal chests and electric drills: {'on' if cfg.SUPPLY else 'off'} (SUPPLY).")
     shared_policy_net = new_network(cfg).to(cpu_device)
     shared_policy_net.share_memory()
     shared_average = None  # the averaged network for the greedy evals (weight_average.py)

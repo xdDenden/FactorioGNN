@@ -77,9 +77,14 @@ class Config:
     # came out of it paid, and that was hardly ever anything, so he never learned to aim. 0 = off, as until then
     CONNECT_PAY: float = 5.0
     # CONNECT, a tenth action (connecting.py, docs/next_steps_v3.md): he picks an inserter, an assembler or a power pole, one of
-    # his machines and a side of it, and it gets built where it connects. From stage 3 on, BUILD stays as it is. Goes together
-    # with CONNECT_PAY. Off = there is no such action, for him and for the network. The weights remember it by their size
+    # his machines and a side of it, and it gets built where it connects. From stage 3 on, BUILD stays as it is. It worked without
+    # CONNECT_PAY (run 20261230_025908_linux). Off = there is no such action, for him and for the network. The weights remember it
     CONNECT_ACTION: bool = False
+    # Coal and ore without his hands (docs/next_steps_v3.md, idea 2), from stage 3 on: he can make a wooden chest, and a drill on the
+    # coal fills it. Electric drills that drop into a furnace count, and their plates pay on a count of their own. He can walk to
+    # the nearest tree and to his chest by name, and CONNECT can also place an electric drill and a chest. Off = as before, not
+    # even his electric drills count. The weights remember it
+    SUPPLY: bool = False
     # How many of the RANDOM walks go to such a place, the rest to a random cell in view. Drawn evenly over the names it
     # would be up to 6 of 7, and every one takes him ~10 steps away from whatever he was building
     EXPLORE_WALK_TO: float = 0.2

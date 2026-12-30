@@ -199,7 +199,7 @@ if __name__ == "__main__":
         else:
             print(f"Found {len(nodes_data)} entities, calculating edges...")
             # Exactly the env's edge logic (it scans the bounding boxes once more itself)
-            edges_data = Edging.translateEntitesToEdges(receiver) or []
+            edges_data = Edging.translateEntitesToEdges(receiver, supply=cfg.SUPPLY) or []
             create_factorio_graphml(nodes_data, edges_data, 'yED_Factory.graphml')
 
     except Exception as e:

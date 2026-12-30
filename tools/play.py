@@ -59,7 +59,7 @@ T.STOP_TRAIN_FILE = STOP_PLAY_FILE
 # a 2.0.72 server WITHOUT Space Age. Our servers have it, and there plates can come from lava: an iron plate would be worth less
 # (2.44) than the ore in it (3.1), and smelting would cost him points
 PRICES = {
-    "iron-ore": 3.1, "copper-ore": 3.6, "coal": 3, "stone": 2.4, "wood": 3.2, "raw-fish": 100, "water": 0.001,
+    "iron-ore": 3.1, "copper-ore": 3.6, "coal": 3, "stone": 2.4, "wood": 3.2, "raw-fish": 100, "wooden-chest": 7.4258, "water": 0.001,
     "steam": 0.0001, "crude-oil": 0.2, "iron-plate": 5.6267, "copper-plate": 6.3229, "steel-plate": 43.1613,
     "stone-brick": 7.9441, "iron-gear-wheel": 12.6136, "iron-stick": 3.1876, "copper-cable": 3.5582,
     "electronic-circuit": 18.3459, "storage-tank": 361.6696, "transport-belt": 10.0221, "fast-transport-belt": 78.3839,
@@ -213,14 +213,16 @@ def newest_weights():
 def load_policy(path, cfg):
     """
     A plain state_dict (jimbo_dqn_weights_*.pth) or a full checkpoint (autosave*.pth): its averaged network, or its
-    'policy_net' if it has none (weight_average.py). cfg gets the actions they were trained with (CONNECT_ACTION).
+    'policy_net' if it has none (weight_average.py). cfg gets what they were trained with (CONNECT_ACTION, SUPPLY).
     """
     obj = torch.load(path, map_location="cpu", weights_only=False)
     state = obj
     if isinstance(obj, dict) and "policy_net" in obj:
         state = obj["average"]["net"] if obj.get("average") else obj["policy_net"]
     cfg.CONNECT_ACTION = len(state.get("action_head.2.bias", ())) > CONNECT  # one output more than without it
-    model = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM, n_actions=CONNECT + cfg.CONNECT_ACTION)
+    cfg.SUPPLY = "supply" in state
+    model = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM, n_actions=CONNECT + cfg.CONNECT_ACTION,
+                         supply=cfg.SUPPLY)
     try:
         model.load_state_dict(state)
     except RuntimeError as e:
@@ -271,7 +273,7 @@ def main(argv=None):
     cfg.RELATIONS = model.sees  # the graph is built like the one they were trained with, whatever the settings say
     print(f"[Play] Weights: {weights} (saved {time.strftime('%d.%m. %H:%M', time.localtime(os.path.getmtime(weights)))}), "
           f"epsilon {args.epsilon}, looks at {model.cell_view}x{model.cell_view} tiles to pick one, relations: {model.sees}"
-          + (", can connect" if model.can_connect else ""))
+          + (", can connect" if model.can_connect else "") + (", knows coal chests" if model.has_supply else ""))
 
     maps = T.MapScheduler(cfg.SAVES_POOL, maps=[args.map] if args.map else None)
     actor = Actor.ActorWorker(PLAY_SLOT, cfg)

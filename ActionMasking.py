@@ -17,7 +17,7 @@ from typing import List, Dict, Tuple, Optional, Set
 import numpy as np
 
 from OrePatchDetector import OrePatchDetector
-from mappings import (ITEM_MAP, ACTION_MAP, MACHINE_NAME_MAP, INSERT_MAP, GRID,
+from mappings import (ITEM_MAP, ACTION_MAP, MACHINE_NAME_MAP, INSERT_MAP, GRID, CHEST,
                       MOVETO, MINE, CRAFT, BUILD, INSERT_INTO, TAKE, CHANGE_RECIPE, WAIT, DECONSTRUCT, CONNECT)
 
 # Recipes the player can hand craft (ingredients per ONE craft), plus the assembler-only ones at the bottom
@@ -142,7 +142,7 @@ LOCKED_UNTIL_STAGE3 = {
     "electric-mining-drill", "assembling-machine-1", "assembling-machine-2",
     "burner-inserter", "inserter", "long-handed-inserter", "fast-inserter", "bulk-inserter",
     "transport-belt", "underground-belt", "splitter", "fast-transport-belt", "fast-underground-belt",
-    "fast-splitter",
+    "fast-splitter", CHEST,
 }
 # Never craftable or buildable for now: making power is not his job yet (stage 3 hands him an energy interface),
 # and these were the side roads of run 20261216_024615_linux (2.5k boilers, 1k steam engines that never ran).
@@ -156,8 +156,9 @@ RECIPE_MACHINES = {"assembling-machine-1", "assembling-machine-2"}
 MINING_DRILLS = {"burner-mining-drill", "electric-mining-drill"}
 OIL_EXTRACTORS = {"pumpjack"}
 
-# Recipes that exist in RECIPES but can't be set in an assembling machine (chemical plant / fluids)
-NON_ASSEMBLER_RECIPES = {"sulfur", "plastic-bar", "solid-fuel", "empty-barrel"}
+# Recipes that exist in RECIPES but can't be set in an assembling machine (chemical plant / fluids). And the chest, which could:
+# two pieces of wood, he doesn't need a machine for that
+NON_ASSEMBLER_RECIPES = {"sulfur", "plastic-bar", "solid-fuel", "empty-barrel", CHEST}
 
 # --- Insert compatibility (which machine accepts which item) ---
 # Fuel item -> stack size. Burner fuel inventories have a single slot, so one stack is the cap.
@@ -276,7 +277,8 @@ def get_action_masks(
         placeable: Optional[Dict[int, np.ndarray]] = None,
         power_tier: bool = True,
         walk_places: Optional[Dict[int, Tuple[float, float]]] = None,
-        connect: Optional[Dict[int, Dict[int, Dict[int, Tuple[int, int, int]]]]] = None
+        connect: Optional[Dict[int, Dict[int, Dict[int, Tuple[int, int, int]]]]] = None,
+        chest_tiles: Optional[Set[Tuple[int, int]]] = None
 ):
     """
     entities:        raw entity dicts from /scan_entities (machine_name, x, y, contents, recipe, ...)
@@ -299,6 +301,9 @@ def get_action_masks(
                      only cells in view
     connect:         what CONNECT can do right now, {item_id: {cell of a machine: {side: ...}}} (connecting.spots). None = this run
                      doesn't have that action, then n_actions is 9 and connect_sides isn't there
+    chest_tiles:     the tiles where a drill of his drops coal. A chest can only go there, he can put nothing into it himself. From
+                     stage 3 on, and one at a time: he makes a new one when he has placed the last one. None = this run has no
+                     chests (Config.SUPPLY)
 
     Returns (action_mask, item_mask, spatial_mask, item_spatial, item_rotations[, connect_sides]).
       action_mask  [n_actions]            legal actions
@@ -326,6 +331,8 @@ def get_action_masks(
     py = player_info.get('pos', {}).get('y', 0)
 
     unlocked_set = (set(available_items) if available_items else set()) - LOCKED_FOR_NOW
+    if chest_tiles is not None and not inventory.get(CHEST, 0):  # (the game has them from the start)
+        unlocked_set.add(CHEST)
     if not power_tier:  # before stage 3: no crafting of what's locked (and no building it, see BUILD)
         unlocked_set -= LOCKED_UNTIL_STAGE3
 
@@ -346,7 +353,7 @@ def get_action_masks(
         if not (locked_pickups and (e['x'], e['y']) in locked_pickups):
             pickup_grid[gy, gx] = True
         name = e.get('machine_name', e.get('name', ''))
-        if name in INSERT_MAP:
+        if name in INSERT_MAP or name == CHEST:  # (machine_accepts never lets anything into a chest)
             insertable_cells[gy * grid_steps + gx] = e
         # Recipes only on assemblers with power (an unpowered one can't make anything, whatever its recipe), and
         # not on one whose recipe was just set
@@ -474,6 +481,12 @@ def get_action_masks(
             cells = miner_spatial_mask if player_near_ore_center else None
         elif item_name in OIL_EXTRACTORS:
             cells = pumpjack_spatial_mask if player_near_oil else None
+        elif item_name == CHEST:
+            cells = np.zeros(grid_size, dtype=bool)
+            for x, y in chest_tiles or ():
+                if 0 <= x - b_min_x < grid_steps and 0 <= y - b_min_y < grid_steps:
+                    cells[int((y - b_min_y) * grid_steps + x - b_min_x)] = True
+            cells &= regular_spatial_mask
         else:
             cells = regular_spatial_mask
         if cells is None:

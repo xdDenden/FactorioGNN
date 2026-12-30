@@ -386,7 +386,8 @@ class FactorioHGNN(nn.Module):
                  cond_dim: int = 32,
                  cell_channels: int = 64,
                  cell_view: int = 9,
-                 relations: str = "both"):
+                 relations: str = "both",
+                 supply: bool = False):
         super().__init__()
         if relations not in RELATIONS:
             raise ValueError(f"RELATIONS has to be one of {RELATIONS}, not {relations!r}")
@@ -429,6 +430,8 @@ class FactorioHGNN(nn.Module):
         self.register_buffer('cell_view', torch.tensor(int(cell_view)))  # goes along with the weights
         self.set_cell_view(cell_view)
         self.register_buffer('relations', torch.tensor(RELATIONS.index(relations)))  # so does this. In words: self.sees
+        if supply:  # and this, but only if it's on: without it the files look like they always did
+            self.register_buffer('supply', torch.tensor(1))
         yy, xx = torch.meshgrid(torch.linspace(-1, 1, GRID), torch.linspace(-1, 1, GRID), indexing='ij')
         self.register_buffer('cell_pos', torch.stack([xx, yy]), persistent=False)  # (2, GRID, GRID)
         self.rotation_head = nn.Sequential(
@@ -453,6 +456,11 @@ class FactorioHGNN(nn.Module):
     def can_connect(self):
         """Was it trained with the action connect (Config.CONNECT_ACTION)? Then it needs masks and an environment with it."""
         return self.n_actions > CONNECT
+
+    @property
+    def has_supply(self):
+        """Was it trained with Config.SUPPLY? Otherwise it has never seen a chest or a drill that feeds one."""
+        return 'supply' in self._buffers
 
     @property
     def sees(self):

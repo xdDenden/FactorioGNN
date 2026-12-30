@@ -156,6 +156,12 @@ LABELS = {
     "connected": ("Episodes with an inserter in the right spot", ".1%"),  # from 27 Dec 2026
     "first_connection_step": ("First inserter in the right spot at step", ".0f"),
     "connect_steps": ("Steps he could have connected something in", ".0f"),  # CONNECT_ACTION, from 29 Dec 2026
+    # coal and ore without his hands (SUPPLY, from 30 Dec 2026)
+    "coal_mine": ("Episodes where a drill gets coal into a chest", ".1%"),
+    "chest_coal": ("Coal he takes out of chests", ".0f"),
+    "electric_fed": ("Episodes where an electric drill feeds a furnace", ".1%"),
+    "electric_plates": ("Plates from electric drills", ".0f"),
+    "dug_coal": ("Coal he digs by hand", ".0f"),
     "chain_depth": ("Machines in a row that work together", ".2f"),
     "circuits_chained": ("Circuits with cable from the next assembler", ".2f"),
     **{f"assembler_made_{i}": (f"Made by his assemblers: {n}", ".1f")
@@ -174,6 +180,10 @@ PRESETS = {
     "Factory": ["reached_powered", "reached_assembler_ran", "inserter_moved", "connected", "reached_assembler_fed", "stage3_done",
                 "reached_cables_made", "reached_cables_fed", "stage4_done", "chain_depth", "assembler_auto_products",
                 "circuits_chained"],
+    # Coal and ore without his hands, only in runs with SUPPLY (from 30 Dec 2026)
+    "Supply": ["coal_mine", "chest_coal", "dug_coal", "gained_iron-ore", "electric_fed", "electric_plates",
+               "auto_products_iron-plate", "auto_products_copper-plate", "drill_steps_no_fuel", "furnace_steps_no_fuel",
+               "furnace_steps_no_input", "assembler_auto_products"],
     # Reverse curriculum (from 23 Dec 2026): how far he gets from nothing, and how often he gets further from each rung
     "Restarts": ["best_level"] + [f"further_from_{r}" for r in RUNGS if r != LAST_RUNG],
     # The two steps that were stuck, from shortly before they worked, from longer before, and from their rung (from 26 Dec 2026)
@@ -223,7 +233,8 @@ SHAPING = ["reward_edge_shaping", "reward_working_shaping",                     
            "reward_idle_wait",                                                       # from mid Dec 2026
            "reward_surplus_mine", "reward_deconstruct", "reward_chain_bonus",        # from 16 Dec 2026
            "reward_stage_progress", "reward_stage_bonus",                            # from 18 Dec 2026
-           "reward_connection"]                                                      # from 27 Dec 2026
+           "reward_connection",                                                      # from 27 Dec 2026
+           "reward_supply"]                                                          # from 30 Dec 2026
 # Failure rates are pooled (all failures / all attempts): {rate column: attempts column}
 POOLED = {"failed_action_rate": "steps", **{f"fail_rate_{a}": f"actions_{a}" for a in ACTIONS},
           "walk_right_rate": "ore_walks_told"}
@@ -262,6 +273,10 @@ HELP = {"reward_core": "Failures, crafting, milestones and production only, so r
         "share_connect": "The action connect (CONNECT_ACTION): an inserter, an assembler or a pole that goes where it connects to "
                          "one of his machines. Only from stage 3 on, and only while that's possible (connect_steps). From 29 Dec "
                          "2026.",
+        "coal_mine": "Share of the episodes in which a drill on the coal got something into a chest behind it. With SUPPLY that's the "
+                     "way out of digging it by hand: 5 coal in the drill, 33 in the chest. From 30 Dec 2026.",
+        "electric_plates": "Plates from furnaces that an electric drill drops into. They need power and no coal for the drill, and "
+                           "pay on a count of their own. From 30 Dec 2026, only with SUPPLY.",
         "learner_rare_share": "How much of what the learner trains on comes from the memory for rare moments. RARE_SHARE is the "
                               "most it can be, with only a few moments in there it's less. From 27 Dec 2026.",
         "chain_depth": "The most machines in a row that hand things on by themselves and have worked: drill -> furnace is "
@@ -587,6 +602,11 @@ def _derived(df):
         before = (df["source"] == "restart") & (df["first_connection_step"] == 0)
         df["connected"] = df["first_connection_step"].notna().astype(float).where(
             df["reward_connection"].notna() & ~before & ~run_up)
+    if "chest_coal" in df:  # (only runs with SUPPLY)
+        for rate, step in (("coal_mine", "first_coal_mine_step"), ("electric_fed", "first_electric_step")):
+            before = (df["source"] == "restart") & (df[step] == 0)
+            df[rate] = df[step].notna().astype(float).where(df["chest_coal"].notna() & ~before & ~run_up)
+        df["dug_coal"] = df["gained_coal"] - df["chest_coal"].fillna(0)
 
     steps = [c for c in df if c.startswith("goal_steps_")]
     if steps:

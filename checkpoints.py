@@ -37,6 +37,7 @@ import time
 
 import torch
 
+from mappings import CONNECT
 from replay import SEQ_FORMAT_VERSION
 
 MIN_FREE_DISK_GB = 5.0  # never let an autosave take the disk below this (Docker/Factorio need space too)
@@ -279,16 +280,17 @@ def autosave_info(base_path):
     return note
 
 
-def autosave_actions(base_path):
-    """How many actions the network in the newest readable autosave has (Config.CONNECT_ACTION: one more), None: there is none."""
+def autosave_knows(base_path):
+    """The settings one can tell from the network in the newest readable autosave: {setting: value}, {} if there is none."""
     stem, ext = os.path.splitext(base_path)
     rolling = sorted(glob.glob(f"{stem}_u*{ext}"), key=os.path.getmtime, reverse=True)
     for path in rolling + [base_path]:  # (the rolling ones are small)
         try:
-            return len(torch.load(path, map_location="cpu", weights_only=False)["policy_net"]["action_head.2.bias"])
+            net = torch.load(path, map_location="cpu", weights_only=False)["policy_net"]
+            return {"CONNECT_ACTION": len(net["action_head.2.bias"]) > CONNECT, "SUPPLY": "supply" in net}
         except Exception:  # noqa: BLE001 - damaged files raise all sorts of things, load_checkpoint tells about them
             continue
-    return None
+    return {}
 
 
 def archive_autosaves(base_path, weights_path, archive_root="old_runs"):

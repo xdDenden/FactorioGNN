@@ -53,6 +53,17 @@ local function add_inventory_info(entity, entity_data)
         entity_data.output_count = inv_count(entity.get_inventory(defines.inventory.assembling_machine_output))
     elseif entity.type == "lab" then
         entity_data.input_count = inv_count(entity.get_inventory(defines.inventory.lab_input))
+    elseif entity.type == "container" then
+        local inside = entity.get_inventory(defines.inventory.chest)
+        entity_data.output_count = inv_count(inside)
+        entity_data.output_item = inv_first_item(inside)
+    end
+end
+
+-- His chests, added to a scan's list. Only his own ones: a map can have chests that nobody built (the crashed ship)
+local function add_his_chests(surface, radius, entities)
+    for _, chest in pairs(surface.find_entities_filtered{position = {0, 0}, radius = radius, name = "wooden-chest", force = "AI"}) do
+        entities[#entities + 1] = chest
     end
 end
 
@@ -86,6 +97,7 @@ local function scan_entities()
             "electric-energy-interface"  -- stage 3's power source (/power_tier)
 		}
 	}
+    add_his_chests(surface, 128, entities)
 
     for _, entity in pairs(entities) do
         local entity_data = {}
@@ -256,6 +268,7 @@ local function scan_entities_boundingboxes()
             "electric-energy-interface"  -- stage 3's power source (/power_tier)
 		}
 	}
+	add_his_chests(surface, 10000, entities)
 
 	for _, entity in pairs(entities) do
         local entity_data = {}
@@ -388,7 +401,7 @@ local AI_RESEARCH_QUEUE = {
 
 
 local buildings = {
-  "storage-tank",
+  "wooden-chest",  -- (was the storage tank, see mappings.py)
   "transport-belt",
   "fast-transport-belt",
   "underground-belt",
@@ -423,7 +436,7 @@ local buildings = {
 -- Item-Liste
 local item_list = {
     [0] = "none",
-    [1] = "storage-tank",
+    [1] = "wooden-chest",
     [2] = "transport-belt",
     [3] = "fast-transport-belt",
     [4] = "underground-belt",
@@ -1368,7 +1381,11 @@ commands.add_command("take", "Take items from machine: /take <x> <y>", function(
                     local inserted = character.insert{name = item_name, count = item_count}
 
                     if inserted > 0 then
-                        stack.clear()
+                        if machine.type == "container" and inserted < item_count then
+                            stack.count = item_count - inserted  -- his pockets are full, the rest stays in the chest
+                        else
+                            stack.clear()
+                        end
                         game.print("Took " .. inserted .. "x " .. item_name .. " from " .. machine.name)
                         items_taken = true
                     end

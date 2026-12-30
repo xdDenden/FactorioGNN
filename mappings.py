@@ -10,6 +10,9 @@ Id tables shared by everything: Python, the network and the Lua mod all have to 
     ACTION_MAP         the 9 actions of the action head, and connect (only with Config.CONNECT_ACTION)
     RESEARCH_*         what each technology unlocks (for the craft masks)
 
+Number 1 was the storage tank until Dec 30 2026. Nobody ever had one, so the wooden chest (Config.SUPPLY) could move in there:
+the tables keep their size, and weights from before still fit.
+
 Index 0 of STATUS/MINING_TARGET/RECIPE doubles as "not reported / none / unknown". FactorioHGNN puts nodes
 without that field there, so no real category has to be the stand-in (that used to be the LAST index, which is
 a real value: not_plugged_in, crude-oil, chemical-science-pack).
@@ -58,7 +61,7 @@ STATUS_MAP: Dict[int, int] = {
 
 MACHINE_NAME_MAP: Dict[str, int] = {
     "none": 0,
-    "storage-tank": 1,
+    "wooden-chest": 1,
     "transport-belt": 2,
     "fast-transport-belt": 3,
     "underground-belt": 4,
@@ -105,7 +108,7 @@ MINING_TARGET_MAP: Dict[str, int] = {
 # Index 0 = no recipe set / no recipe at all. 31..36 are unused (gaps are fine, the one-hot is just sized by the max)
 RECIPE_MAP: Dict[str, int] = {
     "none": 0,
-    "storage-tank": 1,
+    "wooden-chest": 1,
     "transport-belt": 2,
     "fast-transport-belt": 3,
     "underground-belt": 4,
@@ -154,7 +157,7 @@ RECIPE_MAP: Dict[str, int] = {
 # Also the ids of the RCON commands, see the module docstring
 ITEM_MAP: Dict[str, int] = {
     "none": 0,
-    "storage-tank": 1,
+    "wooden-chest": 1,
     "transport-belt": 2,
     "fast-transport-belt": 3,
     "underground-belt": 4,
@@ -210,6 +213,8 @@ ITEM_MAP: Dict[str, int] = {
     # Stage 3's power source (stages.py, control.lua /power_tier): he gets ONE when stage 2 is done. Not a recipe
     "electric-energy-interface": 52,
 }
+
+CHEST = "wooden-chest"  # Config.SUPPLY: he can only take something out of it, what goes in is a drill's job
 
 # Machines /insert_into and /take can target (the masks only offer these cells)
 INSERT_MAP: Dict[str, int] = {

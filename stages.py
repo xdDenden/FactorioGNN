@@ -40,6 +40,7 @@ assembler ever. I didnt want to do this as it feels like cheating but well here 
 from collections import Counter
 
 from ActionMasking import RECIPES, RECIPE_YIELD, NOT_HAND_CRAFTABLE, LOCKED_UNTIL_STAGE3  # noqa: F401
+from mappings import CHEST
 
 STAGES = ("gather", "automate", "assemble", "circuits")
 N_STAGES = len(STAGES)  # stage index 0..3 while working on it, one more once everything is done (StageTracker.n)
@@ -74,6 +75,7 @@ RAW = {"iron-ore", "copper-ore", "stone", "coal", "wood"}                       
 METALS = (("iron-ore", "iron-plate"), ("copper-ore", "copper-plate"))  # stage 2 wants a chain for each
 METAL_SHARE = 0.45  # of stage 2's progress, for each metal's chain (the other 0.1: having the drills)
 KIT_FUEL = 2  # coal a new chain needs at least: one for the drill, one for the furnace
+CHEST_COAL = 10  # coal in his chests that's worth the way there (Config.SUPPLY)
 FUEL_VALUE = {"coal": 1.0, "wood": 0.5}  # in coal (4 MJ vs 2 MJ)
 ASSEMBLERS = {"assembling-machine-1", "assembling-machine-2"}
 INSERTERS = {"burner-inserter", "inserter", "long-handed-inserter", "fast-inserter"}
@@ -153,14 +155,19 @@ class StageTracker:
         assembler_made    {recipe: items} his assemblers made this episode (hand-fed counts)
         cables_fed        an inserter hands cable from one assembler to another one that makes circuits
         chained           circuits made that way this episode
+    and with Config.SUPPLY:
+        chest_coal        pieces of coal in his chests
+        coal_drill        a drill of his stands on coal, coal_mine: ... and drops it into a chest
 
     n_stages: how many stages this run has, 3 = without stage 4 (Config.STAGE4 False).
     inserter_rung: Config.INSERTER_RUNG. The next item is the inserter in his hands as long as nothing feeds the assembler.
+    supply: Config.SUPPLY. If coal is short, the next item can be what a coal mine still needs, or the chest it's in.
     """
 
-    def __init__(self, n_stages=N_STAGES, inserter_rung=True):
+    def __init__(self, n_stages=N_STAGES, inserter_rung=True, supply=False):
         self.n = int(n_stages)
         self.inserter_rung = bool(inserter_rung)
+        self.supply = bool(supply)
         self.stage = 0
         # Records per stage, one per PART of its goal (stage 1: iron, stone, fuel). A new record of a part pays,
         # and the parts don't offset each other: with one record over the sum, the coal he burns to smelt took
@@ -266,7 +273,7 @@ class StageTracker:
         if self._owned(s, "stone-furnace") == 0:
             return next_missing("stone-furnace", dict(s["inv"])) or "stone-furnace"
         if self._fuel(s) == 0 and not s["furnace_fuelled"]:
-            return "coal"
+            return self._coal(s)
         # Any furnace with something in it used to count. After stage 2 that said "iron plate" while only copper was
         # smelting: ~98% of the steps in games without running iron (run 20261223_190131_linux)
         smelting = plate in s["plates_in"] if self.n > 3 else s["furnace_busy"]
@@ -303,7 +310,29 @@ class StageTracker:
         ore = SMELTED[plate]
         if s["inv"].get(plate, 0) > 0:
             return plate
-        return "coal" if ore in s["built"] and ore not in s["running"] else self._smelt(plate, s)
+        return self._coal(s) if ore in s["built"] and ore not in s["running"] else self._smelt(plate, s)
+
+    def _coal(self, s):
+        """
+        A machine has no fuel. "coal" is both, getting some and putting it in. With Config.SUPPLY, from stage 3 on, it can be the
+        chest if there is some in one, or the next thing for a drill on the coal with a chest behind it, but only if he has
+        everything for that on him already (he's never sent off to collect wood while his furnaces are cold), and only if he has
+        no coal on him or stands at the coal anyway. In 13 recorded games he had 10 or more pieces on him in 4 of 5 of these
+        moments: they have to go in first.
+        """
+        if not self.supply or self.stage < POWER_STAGE or s["inv"].get("coal", 0) >= KIT_FUEL and "coal" not in s["at_ore"]:
+            return "coal"
+        if s["chest_coal"] >= CHEST_COAL:
+            return CHEST
+        if s["coal_mine"]:
+            return "coal"  # it's dry (or has just been set up)
+        drill, have = "burner-mining-drill", dict(s["inv"])
+        todo = [item for item in ((CHEST,) if s["coal_drill"] else (CHEST, drill)) if not have.get(item, 0)]
+        if any(next_missing(item, have) is not None for item in todo):  # (what the first one needs is gone for the second)
+            return "coal"
+        if todo:
+            return todo[0]
+        return CHEST if s["coal_drill"] else drill if "coal" in s["at_ore"] else "coal"
 
     def _circuit_goal(self, s):
         """Stage 4: two assemblers with power, one set to cable and one to circuits, an inserter, then the plates."""
@@ -349,7 +378,7 @@ class StageTracker:
         if k == 3:
             return self._circuit_goal(s)
         if "iron-ore" in s["built"] and "iron-ore" not in s["running"]:  # the assembler's plates come from there
-            return "coal"
+            return self._coal(s)
         if not any(s["placed"].get(a, 0) for a in ASSEMBLERS):
             if any(s["inv"].get(a, 0) for a in ASSEMBLERS):
                 return "assembling-machine-1"

@@ -17,6 +17,9 @@ from typing import Any
 # furnace placed on the drop point never got an edge (3 of 4 legal setups found in the live test). Every missed one
 # was invisible to the working-edge reward, the hand-fed/automated split and the functional hypergraph >_<
 BURNER_DRILL_DROP = {0: (-0.5, -1.3), 4: (1.3, -0.5), 8: (0.5, 1.3), 12: (-1.3, 0.5)}
+# The electric one is three tiles wide and does drop straight ahead (measured the same way, Dec 30 2026)
+DRILL_DROP = {"burner-mining-drill": BURNER_DRILL_DROP,
+              "electric-mining-drill": {0: (0.0, -1.85), 4: (1.85, 0.0), 8: (0.0, 1.85), 12: (-1.85, 0.0)}}
 
 
 def get_search_coords(x, y, rotation, distance=1):
@@ -48,7 +51,7 @@ def find_edges(machine_list, check_from, check_to, max_distance=1, strict_rotati
       is_inserter          pickup tile in front -> inserter -> drop tile behind (long-handed: 2 tiles)
       is_pipe_to_ground    pipe-to-ground pairs (underground, up to max_distance) and touching entrances
       is_underground_belt  underground belt pairs, up to max_distance
-      is_burner_miner      a burner drill's drop point (BURNER_DRILL_DROP) into a furnace or belt
+      is_burner_miner      a drill's drop point (DRILL_DROP) into a furnace, belt or chest
       (none)               the next tile(s) ahead in the facing direction; strict_rotation = same direction only,
                            otherwise side-loading (+-90 degrees) counts too; check_selection_box = the target's
                            box has to cover that tile (multi-tile targets)
@@ -173,7 +176,7 @@ def find_edges(machine_list, check_from, check_to, max_distance=1, strict_rotati
             x, y, rotation = machine['x'], machine['y'], machine['rotation']
 
             # Where the drill really drops its ore (see BURNER_DRILL_DROP), not "2 tiles straight ahead"
-            dx, dy = BURNER_DRILL_DROP.get(rotation, (0.0, 0.0))
+            dx, dy = DRILL_DROP[machine['machine_name']].get(rotation, (0.0, 0.0))
             sx, sy = x + dx, y + dy
 
             for other in valid_targets:
@@ -487,10 +490,12 @@ def find_ground_pipe_pipe_edges(machine_list):
 
 
 # ---------------------------------------------------------------- everything at once
-def translateEntitesToEdges(reciever, raw_entities=None) -> list[Any] | None:
+def translateEntitesToEdges(reciever, raw_entities=None, supply=False) -> list[Any] | None:
     """
     All functional edges of the current factory. Uses raw_entities when they already carry selection boxes
     (the env's /scan_entities does), otherwise asks the server via /scan_entities_boundingboxes.
+    supply (Config.SUPPLY): also an electric drill that drops into a furnace, and any drill that drops into a chest. Until
+    Dec 30 2026 nobody noticed the first one (only onto belts), so his electric drills counted for nothing.
     """
     if raw_entities and len(raw_entities) > 0 and 'selection_box' in raw_entities[0]:
         machines = raw_entities
@@ -520,6 +525,10 @@ def translateEntitesToEdges(reciever, raw_entities=None) -> list[Any] | None:
     all_edges.extend(find_edges(machines, check_from=('burner-mining-drill',),
                                 check_to=('stone-furnace', 'transport-belt', 'fast-transport-belt',
                                           'express-transport-belt'), max_distance=1, is_burner_miner=True))
+    if supply:
+        all_edges.extend(find_edges(machines, check_from=('electric-mining-drill',), check_to=('stone-furnace',),
+                                    is_burner_miner=True))
+        all_edges.extend(find_edges(machines, check_from=tuple(DRILL_DROP), check_to=('wooden-chest',), is_burner_miner=True))
 
     all_edges.extend(find_belt_to_splitter_edges(machines))
 

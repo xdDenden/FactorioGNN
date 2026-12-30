@@ -91,13 +91,13 @@ pick an action **autoregressively**:
 
 1. **action** (9): `moveto, mine, craft, build, insert_into` (5 fuel or 10 of anything else per action),
    `take, change_recipe, wait, deconstruct` (picks one of his buildings back up, contents and all, but not one he
-   placed in the last 100 steps)
+   placed in the last 100 steps). With `CONNECT_ACTION` there's a tenth one, `connect` (see *Connecting*)
 2. **item** (53), conditioned on the action. For `moveto` it's where to go: "a cell in view", or the nearest stone, coal,
    iron ore, copper ore or machine of his by name (see *Walking to a place*)
 3. **map cell** (17×17), scored per cell: every node's embedding is placed on the view cell it stands on, the
    [LSTM state, action, item] vector is added to every cell, and two 3×3 convolutions score each cell from what
    is on it and around it
-4. **rotation** (4), conditioned on action, item and the chosen cell
+4. **rotation** (4), conditioned on action, item and the chosen cell. For `connect` it's the side of the machine
 
 `ActionMasking.py` removes everything the game would reject before the network chooses: only craftable
 recipes (intermediates included: 9 plates + 5 stone can craft a burner drill, the game makes the gears itself), only items a machine accepts, only cells where the building really fits (from `/placeable`), only
@@ -126,6 +126,41 @@ field and machine is a node in his graph anyway. `EXPLORE_WALK_TO` (0.2) of the 
 random cell in view. `WALK_TO_PLACES = False` is exactly the old behaviour, for an ablation and for weights from before
 (`python tools/play.py --cells-only`). `python tools/test_walk.py` checks all of it without a game, with `--live` on a
 real server (~1 min).
+
+#### Connecting
+
+With `CONNECT_ACTION` (off by default) he has a tenth action from stage 3 on. He picks something from his inventory, one of his
+machines and a side of it, and `connecting.py` knows which tile that is:
+
+| He picks | It goes |
+|---|---|
+| an inserter | between this assembler and the furnace or assembler on that side, if there's exactly one tile between them. It feeds this one |
+| an assembler | next to this furnace or assembler, with one tile in between for an inserter |
+| a power pole | next to this machine, if that's enough to bring it power |
+
+It's only offered where the game would accept it. Which machines, which recipe and when is still his decision, and `build` stays as
+it is: he can put everything anywhere. For the rewards a `connect` is a `build` like any other. It's handwritten, like *Walking to
+a place*. Why it exists and what its first run did is in `docs/next_steps_v3.md`.
+
+Weights remember whether they were trained with it (they have one output more), so `tools/play.py` notices by itself. Runs with it
+have a few more columns: `actions_connect`, `connects_*` and `connect_steps`. `python tools/test_connect.py` checks all of it without
+a game, with `--live` on a real server (~1 min).
+
+#### Coal and ore without his hands
+
+With `SUPPLY` (off by default) there's a way out of digging and carrying everything himself, from stage 3 on:
+
+- **A coal mine**: a burner drill on the coal with a wooden chest behind it. 5 pieces of coal in the drill bring 33 into the chest, and
+  one `take` brings them all. He can only take things out of a chest, what goes in is the drill's job.
+- **Electric drills** in front of the furnaces: no coal for the drill, and twice as fast. Without the switch the environment doesn't notice when one
+  feeds a furnace.
+- He can walk to **the nearest tree** by name (chests and poles are made of wood), and to his chest.
+- With `CONNECT_ACTION`, `connect` can place both: an electric drill so that it drops into this furnace, a chest where this coal drill drops.
+
+Each of these pays once per game when it first works, coal out of a chest pays a bit per piece, and the plates from electric drills fade
+on a count of their own (*Reward*). If coal is short, the planner points at the chest, or at what a coal mine still needs if he has
+everything for it on him. Weights remember the switch.
+`python tools/test_supply.py` checks all of it without a game, with `--live` on a real server (~1 min).
 
 ### 4. Training
 
@@ -228,7 +263,8 @@ changes, each with its own switch:
 
 - **The connection pays** (`CONNECT_PAY`, 5 points, once per game), as soon as an inserter stands between a furnace and an
   assembler that has power and needs its plates, whether it moves any yet or not. It's the link that already paid in stage 2,
-  one step further up. No rule and no nudge: he can still build it anywhere and has to find the spot himself.
+  one step further up. No rule and no nudge: he can still build it anywhere and has to find the spot himself (with
+  `CONNECT_ACTION` he can also just pick the machine and the side).
 - **A memory for rare moments** (`RARE_SHARE`, `replay.RareMoments`). In the replay such a moment is 5 sequences of 75,000,
   and gone after ~25 minutes. So the steps around every new rung from an assembler with power on, and around the first
   connection, go into a small store of their own as well, which nothing else pushes out. Up to 20% of every batch comes from
@@ -389,6 +425,7 @@ copied to another machine as a whole.
 | `environment.py` | `FactorioEnv`: observations, reward, per-episode metrics |
 | `FactorioHGNN.py` | The network and the feature/hypergraph builders |
 | `ActionMasking.py` | Legal action masks for every head |
+| `connecting.py` | The action `connect`: which tile it means to connect something to one of his machines |
 | `Edging.py` | Functional edges (belts, inserters, pipes, power) between buildings |
 | `OrePatchDetector.py` | Ore patches and forests from raw tile positions |
 | `features.py`, `parsers.py`, `mappings.py` | Raw game data → feature rows; id tables for items, machines, recipes, research |
@@ -410,6 +447,8 @@ copied to another machine as a whole.
 | `tools/test_rescale.py` | Checks the squeezed values (`VALUE_RESCALE`): the way there and back, and that the update learns the right value |
 | `tools/test_average.py` | Checks the averaged network (`weight_average.py`) and who plays with which weights, without Factorio |
 | `tools/test_walk.py` | Checks walking to a place by name (`WALK_TO_PLACES`), with `--live` on a real server |
+| `tools/test_supply.py` | Checks coal chests and electric drills (`SUPPLY`). `--live` plays the whole thing on a real server |
+| `tools/test_connect.py` | Checks connecting (`CONNECT_ACTION`): the places against trying every tile, the masks, the learner, old weights. `--live` asks a real server |
 | `tools/test_dashboard.py` | Clicks through the dashboard without a browser: do the settings stick, are the live numbers right, does every chart draw |
 | `tools/test_view.py` | Checks how far he sees around a tile (`CELL_VIEW`), that old weights still play the same, and that he can learn an assembler's spot with it |
 | `tools/test_factory.py` | A scripted player goes from an assembler to green circuits, with `--live` on a real server |
@@ -822,6 +861,8 @@ The ones you'll touch most:
 | `EVAL_EPSILON` | random actions in greedy evals (default 0.01, so one WAIT loop can't eat a whole eval episode) |
 | `KIT_SCHEDULE` | starting kit mix over the run's progress, e.g. `0:full=1` = always the full kit (see *Starting kits*) |
 | `WALK_TO_PLACES`, `EXPLORE_WALK_TO` | `moveto` can go to the nearest X by name (off = only cells in view), and how many of the random walks do that |
+| `CONNECT_ACTION` | a tenth action from stage 3 on: an inserter, an assembler or a power pole goes where it connects to one of his machines (default off) |
+| `SUPPLY` | coal chests, electric drills that count, and walks to a tree by name, from stage 3 on (default off, see *Coal and ore without his hands*) |
 | `CELL_VIEW` | how many tiles around a tile he looks at when he picks one: 9 (default, = 9×9), 7 or 5 (as until Dec 25 2026) |
 | `RELATIONS` | which relations between his machines he gets to see (RQ1): `both` (default), `squares`, `connections` or `none` |
 | `INSERTER_RUNG`, `FACTORY_PAY`, `STAGE4` | from a fed assembler to green circuits: the first working inserter pays and is a place to practise from, plates pay less the more he has made, the fourth stage (all default on, off = as until Dec 24 2026) |

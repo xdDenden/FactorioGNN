@@ -18,6 +18,7 @@ import connecting
 import Edging
 import rcon_bridge.rcon_bridge as bridge
 import restarts
+from connecting import ELECTRIC
 from FactorioHGNN import (preprocess_features_for_gnn, create_functional_hypergraph, create_grid_hypergraph,
                           pick_relations, write_task_block, N_STAGE_SLOTS)
 from GNNtoFactorio import translateGNNtoFactorio
@@ -25,10 +26,10 @@ from OrePatchDetector import OrePatchDetector
 from features import transform_entities, map_items, compute_bounds, unnormalize_coord
 from parsers import parse_entity, Entity
 from stages import (StageTracker, N_STAGES, ASSEMBLERS, INSERTERS, METAL_SHARE, POWER_SOURCE, POWER_STAGE, METALS,
-                    SMELTED, STAGE2, CABLE, CIRCUIT)
+                    SMELTED, STAGE2, CABLE, CIRCUIT, CHEST_COAL)
 from ActionMasking import (RECIPES, RECIPE_MACHINES, FUEL_ITEMS, SMELTABLE, FURNACES, LOCKED_ORES, is_powered,
                            is_player_near_ore_patch_center)
-from mappings import (GRID, ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVETO, MINE, CRAFT, BUILD,
+from mappings import (CHEST, GRID, ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVETO, MINE, CRAFT, BUILD,
                       INSERT_INTO, TAKE, WAIT, CHANGE_RECIPE, DECONSTRUCT, CONNECT)
 
 
@@ -352,6 +353,28 @@ REWARD = {
     "products": {"iron-gear-wheel": 0.3, "copper-cable": 0.15, "electronic-circuit": 1.0},
 
     # --------------------------------------------------------------------------------------------------------
+    # SUPPLY  (Config.SUPPLY, since Dec 30 2026, the story behind it is in docs/next_steps_v3.md)
+    # Intent: his factory stands still because he carries everything to it. Two ways out: a burner drill on the coal with a
+    # chest behind it, and electric drills in front of the furnaces.
+    #   plates from electric drills fade like all the others (fade_plates), but on a count of their own, like a third and a
+    #                     fourth metal. In full for good would be the time before the factory pay again, when one more drill
+    #                     was always the better deal than anything new, and the better his plant got the fewer assemblers he built
+    #   first_electric    the first plate out of an electric drill's furnace,
+    #   first_coal_mine   a drill has got coal into a chest,
+    #   first_chest_coal  he has taken some out: once per game each
+    #   chest_coal        every piece he takes out. A step is worth ~0.05 to him and digging a piece takes one, so it's less than
+    #                     what he saves. It fades (fade_chest_coal): he can use ~400 a game, not thousands
+    # Why it can't be farmed: nothing goes into a chest by hand (ActionMasking), so whatever comes out was dug by a drill. And a
+    # drill that drops into a chest gets no pay for running (_chest_drills): it never stops, so twenty of them would have been
+    # worth more than anything else he can do, without a single piece of coal used.
+    # --------------------------------------------------------------------------------------------------------
+    "first_electric": 4.0,
+    "first_coal_mine": 4.0,
+    "first_chest_coal": 4.0,
+    "chest_coal": 0.02,
+    "fade_chest_coal": 300,
+
+    # --------------------------------------------------------------------------------------------------------
     # MILESTONES  (once per episode: first time the agent GAINS an item, i.e. its count in the inventory goes up)
     # Intent: a curriculum through the material chain (ore -> plate -> gear/cable -> circuit). Whether the agent
     # mined, crafted or took the item from a machine doesn't matter; it learned how to get it.
@@ -492,7 +515,7 @@ EDGE_ANCHORS = PRODUCTION_ENTITIES - {"offshore-pump"}
 DRILLS = {"burner-mining-drill", "electric-mining-drill", "pumpjack"}
 FEEDERS = DRILLS | {"burner-inserter", "inserter", "long-handed-inserter", "fast-inserter", "stack-inserter",
                     "bulk-inserter"}
-WALK_MACHINES = DRILLS | FURNACES | set(ASSEMBLERS) | {POWER_SOURCE}  # his own that MOVETO can go to by name
+WALK_MACHINES = DRILLS | FURNACES | set(ASSEMBLERS) | {POWER_SOURCE, CHEST}  # his own that MOVETO can go to by name
 NO_RECIPE = {"", "No Recipe", "None"}
 
 # ---- Telemetry only (task_metrics), none of this is paid. What the reward can't tell apart: WHY drills and
@@ -522,6 +545,7 @@ TRACKED_BUILDS = ("burner-mining-drill", "stone-furnace", "burner-inserter", "tr
                   "small-electric-pole", "assembling-machine-1", "offshore-pump", "boiler", "steam-engine")
 # What CONNECT can place (connecting.py), counted the same way next to it
 TRACKED_CONNECTS = ("burner-inserter", "inserter", "assembling-machine-1", "small-electric-pole")
+SUPPLY_BUILDS = (CHEST, ELECTRIC)  # with Config.SUPPLY these get their own columns too (and stay in "other" as well)
 
 
 class PatchNode:
@@ -541,11 +565,12 @@ class FactorioEnv:
     CARRIED = ("milestones", "auto_products_by_recipe", "auto_products_by_machine", "_last_recipe", "first_working",
                "first_products", "max_edges", "successful_crafts", "move_state", "_worked", "drill_crafted",
                "drill_seen", "assembler_made", "chained_circuits", "hand_in", "by_hand_last", "cable_makers",
-               "cable_takers")
+               "cable_takers", "electric_plates", "chest_coal_out")
     CARRIED_STEPS = ("failed_walks", "failed_places", "recipe_changes", "placed_at")  # {key: step}, moved to the new
     #                                                                                   episode's step 0
     # step or None: "already happened" becomes 0
-    CARRIED_ONCE = ("first_auto_product_step", "power_tier_step", "first_inserter_step", "first_connection_step")
+    CARRIED_ONCE = ("first_auto_product_step", "power_tier_step", "first_inserter_step", "first_connection_step",
+                    "first_coal_mine_step", "first_chest_coal_step", "first_electric_step")
 
     def __init__(self, config, rcon_port=None, actor_id=0):
         """config: the run's Config. rcon_port: this actor's server (default: config.RCON_PORT)."""
@@ -566,6 +591,7 @@ class FactorioEnv:
         self.current_patches = []
         self.patch_nodes = []
         self.tree_tiles = set()  # exact tiles with a tree on them (mine mask); updated when one is chopped
+        self.ore_tiles = {}      # tile -> what lies there, only with Config.SUPPLY (connecting.py)
         self._reset_episode_state()
 
     # ------------------------------------------------------------------ episode bookkeeping
@@ -590,7 +616,7 @@ class FactorioEnv:
         self.max_edges = 0
         self.successful_crafts = 0
         self.patch_nodes = []
-        self.tree_tiles = set()
+        self.tree_tiles, self.ore_tiles, self._trees = set(), {}, None
         self.reward_breakdown = self._init_reward_breakdown()
         # A move runs over several steps; while it's active, new moves are masked (see ActionMasking).
         # Its end comes from the game (/char_info "walk", see WALKING in control.lua); the timer is only a backstop
@@ -642,7 +668,7 @@ class FactorioEnv:
         self.drill_crafted = False         # first_drill_craft paid this episode
         self.drill_seen = False            # had a burner drill this episode (see PRE_DRILL_CRAFTS), stays True
         self.stages = StageTracker(4 if getattr(self.cfg, "STAGE4", False) else 3,  # how far he is (stages.py)
-                                   getattr(self.cfg, "INSERTER_RUNG", False))
+                                   getattr(self.cfg, "INSERTER_RUNG", False), self._supply())
         self.assembler_made = Counter()    # items his assemblers made this episode, hand-fed or not
         self.chained_circuits = 0          # circuits from an assembler that gets its cable from another one (stage 4)
         self.hand_in = {}                  # assembler -> {item: put in by hand and not used up yet} (_from_hand)
@@ -650,6 +676,15 @@ class FactorioEnv:
         self.cable_makers = set()          # assemblers that have finished copper cable
         self.cable_takers = set()          # ... and those that have got cable from another one (_note_cables)
         self._keep = {}                    # plate -> what's left of its pay this step (REWARD FACTORY PAY)
+        self._keep_electric = {}           # ... for the ones from electric drills (REWARD SUPPLY)
+        self._electric = set()             # his electric drills that have run and the furnaces they feed, this step
+        self.electric_plates = Counter()   # automated plates out of those, per kind
+        self.first_electric_step = None    # the step of the first one
+        self.chest_coal_out = 0            # pieces of coal he took out of chests
+        self.first_coal_mine_step = None   # the step a drill first got coal into a chest
+        self.first_chest_coal_step = None  # ... and the step he first took some out
+        self._took_from_chest = False      # was this step's TAKE one from a chest?
+        self.supply_builds = Counter()     # SUPPLY_BUILDS he has built, with CONNECT or without
         self.chain_depth = 0               # most machines in a row that worked together, telemetry (_chain_depth)
         self.first_inserter_step = None    # the step an inserter of his first moved something
         self.first_connection_step = None  # ... and the step one first stood right (REWARD CONNECTION), also if that pays nothing
@@ -674,6 +709,7 @@ class FactorioEnv:
         self._recipe_base = Counter()
         self._machine_base = Counter()
         self._milestone_base = 0
+        self._supply_base = 0, 0  # electric plates and chest coal
 
         # Game time per agent step
         self._last_tick = None
@@ -696,7 +732,12 @@ class FactorioEnv:
             "milestone_reward": {"sum": 0.0, "count": 0},
             "stage_progress": {"sum": 0.0, "count": 0},
             "stage_bonus": {"sum": 0.0, "count": 0},
+            **({"supply": {"sum": 0.0, "count": 0}} if self._supply() else {}),
         }
+
+    def _supply(self):
+        """Config.SUPPLY: coal out of chests, electric drills in front of furnaces, and he can walk to a tree by name."""
+        return bool(getattr(self.cfg, "SUPPLY", False))
 
     def _add(self, key, value, count=1):
         self.reward_breakdown[key]["sum"] += value
@@ -759,6 +800,9 @@ class FactorioEnv:
                 for o in raw_ores
                 if o.get('type') == 'tree' or 'tree' in str(o.get('name', ''))
             }
+            if self._supply():
+                self.ore_tiles = {(math.floor(float(o['x'])), math.floor(float(o['y']))): o['name'] for o in raw_ores
+                                  if o.get('type') != 'tree'}
             detector = OrePatchDetector(raw_ores)
             patches = detector.process_patches()
 
@@ -810,6 +854,7 @@ class FactorioEnv:
         self._recipe_base = Counter(self.auto_products_by_recipe)
         self._machine_base = Counter(self.auto_products_by_machine)
         self._milestone_base = len(self.milestones)
+        self._supply_base = sum(self.electric_plates.values()), self.chest_coal_out
         self.stages.restore(saved["stages"])
 
         try:
@@ -864,6 +909,7 @@ class FactorioEnv:
             power_tier=self.stages.stage >= POWER_STAGE,
             walk_places=self._walk_places(),
             connect=connect,
+            chest_tiles=connecting.coal_drops(self._last_raw_entities, self.ore_tiles) if self._supply() else None,
         )
 
     def _connect_spots(self, inventory, placeable):
@@ -872,14 +918,16 @@ class FactorioEnv:
             return None
         if self.stages.stage < POWER_STAGE or placeable is None or not self.current_bounds:
             return {}
-        return connecting.spots(self._last_raw_entities, inventory, self.current_bounds, placeable, self.tree_tiles)
+        return connecting.spots(self._last_raw_entities, inventory, self.current_bounds, placeable, self.tree_tiles,
+                                self.ore_tiles if self._supply() else None)
 
     def _walk_places(self):
         """
-        The places a MOVETO can go to by name right now: {item id: (x, y)}, "the nearest X". Two kinds:
+        The places a MOVETO can go to by name right now: {item id: (x, y)}, "the nearest X". Three kinds:
           an ore      its nearest field's centre, unless he's there already (WALK_NEAR)
           a machine   of the ones that need him most (_need) the nearest. Not if one of those is in view: feeding and
                       emptying work on everything in view, so he doesn't have to go anywhere for that
+          "wood"      the nearest tree, if none is in view (Config.SUPPLY, from stage 3 on: chests and poles are made of it)
         Nothing he hasn't got in his observation anyway: every field and every building is a node, with its coordinates.
         Names he just found no way to are left out for a while (WALK_BLOCK_STEPS), like the cells in _blocked_walks.
         """
@@ -906,14 +954,21 @@ class FactorioEnv:
             spots = [(float(e['x']), float(e['y'])) for e in all_of_it if self._need(e) == most]
             if not any(min_x <= x < min_x + GRID and min_y <= y < min_y + GRID for x, y in spots):
                 found[name] = min(spots, key=far)
+        if self._supply() and self.stages.stage >= POWER_STAGE and self.tree_tiles:
+            if self._trees is None or len(self._trees) != len(self.tree_tiles):
+                self._trees = np.array(sorted(self.tree_tiles))
+            away = self._trees - (min_x, min_y)
+            if not ((away >= 0) & (away < GRID)).all(axis=1).any():
+                x, y = self._trees[np.hypot(self._trees[:, 0] + 0.5 - px, self._trees[:, 1] + 0.5 - py).argmin()]
+                found["wood"] = (x + 0.5, y + 0.5)
         return {ITEM_MAP[n]: xy for n, xy in found.items() if ITEM_MAP.get(n, 0) and n not in self.failed_places}
 
     def _need(self, e):
         """
         How much this machine of his waits for him. 2: a furnace with finished plates. 1: a furnace with ore in it, a burner
-        drill that is dry or blocked. 0: nothing to do there. The plates come first because he leaves ~20-80 furnaces per
-        game behind, many with a bit of ore and no coal: those would hide the one he needs or send him to a wrong one
-        (a third of the time in late recorded games)
+        drill that is dry or blocked, a chest with a bit of coal in it. 0: nothing to do there. The plates come first because
+        he leaves ~20-80 furnaces per game behind, many with a bit of ore and no coal: those would hide the one he needs or send
+        him to a wrong one (a third of the time in late recorded games)
         """
         name = e.get('machine_name')
         if name in FURNACES:
@@ -921,6 +976,8 @@ class FactorioEnv:
         if name == "burner-mining-drill":
             return int(self._int(e.get('fuel_count')) == 0
                        or STATUS_BUCKETS.get(self._int(e.get('status'))) == "blocked")
+        if name == CHEST:
+            return int(e.get('output_item') == "coal" and self._int(e.get('output_count')) >= CHEST_COAL)
         return 0
 
     def _blocked_walks(self):
@@ -970,10 +1027,28 @@ class FactorioEnv:
                      if e.get('machine_name') in RECIPE_MACHINES and (e.get('x'), e.get('y')) == target), None)
 
     def _emptied(self, key):
-        """An assembler starts over (new recipe, or picked up): nothing in it any more, by hand or not."""
+        """An assembler was picked up: nothing in it any more, by hand or not."""
         self.hand_in.pop(key, None)
         self.by_hand_last.discard(key)
         self.cable_takers.discard(key)
+
+    def _what_is_left(self):
+        """
+        Once per step, before the products are counted: of what he has put into an assembler there can't be more left than what is
+        in it (waiting, in the craft that runs, and in the ones that just finished). That only matters after a new recipe: the
+        game gives him back what that has no use for, and the rest stays inside, iron plates from gears to circuits for example.
+        Until Dec 30 2026 all of it was forgotten then, and what he had carried there himself counted as the factory's.
+        """
+        for e in self._last_raw_entities if self.hand_in else ():
+            key = self._entity_key(e.get('machine_name'), e.get('x'), e.get('y'))
+            stock = self.hand_in.get(key)
+            if not stock:
+                continue
+            need, inside = RECIPES.get(e.get('recipe_name'), {}), e.get('input_items') or {}
+            crafts = (max(0, self._int(e.get('products_finished')) - self._finished.get(key, 0))
+                      + (str(e.get('is_crafting')).lower() == "true"))
+            for item in stock:
+                stock[item] = min(stock[item], self._int(inside.get(item)) + need.get(item, 0) * crafts)
 
     def _get_placeable(self, inventory):
         """
@@ -1042,7 +1117,7 @@ class FactorioEnv:
         signature = self._structure_signature(raw_entities)
         if (signature != self._last_signature or not hasattr(self, '_last_H_func')
                 or self._last_H_func.shape[0] != total_nodes):
-            functional_edges = Edging.translateEntitesToEdges(self.receiver, raw_entities=raw_entities)
+            functional_edges = Edging.translateEntitesToEdges(self.receiver, raw_entities=raw_entities, supply=self._supply())
             self._functional_edges = functional_edges or []
             self._current_edge_count = self._count_functional_edges(self._functional_edges)
 
@@ -1145,6 +1220,8 @@ class FactorioEnv:
             edges.append((src, dst))
             incoming.setdefault(dst, []).append(src)
         fuel_only = {}
+        fuel_chests = {self._entity_key(CHEST, e.get('x'), e.get('y')) for e in self._last_raw_entities
+                       if e.get('machine_name') == CHEST and (not e.get('output_item') or e.get('output_item') in FUEL_ITEMS)}
         fed = set()
         for src, dst in edges:
             if src[0] not in FEEDERS or src not in self._worked or src in fuel_drills or src in side_drills:
@@ -1152,25 +1229,26 @@ class FactorioEnv:
                 continue
             if src[0] not in DRILLS:
                 if src not in fuel_only:
-                    fuel_only[src] = self._carries_only_fuel(src, incoming, fuel_drills)
+                    fuel_only[src] = self._carries_only_fuel(src, incoming, fuel_drills, fuel_chests)
                 if fuel_only[src]:  # an inserter at the end of a coal drill's belt: still just fuel
                     continue
             fed.add(dst)
         return fed | self._productive_drills()
 
     @staticmethod
-    def _carries_only_fuel(feeder, incoming, fuel_drills):
+    def _carries_only_fuel(feeder, incoming, fuel_drills, fuel_chests=()):
         """
         Does everything that reaches this inserter (back through belts, chests, other inserters) start at a fuel
         drill? Origins are machines (drills, furnaces, ...) and anything with nothing feeding it (a chest, a belt
         filled by hand): one origin that isn't a fuel drill, or no origin at all, and it counts as feeding.
+        fuel_chests: the ones with fuel in them (or nothing). Their drill can be gone, it's still only fuel.
         """
         seen, stack, any_fuel = {feeder}, [feeder], False
         while stack:
             node = stack.pop()
             sources = incoming.get(node, [])
             if node != feeder and (node[0] in PRODUCTION_ENTITIES or not sources):
-                if node not in fuel_drills:
+                if node not in fuel_drills and node not in fuel_chests:
                     return False
                 any_fuel = True
                 continue
@@ -1434,11 +1512,15 @@ class FactorioEnv:
             else:
                 final_x, final_y, rotation_idx = spot
 
+        self._took_from_chest = action_idx == TAKE and any(
+            e.get('machine_name') == CHEST and (math.floor(e['x']), math.floor(e['y'])) == (final_x, final_y)
+            for e in self._last_raw_entities)
         if should_send_rcon:
             log_msg = translateGNNtoFactorio(
                 final_x, final_y, action_idx, item_idx, rotation_idx, self.receiver, verbose=self.cfg.VERBOSE
             )
         action_failed = "FAILED" in log_msg
+        self._took_from_chest = self._took_from_chest and not action_failed
         act_name = ID_TO_ACTION.get(action_idx, str(action_idx))
         if action_idx == CONNECT:  # from here on it's a building like any other, for the rewards too
             action_idx = BUILD
@@ -1449,10 +1531,11 @@ class FactorioEnv:
             target = self._recipe_target(final_x, final_y)
             if target is not None:
                 self.recipe_changes[target] = self.steps
-                self._emptied(self._assembler_key(target))  # the game gives him back what was in it
+                self.cable_takers.discard(self._assembler_key(target))  # (what's left of his own in it: _what_is_left)
         if action_idx == BUILD and not action_failed:
             name = ID_TO_ITEM.get(item_idx, "")
             self.builds[name if name in TRACKED_BUILDS else "other"] += 1
+            self.supply_builds[name] += name in SUPPLY_BUILDS
         if action_idx == INSERT_INTO and not action_failed:
             name = ID_TO_ITEM.get(item_idx, "")
             self.inserts["fuel" if name in FUEL_ITEMS else "ore" if name in SMELTABLE else "other"] += 1
@@ -1623,7 +1706,7 @@ class FactorioEnv:
                 self._last_recipe[key] = recipe
             if new > 0:
                 worth = REWARD["production"].get(recipe, REWARD["production_default"])
-                pay = products.get(recipe, worth) * self._keep.get(recipe, 1.0)
+                pay = products.get(recipe, worth) * self._keep_for(key).get(recipe, 1.0)
                 by_hand = 0 if automated is None or self._is_automated(e, automated) else new
                 if automated is not None and e.get('machine_name') in ASSEMBLERS:
                     mine = self._from_hand(key, recipe, new)
@@ -1641,6 +1724,9 @@ class FactorioEnv:
                 if auto and automated is not None:
                     self.auto_products_by_recipe[recipe if recipe in AUTO_PRODUCT_TRACKED else "other"] += auto
                     self.auto_products_by_machine[e.get('machine_name', '')] += auto
+                    if key in self._electric:
+                        self.electric_plates[recipe] += auto
+                        self.first_electric_step = self.steps if self.first_electric_step is None else self.first_electric_step
                 auto_count += auto
                 hand = REWARD["hand_fed_factor"] * by_hand
                 value += auto * worth + hand * worth
@@ -1654,12 +1740,39 @@ class FactorioEnv:
     def _factory_pay(self):
         return bool(getattr(self.cfg, "FACTORY_PAY", False))
 
-    def _plates_keep(self):
-        """{plate: what's left of its pay} for this step, {} = all of it (REWARD FACTORY PAY). By the plates made so far."""
+    def _plates_keep(self, electric=False):
+        """
+        {plate: what's left of its pay} for this step, {} = all of it (REWARD FACTORY PAY). By the plates made so far, and the
+        ones from electric drills have a count of their own (REWARD SUPPLY).
+        """
         if not self._factory_pay():
             return {}
-        fade = REWARD["fade_plates"]
-        return {plate: fade / (fade + self.auto_products_by_recipe[plate]) for _, plate in METALS}
+        fade, theirs = REWARD["fade_plates"], self.electric_plates
+        return {plate: fade / (fade + (theirs[plate] if electric else self.auto_products_by_recipe[plate] - theirs[plate]))
+                for _, plate in METALS}
+
+    def _keep_for(self, key):
+        return self._keep_electric if key in self._electric else self._keep
+
+    def _electric_chains(self):
+        """
+        (name, x, y) of the furnaces an electric drill of his drops ore into (one that has run), and of all drills that do so
+        there (Config.SUPPLY). So a drill always fades with the count its plates go into. Over a belt it's the ordinary one.
+        """
+        on_ore = {self._entity_key(e.get('machine_name'), e.get('x'), e.get('y')) for e in self._last_raw_entities
+                  if e.get('machine_name') in DRILLS and self._machine_plate(e)}
+        into = {}  # furnace -> the drills that drop ore into it
+        for e in self._functional_edges:
+            drill = self._entity_key(e.get('from_name'), e.get('from_x'), e.get('from_y'))
+            if drill in on_ore and e.get('to_name') in FURNACES:
+                into.setdefault(self._entity_key(e.get('to_name'), e.get('to_x'), e.get('to_y')), set()).add(drill)
+        return {k for furnace, drills in into.items() if any(d[0] == ELECTRIC and d in self._worked for d in drills)
+                for k in drills | {furnace}}
+
+    def _chest_drills(self):
+        """(name, x, y) of the drills that drop into a chest. Running doesn't pay them, what he takes out does (REWARD SUPPLY)."""
+        return {self._entity_key(e.get('from_name'), e.get('from_x'), e.get('from_y')) for e in self._functional_edges
+                if e.get('to_name') == CHEST and e.get('from_name') in DRILLS}
 
     def _drill_seen(self):
         """Had a burner drill this episode: in the inventory (before this step) or standing on the map. Sticky, so
@@ -1720,14 +1833,19 @@ class FactorioEnv:
 
         # 4. Machines working right now (hand-fed ones at hand_fed_factor), new products, and firsts
         automated = self._automated_keys()
+        self._what_is_left()
         paid_auto = paid_hand = 0
         auto_pay = hand_pay = 0.0  # the same, with what ahead_factor and the fading plate pay leave of it
         ahead = self._ahead_metal()
         self._keep = self._plates_keep()
+        if self._supply():
+            self._electric, self._keep_electric = self._electric_chains(), self._plates_keep(electric=True)
+        into_chests = self._chest_drills()
         for e in self._last_raw_entities:
             if e.get('machine_name', '') in PAID_WORKING and self._int(e.get('status')) == STATUS_WORKING:
                 plate = self._machine_plate(e) if ahead or self._keep else None
-                keep = self._keep.get(plate, 1.0)
+                key = self._entity_key(e.get('machine_name'), e.get('x'), e.get('y'))
+                keep = 0.0 if key in into_chests else self._keep_for(key).get(plate, 1.0)
                 if self._is_automated(e, automated) and self._entity_key(e.get('machine_name'), e.get('x'),
                                                                          e.get('y')) not in self.by_hand_last:
                     paid_auto += 1
@@ -1746,7 +1864,10 @@ class FactorioEnv:
         self.automated_sum += paid_auto
         self.hand_fed_sum += paid_hand
 
+        had_electric = self.first_electric_step is not None
         value, count, recipes, auto_count = self._new_production(automated)
+        if self.first_electric_step is not None and not had_electric:
+            reward += self._add("supply", REWARD["first_electric"])
         if count:
             reward += self._add("production_reward", value - self._pay_cut)
             self.production_total += value
@@ -1795,11 +1916,17 @@ class FactorioEnv:
                     reward += self._add("milestone_reward", r)
                     self.milestones.add(name)
             self._inv_prev = inventory
+            if self._took_from_chest:
+                reward += self._chest_pay(self._step_gains.get("coal", 0))
 
         # 6. Stages (see REWARD STAGES): a new record inside the stage, and finishing it. Only on a real char_info
         # reply, like the milestones: an empty inventory would send the next missing item back to "stone"
         if inventory is not None:
-            gains, finished = self.stages.update(self._stage_state(automated), self.steps)
+            state = self._stage_state(automated)
+            if state.get("coal_arrived") and self.first_coal_mine_step is None:
+                self.first_coal_mine_step = self.steps
+                reward += self._add("supply", REWARD["first_coal_mine"])
+            gains, finished = self.stages.update(state, self.steps)
             if getattr(self.cfg, "STAGE_REWARDS", True):
                 for k, gain in gains:
                     size = REWARD["stage3_progress"] if k == 2 and self._factory_pay() else REWARD["stage_progress"][k]
@@ -1809,6 +1936,18 @@ class FactorioEnv:
             self._open_power_tier()
 
         return reward
+
+    def _chest_pay(self, pieces):
+        """For coal he has taken out of a chest (REWARD SUPPLY). It fades, and a big TAKE pays as much as many small ones."""
+        if not pieces:
+            return 0.0
+        fade, before = REWARD["fade_chest_coal"], self.chest_coal_out
+        self.chest_coal_out += pieces
+        pay = REWARD["chest_coal"] * fade * math.log((fade + self.chest_coal_out) / (fade + before))
+        if self.first_chest_coal_step is None:
+            self.first_chest_coal_step = self.steps
+            pay += REWARD["first_chest_coal"]
+        return self._add("supply", pay, pieces)
 
     def _open_power_tier(self):
         """
@@ -1848,6 +1987,8 @@ class FactorioEnv:
         Did this step work on the goal item (telemetry only)? Crafting, building or inserting it, putting its ore
         into a furnace, any fuel for "coal", and mining or taking some of it. Walking towards it doesn't count.
         """
+        if goal == CHEST and action_idx == TAKE:
+            return gains.get("coal", 0) > 0
         if action_idx in (CRAFT, BUILD):
             return item_name == goal
         if action_idx == INSERT_INTO:
@@ -1857,10 +1998,15 @@ class FactorioEnv:
     def _chain_state(self):
         """on_ore / mining / built / running of stages.StageTracker.update: his drills and the furnaces they feed."""
         by_key = {self._entity_key(e.get('machine_name'), e.get('x'), e.get('y')): e for e in self._last_raw_entities}
-        fuelled = lambda e: self._int(e.get('fuel_count')) > 0
+        fuelled = lambda e: (self._int(e.get('fuel_count')) > 0  # (an electric one only gets here with Config.SUPPLY)
+                             or e.get('machine_name') == ELECTRIC and is_powered(e))
         drills = {k: e for k, e in by_key.items() if k[0] in DRILLS}
+        # An electric drill without power needs a pole. As a chain that stands still it would make the goal "coal" for good
+        dark = {k for k, e in drills.items() if k[0] == ELECTRIC and not is_powered(e)} if self._supply() else set()
         built, running = set(), set()
         for edge in self._functional_edges:
+            if self._entity_key(edge.get('from_name'), edge.get('from_x'), edge.get('from_y')) in dark:
+                continue
             if edge.get('relation_type'):  # power isn't an item
                 continue
             drill = drills.get(self._entity_key(edge.get('from_name'), edge.get('from_x'), edge.get('from_y')))
@@ -1873,6 +2019,18 @@ class FactorioEnv:
         return {"on_ore": {e.get('mining_target') for e in drills.values()},
                 "mining": {e.get('mining_target') for k, e in drills.items() if k in self._worked},
                 "built": built, "running": running}
+
+    def _coal_state(self):
+        """chest_coal / coal_drill / coal_mine of StageTracker.update (Config.SUPPLY), and has a drill got coal into a chest?"""
+        coal = {self._entity_key(CHEST, e.get('x'), e.get('y')): self._int(e.get('output_count')) for e in self._last_raw_entities
+                if e.get('machine_name') == CHEST and e.get('output_item') == "coal"}
+        drills = {self._entity_key(b.name, b.entity.get('x'), b.entity.get('y')) for b in map(connecting.Box, (
+            e for e in self._last_raw_entities if e.get('machine_name') in connecting.DIGS))
+            if connecting.digs(b.x, b.y, b.size, connecting.DIGS[b.name], self.ore_tiles)[0] == "coal"}
+        filled = {self._entity_key(CHEST, e.get('to_x'), e.get('to_y')) for e in self._functional_edges if e.get('to_name') == CHEST
+                  and self._entity_key(e.get('from_name'), e.get('from_x'), e.get('from_y')) in drills}
+        return {"chest_coal": sum(coal.values()), "coal_drill": bool(drills), "coal_mine": bool(filled),
+                "coal_arrived": any(coal.get(k) for k in filled)}
 
     def _stage_state(self, automated):
         """What stages.StageTracker.update looks at, from the last scan. automated: _automated_keys()."""
@@ -1897,6 +2055,7 @@ class FactorioEnv:
             "assembler_worked": any(k[0] in ASSEMBLERS for k in self._worked),
             "assembler_auto": sum(self.auto_products_by_machine[a] for a in ASSEMBLERS),
             **(self._circuit_state(furnaces, assemblers) if self.stages.n > 3 else {}),
+            **(self._coal_state() if self._supply() else {}),
         }
 
     def _circuit_state(self, furnaces, assemblers):
@@ -1923,6 +2082,15 @@ class FactorioEnv:
             write_task_block(obs[0], self.stages.stage, self.stages.progress, ITEM_MAP.get(self.stages.goal or "", 0))
 
     # ------------------------------------------------------------------ evaluation
+    def _supply_metrics(self, connects):
+        return {**{f"builds_{b}": self.supply_builds[b] for b in SUPPLY_BUILDS},
+                **({f"connects_{b}": self.connects[b] for b in SUPPLY_BUILDS} if connects else {}),
+                "chest_coal": self.chest_coal_out - self._supply_base[1],
+                "electric_plates": sum(self.electric_plates.values()) - self._supply_base[0],
+                "first_coal_mine_step": self.first_coal_mine_step, "first_chest_coal_step": self.first_chest_coal_step,
+                "first_electric_step": self.first_electric_step,
+                "walks_to_wood": self.walks_to["wood"], f"walks_to_{CHEST}": self.walks_to[CHEST]}
+
     def task_metrics(self):
         """
         Unshaped, representation-independent numbers to compare RQ1 variants on.
@@ -1977,6 +2145,9 @@ class FactorioEnv:
             # How many of them he placed with CONNECT, and the steps he could have connected something in
             **({**{f"connects_{b}": self.connects[b] for b in TRACKED_CONNECTS}, "connect_steps": self.connect_steps}
                if connects else {}),
+            # Coal and ore without his hands (Config.SUPPLY): what he built for it, coal out of chests (gained_coal has it too),
+            # plates from electric drills (in the auto_products_ as well), and when each of it worked for the first time
+            **(self._supply_metrics(connects) if self._supply() else {}),
             **{f"inserts_{k}": self.inserts[k] for k in ("fuel", "ore", "other")},
             "assembler_powered_steps": self.assembler_powered_steps,
             "generator_working_steps": self.generator_working_steps,
