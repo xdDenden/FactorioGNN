@@ -18,7 +18,7 @@ import numpy as np
 
 from OrePatchDetector import OrePatchDetector
 from mappings import (ITEM_MAP, ACTION_MAP, MACHINE_NAME_MAP, INSERT_MAP, GRID,
-                      MOVETO, MINE, CRAFT, BUILD, INSERT_INTO, TAKE, CHANGE_RECIPE, WAIT, DECONSTRUCT)
+                      MOVETO, MINE, CRAFT, BUILD, INSERT_INTO, TAKE, CHANGE_RECIPE, WAIT, DECONSTRUCT, CONNECT)
 
 # Recipes the player can hand craft (ingredients per ONE craft), plus the assembler-only ones at the bottom
 
@@ -275,7 +275,8 @@ def get_action_masks(
         tree_tiles: Optional[Set[Tuple[int, int]]] = None,
         placeable: Optional[Dict[int, np.ndarray]] = None,
         power_tier: bool = True,
-        walk_places: Optional[Dict[int, Tuple[float, float]]] = None
+        walk_places: Optional[Dict[int, Tuple[float, float]]] = None,
+        connect: Optional[Dict[int, Dict[int, Dict[int, Tuple[int, int, int]]]]] = None
 ):
     """
     entities:        raw entity dicts from /scan_entities (machine_name, x, y, contents, recipe, ...)
@@ -296,8 +297,10 @@ def get_action_masks(
                      BUILD. Default True: callers that don't know about stages get the masks as they were
     walk_places:     {item_id: (x, y)} a MOVETO can go to by name right now (environment._walk_places). None or empty =
                      only cells in view
+    connect:         what CONNECT can do right now, {item_id: {cell of a machine: {side: ...}}} (connecting.spots). None = this run
+                     doesn't have that action, then n_actions is 9 and connect_sides isn't there
 
-    Returns (action_mask, item_mask, spatial_mask, item_spatial, item_rotations).
+    Returns (action_mask, item_mask, spatial_mask, item_spatial, item_rotations[, connect_sides]).
       action_mask  [n_actions]            legal actions
       item_mask    [n_actions, n_items]   legal items per action
       spatial_mask [n_actions, 289]       legal cells per action (union over items)
@@ -305,8 +308,9 @@ def get_action_masks(
                    (build: placement rules per building, insert: which machines accept that item, moveto by name: one).
                    Falls back to spatial_mask[action] when a key is missing.
       item_rotations {item: [4, 289]} for buildings whose footprint depends on the rotation.
+      connect_sides {item: [4, 289]} the sides of the machine on that cell where CONNECT can put this item.
     """
-    num_actions = len(ACTION_MAP)
+    num_actions = len(ACTION_MAP) if connect is not None else CONNECT  # (it's the last one)
     num_items = max(ITEM_MAP.values()) + 1
     grid_size = grid_steps * grid_steps
 
@@ -560,4 +564,17 @@ def get_action_masks(
     item_mask[WAIT, 0] = 1.0
     spatial_mask[WAIT, 0] = 1.0
 
-    return action_mask, item_mask, spatial_mask, item_spatial, item_rotations
+    if connect is None:
+        return action_mask, item_mask, spatial_mask, item_spatial, item_rotations
+
+    # CONNECT: an item, the cell of one of his machines, and a side of it
+    connect_sides: Dict[int, np.ndarray] = {}
+    for item_id, machines in connect.items():
+        sides_of = connect_sides[item_id] = np.zeros((4, grid_size), dtype=bool)
+        for cell, sides in machines.items():
+            sides_of[list(sides), cell] = True
+        cells = sides_of.any(axis=0).astype(np.float32)
+        action_mask[CONNECT] = item_mask[CONNECT, item_id] = 1.0
+        item_spatial[(CONNECT, item_id)] = cells
+        spatial_mask[CONNECT] = np.maximum(spatial_mask[CONNECT], cells)
+    return action_mask, item_mask, spatial_mask, item_spatial, item_rotations, connect_sides

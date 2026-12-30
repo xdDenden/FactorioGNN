@@ -28,11 +28,11 @@ import torch.nn as nn
 from torch.nn.utils.rnn import pack_padded_sequence
 
 from FactorioHGNN import hypergraph_adjacency, hypergraph_adjacency_sparse
-from mappings import BUILD, MOVETO, WAIT, ITEM_ACTIONS, NO_MAP_ACTIONS, ACTION_MAP
+from mappings import MOVETO, WAIT, ITEM_ACTIONS, ROTATION_ACTIONS, NO_MAP_ACTIONS, ACTION_MAP
 from replay import MaskBatch, flatten_sequence
 
 # Which heads each action uses, one row per action id: (uses_item, uses_rot, uses_map), as 0/1 floats
-_HEAD_USAGE = torch.tensor([[float(a in ITEM_ACTIONS), float(a == BUILD), float(a not in NO_MAP_ACTIONS)]
+_HEAD_USAGE = torch.tensor([[float(a in ITEM_ACTIONS), float(a in ROTATION_ACTIONS), float(a not in NO_MAP_ACTIONS)]
                             for a in range(max(ACTION_MAP.values()) + 1)], dtype=torch.float32)
 _head_usage_on = {}  # the same table per device, so it's copied over once and not every update
 
@@ -326,7 +326,9 @@ def masked_greedy_value(policy_net, target_net, p_h, t_h, p_grid, t_grid, masks,
         m[:, fallback] |= ~m.any(dim=1)
         return m
 
-    next_act = policy_net.get_action_q(p_h).masked_fill(~legal(masks.actions(), WAIT), -1e9).argmax(dim=1)  # wait: always legal
+    q_act = policy_net.get_action_q(p_h)
+    actions = masks.actions()[:, :q_act.shape[1]]  # (the replay always has a place for connect, the network may not)
+    next_act = q_act.masked_fill(~legal(actions, WAIT), -1e9).argmax(dim=1)  # wait: always legal
     next_item = policy_net.get_item_q(p_h, next_act).masked_fill(~legal(masks.items(next_act), 0), -1e9).argmax(dim=1)
 
     # Cells: per-action default, overridden by the item-specific mask (build placement, insert targets)
@@ -334,9 +336,8 @@ def masked_greedy_value(policy_net, target_net, p_h, t_h, p_grid, t_grid, masks,
     next_map = p_map.view(R, -1).masked_fill(~legal(masks.cells(next_act, next_item), 0), -1e9).argmax(dim=1)
     p_rot = policy_net.get_rot_q(p_h, next_act, next_item, p_feats, next_map)
 
-    # Rotation last, like select_action: only rotations that fit on the chosen cell
-    rot_m = masks.rotations(next_item, next_map) | (next_act != BUILD)[:, None]
-    next_rot = p_rot.masked_fill(~rot_m, -1e9).argmax(dim=1)
+    # Rotation last, like select_action: only rotations that fit on the chosen cell (actions without one have no mask for it)
+    next_rot = p_rot.masked_fill(~masks.rotations(next_act, next_item, next_map), -1e9).argmax(dim=1)
 
     t_act = target_net.get_action_q(t_h)
     t_item = target_net.get_item_q(t_h, next_act)
@@ -436,8 +437,8 @@ def _start_update(policy_net, target_net, optimizer, packed, cfg, device):
     S = batch["S"]
     w = batch["weights"][ri]
 
-    # Each head's loss is averaged over the rows that use it, so e.g. the rotation head (build only) isn't
-    # diluted by all the walking and mining
+    # Each head's loss is averaged over the rows that use it, so e.g. the rotation head (build and connect
+    # only) isn't diluted by all the walking and mining
     def masked_mean(per_row, used):
         return (per_row * w * used).sum() / used.sum().clamp(min=1.0)
 

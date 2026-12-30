@@ -39,10 +39,10 @@ import restarts
 from ActionMasking import get_action_masks
 from FactorioHGNN import FactorioHGNN
 from RunConfig import Config
-from checkpoints import load_checkpoint, save_checkpoint, autosave_info, archive_autosaves
+from checkpoints import load_checkpoint, save_checkpoint, autosave_actions, autosave_info, archive_autosaves
 from curriculum import KitScheduler, eval_kit, parse_schedule, schedule_kits
 from dqn_update import pack_batch, start_update, UPDATE_STATS
-from mappings import BUILD, DECONSTRUCT, MOVETO, ID_TO_ACTION, cell_to_norm, get_available_items
+from mappings import BUILD, CONNECT, DECONSTRUCT, MOVETO, ID_TO_ACTION, cell_to_norm, get_available_items
 from rcon_bridge.rcon_bridge import KIT_LEVEL
 from replay import RareMarker, RareMoments, SequenceBuilder, SequenceReplay, pack_masks, unpack_into
 from run_metrics import (PodStats, read_run_info, run_progress, run_finished,
@@ -83,7 +83,7 @@ def apply_mask_to_logits(logits, mask):
 def new_network(cfg):
     """An untrained network with this run's sizes. (Loaded weights bring their own cell view and relations, see FactorioHGNN.)"""
     return FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM, cell_view=cfg.CELL_VIEW,
-                        relations=cfg.RELATIONS)
+                        relations=cfg.RELATIONS, n_actions=CONNECT + bool(getattr(cfg, "CONNECT_ACTION", False)))
 
 
 # What a run is called in the metrics (EXPERIMENT_NAME) for each Config.RELATIONS, unless somebody has given it another name
@@ -104,6 +104,13 @@ def check_relations(net, cfg):
         raise SystemExit(f"These weights were trained with RELATIONS = {net.sees}, but the graph is built with {built}.")
 
 
+def check_actions(net, cfg):
+    """... and with the actions they were trained with."""
+    has_it = bool(getattr(cfg, "CONNECT_ACTION", False))
+    if net.can_connect != has_it:
+        raise SystemExit(f"These weights were trained with CONNECT_ACTION = {net.can_connect}, but this run has {has_it}.")
+
+
 def select_action(model, node_feats, H, hidden_state, epsilon, device, masks, deconstruct_weight=1.0, walk_to=0.2):
     """
     Epsilon-greedy with action masking, one head after the other: action -> item (legal for that action) ->
@@ -116,7 +123,8 @@ def select_action(model, node_feats, H, hidden_state, epsilon, device, masks, de
     """
     act_mask, item_mask, space_mask, *extra = masks
     item_spatial = extra[0] if extra else {}  # {(action, item): cells legal for that item}
-    item_rotations = extra[1] if len(extra) > 1 else {}  # {building: [4, 289] rotations that fit}
+    # {action: {item: [4, 289] rotations that fit there}}, for CONNECT they're the sides of the machine on that cell
+    turns = {BUILD: extra[1] if len(extra) > 1 else {}, CONNECT: extra[2] if len(extra) > 2 else {}}
 
     with torch.no_grad():
         h_n, h_next, grid = model.encode(node_feats, H, hidden_state)
@@ -138,8 +146,8 @@ def select_action(model, node_feats, H, hidden_state, epsilon, device, masks, de
         heatmap_idx = int(random.choice(valid_locs)) if len(valid_locs) > 0 else 0
 
         rot = random.randint(0, 3)
-        if act == BUILD and item in item_rotations:
-            valid_rots = np.nonzero(item_rotations[item][:, heatmap_idx])[0]
+        if item in turns.get(act, {}):
+            valid_rots = np.nonzero(turns[act][item][:, heatmap_idx])[0]
             rot = int(random.choice(valid_rots)) if len(valid_rots) > 0 else rot
         return act, item, rot, heatmap_idx, h_next, True
 
@@ -159,8 +167,8 @@ def select_action(model, node_feats, H, hidden_state, epsilon, device, masks, de
     # Rotation last, knowing the cell: only rotations that fit there, scored with that cell's features
     with torch.no_grad():
         q_rot = model.get_rot_q(h_n, act_t, item_t, cell_feats, torch.tensor([heatmap_idx], device=device))
-    if act == BUILD and item in item_rotations:
-        q_rot = apply_mask_to_logits(q_rot.view(-1), item_rotations[item][:, heatmap_idx])
+    if item in turns.get(act, {}):
+        q_rot = apply_mask_to_logits(q_rot.view(-1), turns[act][item][:, heatmap_idx])
     rot = q_rot.view(-1).argmax().item()
 
     return act, item, rot, heatmap_idx, h_next, False
@@ -498,6 +506,7 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
     else:
         link.sync(local_policy)
     check_relations(local_policy, env.cfg)
+    check_actions(local_policy, env.cfg)
     if start is not None and start.get("warm_up"):
         hidden_state = warm_up(local_policy, start["warm_up"], device)
     steps_since_sync = 0
@@ -610,7 +619,7 @@ def run_episode(actor_id, actor, local_policy, link, device, cfg, target_save,
 
     metrics = env.task_metrics()
     metrics["random_steps"] = random_steps
-    metrics.update({f"greedy_actions_{name}": greedy_actions[a] for a, name in ID_TO_ACTION.items()})
+    metrics.update({f"greedy_actions_{name}": greedy_actions[a] for a, name in ID_TO_ACTION.items() if a < local_policy.n_actions})
     return t + 1, episode_reward, epsilon, metrics
 
 
@@ -1260,7 +1269,7 @@ def run_cluster_learner(cfg, shared_policy_net, gpu_device, resume=None, shared_
 # Without this, resuming it would finish it with today's defaults, i.e. as another experiment
 SETTINGS_BEFORE = {"WALK_TO_PLACES": False, "RESTART_SHARE": 0.0, "AVERAGE_WEIGHTS": 0.0, "VALUE_RESCALE": False,
                    "INSERTER_RUNG": False, "FACTORY_PAY": False, "STAGE4": False, "CELL_VIEW": 5, "RUN_UP": 0,
-                   "CONNECT_PAY": 0.0, "RARE_SHARE": 0.0, "RELATIONS": "both"}
+                   "CONNECT_PAY": 0.0, "RARE_SHARE": 0.0, "RELATIONS": "both", "CONNECT_ACTION": False}
 
 
 def resume_plan(cfg):
@@ -1294,6 +1303,11 @@ def resume_plan(cfg):
         if getattr(cfg, key) != value:
             changed[key] = (getattr(cfg, key), value)
             setattr(cfg, key, value)
+    # This one the autosave knows by itself, and with the wrong one its network wouldn't fit
+    n_actions = autosave_actions(cfg.AUTOSAVE_PATH) if run_info is None else None
+    if n_actions and cfg.CONNECT_ACTION != (n_actions > CONNECT):
+        changed["CONNECT_ACTION"] = (cfg.CONNECT_ACTION, n_actions > CONNECT)
+        cfg.CONNECT_ACTION = n_actions > CONNECT
     if run_info is not None and run_finished(progress, vars(cfg), cfg.NUM_ACTORS):
         print(f"[Resume] Run {run_id} has played all its episodes already ({progress['episodes']:.0f}): nothing to "
               "finish. Use Start Train for a new run.")
@@ -1367,6 +1381,7 @@ def main(resume=False):
           f"{'on' if getattr(cfg, 'VALUE_RESCALE', False) else 'off'}.")
     print(f"[Master] Picking a tile: he looks at {cfg.CELL_VIEW}x{cfg.CELL_VIEW} tiles around each one (CELL_VIEW).")
     print(f"[Master] Relations in his graph: {cfg.RELATIONS} (RELATIONS). The run's name in the metrics: {cfg.EXPERIMENT_NAME}.")
+    print(f"[Master] Connecting as an action of its own: {'on' if cfg.CONNECT_ACTION else 'off'} (CONNECT_ACTION).")
     shared_policy_net = new_network(cfg).to(cpu_device)
     shared_policy_net.share_memory()
     shared_average = None  # the averaged network for the greedy evals (weight_average.py)

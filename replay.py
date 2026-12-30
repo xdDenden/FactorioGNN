@@ -18,7 +18,7 @@ from collections import deque
 import numpy as np
 import torch
 
-from mappings import ACTION_MAP, ITEM_MAP, GRID_CELLS
+from mappings import ACTION_MAP, ITEM_MAP, GRID_CELLS, BUILD, CONNECT
 
 # 6: node features: drills/furnaces report rotation/energy/recipe/products, floor coordinates, status
 #    waiting_for_space_in_destination (FEATURE_DIM 173), masks gated on power; compact storage (numpy, ones
@@ -34,7 +34,8 @@ from mappings import ACTION_MAP, ITEM_MAP, GRID_CELLS
 #    stage rewards
 # 10: MOVETO can go to a place by name (Dec 23 2026, Config.WALK_TO_PLACES), so it has an item like CRAFT does
 # 11: stage 4, the factory pay and more rungs in between (Dec 24 2026), so the restarts' PER groups got new numbers
-SEQ_FORMAT_VERSION = 11
+# 12: room for CONNECT in the packed masks, used or not (Dec 29 2026)
+SEQ_FORMAT_VERSION = 12
 
 
 # ---------------------------------------------------------------- sparse tensors
@@ -97,7 +98,8 @@ def pack_H(H):
 # dicts: 6 KB of a 9.5 KB state, 65% of the replay). Fixed part first, so a batch's can be unpacked in one go:
 #   [actions: ceil(N_ACT / 8) bytes, 2 since DECONSTRUCT][items: N_ACT x 7 bytes][cells per action: N_ACT x 37 bytes]
 # then the variable part:
-#   [K][Rr][K x (action, item)][Rr x item][K x 37 bytes: cells of that (action, item)][Rr x 4 x 37: rotations]
+#   [K][Rr][K x (action, item)][Rr x (action, item)][K x 37 bytes: cells of that (action, item)][Rr x 4 x 37: rotations]
+# (rotations: how a building may face for BUILD, the sides of the machine for CONNECT)
 # Every row of bits is packed on its own (np.packbits, 289 cells -> 37 bytes), so packed_rotations still works.
 _N_ACT = max(ACTION_MAP.values()) + 1
 _N_ITEMS = max(ITEM_MAP.values()) + 1
@@ -111,18 +113,19 @@ def pack_masks(masks):
     """Compact copy of get_action_masks' output for the replay (see the layout above)."""
     act_mask, item_mask, space_mask, *extra = masks
     item_spatial = extra[0] if extra else {}
-    item_rotations = extra[1] if len(extra) > 1 else {}
-    keys = sorted(item_spatial)
-    rot_items = sorted(item_rotations)
+    rotations = {(BUILD, item): m for item, m in (extra[1] if len(extra) > 1 else {}).items()}
+    rotations.update({(CONNECT, item): m for item, m in (extra[2] if len(extra) > 2 else {}).items()})
+    keys, rot_keys = sorted(item_spatial), sorted(rotations)
+    missing = _N_ACT - len(act_mask)  # without connect there's a row less, in here it's an empty one
     parts = [
-        np.packbits(np.asarray(act_mask, dtype=np.bool_)),
-        np.packbits(np.asarray(item_mask, dtype=np.bool_), axis=1).ravel(),
-        np.packbits(np.asarray(space_mask, dtype=np.bool_), axis=1).ravel(),
-        np.array([len(keys), len(rot_items)], dtype=np.uint8),
+        np.packbits(np.asarray([*act_mask, *[0] * missing], dtype=np.bool_)),
+        np.packbits(np.asarray(item_mask, dtype=np.bool_), axis=1).ravel(), np.zeros(missing * _ITEM_B, dtype=np.uint8),
+        np.packbits(np.asarray(space_mask, dtype=np.bool_), axis=1).ravel(), np.zeros(missing * _CELL_B, dtype=np.uint8),
+        np.array([len(keys), len(rot_keys)], dtype=np.uint8),
         np.array(keys, dtype=np.uint8).ravel(),
-        np.array(rot_items, dtype=np.uint8),
+        np.array(rot_keys, dtype=np.uint8).ravel(),
         *[np.packbits(np.asarray(item_spatial[k], dtype=np.bool_)) for k in keys],
-        *[np.packbits(np.asarray(item_rotations[i], dtype=np.bool_), axis=1).ravel() for i in rot_items],
+        *[np.packbits(np.asarray(rotations[k], dtype=np.bool_), axis=1).ravel() for k in rot_keys],
     ]
     return np.concatenate(parts).astype(np.uint8, copy=False)
 
@@ -138,9 +141,9 @@ def masks_fixed(packed_list):
 
 def _variable(m):
     K, Rr = int(m[_FIXED]), int(m[_FIXED + 1])
-    keys = m[_FIXED + 2:_FIXED + 2 + 2 * K].reshape(K, 2)
-    rot_items = m[_FIXED + 2 + 2 * K:_FIXED + 2 + 2 * K + Rr]
-    return K, keys, rot_items, _FIXED + 2 + 2 * K + Rr
+    start = _FIXED + 2 + 2 * (K + Rr)
+    keys = m[_FIXED + 2:start].reshape(K + Rr, 2)
+    return K, keys[:K], keys[K:], start
 
 
 def masks_cells(m, action, item):
@@ -154,10 +157,10 @@ def masks_cells(m, action, item):
     return np.unpackbits(m[o:o + _CELL_B], count=GRID_CELLS).astype(np.bool_)
 
 
-def masks_rotations(m, item):
-    """This building's bit-packed rotation masks [4, 37] (for packed_rotations), or None."""
-    K, _, rot_items, start = _variable(m)
-    hit = np.flatnonzero(rot_items == item)
+def masks_rotations(m, action, item):
+    """The bit-packed rotation masks [4, 37] of this action and item (for packed_rotations), or None."""
+    K, _, rot_keys, start = _variable(m)
+    hit = np.flatnonzero((rot_keys[:, 0] == action) & (rot_keys[:, 1] == item))
     if not len(hit):
         return None
     o = start + K * _CELL_B + int(hit[0]) * 4 * _CELL_B
@@ -182,12 +185,14 @@ class MaskBatch:
         self.K = self._byte(starts + _FIXED).long()
         Rr = self._byte(starts + _FIXED + 1).long()
         keys = starts + _FIXED + 2
-        self.variable = keys + 2 * self.K + Rr  # where the cells of the (action, item) pairs begin
+        rot_keys = keys + 2 * self.K
+        self.variable = rot_keys + 2 * Rr  # where the cells of the (action, item) pairs begin
         slot = torch.arange(max(1, most_items), device=dev)
         self.has_key = slot < self.K[:, None]
         self.key_act, self.key_item = self._byte(keys[:, None] + 2 * slot), self._byte(keys[:, None] + 2 * slot + 1)
         slot = torch.arange(max(1, most_rotations), device=dev)
-        self.has_rot, self.rot_item = slot < Rr[:, None], self._byte((keys + 2 * self.K)[:, None] + slot)
+        self.has_rot = slot < Rr[:, None]
+        self.rot_act, self.rot_item = self._byte(rot_keys[:, None] + 2 * slot), self._byte(rot_keys[:, None] + 2 * slot + 1)
 
     def _byte(self, where):
         return self.flat[where.clamp(max=self.flat.shape[0] - 1)]  # (the clamp is only for slots that has_* leaves out)
@@ -211,9 +216,9 @@ class MaskBatch:
         default = self.starts + _ACT_B + _N_ACT * _ITEM_B + act * _CELL_B
         return self._bits(torch.where(hit.any(1), own, default), GRID_CELLS)
 
-    def rotations(self, item, cell):
-        """(states, 4): which rotations of this building fit on the cell, all of them if it doesn't have a mask of its own."""
-        hit = self.has_rot & (self.rot_item == item[:, None])
+    def rotations(self, act, item, cell):
+        """(states, 4): which rotations of this action and item fit on the cell, all of them if they don't have a mask of their own."""
+        hit = self.has_rot & (self.rot_act == act[:, None]) & (self.rot_item == item[:, None])
         start = self.variable + self.K * _CELL_B + hit.int().argmax(1) * 4 * _CELL_B + (cell >> 3)
         rows = self._byte(start[:, None] + _CELL_B * torch.arange(4, device=cell.device))
         fits = ((rows >> (7 - (cell & 7)).to(torch.uint8)[:, None]) & 1).bool()

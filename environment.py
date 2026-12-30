@@ -14,6 +14,7 @@ from collections import Counter
 import numpy as np
 import torch
 
+import connecting
 import Edging
 import rcon_bridge.rcon_bridge as bridge
 import restarts
@@ -28,7 +29,7 @@ from stages import (StageTracker, N_STAGES, ASSEMBLERS, INSERTERS, METAL_SHARE, 
 from ActionMasking import (RECIPES, RECIPE_MACHINES, FUEL_ITEMS, SMELTABLE, FURNACES, LOCKED_ORES, is_powered,
                            is_player_near_ore_patch_center)
 from mappings import (GRID, ID_TO_ITEM, ID_TO_ACTION, ITEM_MAP, MACHINE_NAME_MAP, MOVETO, MINE, CRAFT, BUILD,
-                      INSERT_INTO, TAKE, WAIT, CHANGE_RECIPE, DECONSTRUCT)
+                      INSERT_INTO, TAKE, WAIT, CHANGE_RECIPE, DECONSTRUCT, CONNECT)
 
 
 # ============================================================================================================
@@ -309,7 +310,7 @@ REWARD = {
     # recipe with that furnace's plates in it. Whether it moves anything yet doesn't matter, that pays as always.
     # Why it can't be farmed: once per episode, picking it up and building it again pays nothing, and a saved state knows
     # that it was paid (CARRIED_ONCE). It's no rule and no nudge either: he can still put it anywhere, and he has to find the
-    # spot himself.
+    # spot himself. (With Config.CONNECT_ACTION he can also just pick the machine and the side.)
     # --------------------------------------------------------------------------------------------------------
 
     # --------------------------------------------------------------------------------------------------------
@@ -519,6 +520,8 @@ WALK_TRACKED = WALK_ORES + ("stone-furnace", "burner-mining-drill")
 # Buildings whose successful BUILDs are counted one by one (the starter kit + the power chain), the rest as "other"
 TRACKED_BUILDS = ("burner-mining-drill", "stone-furnace", "burner-inserter", "transport-belt", "splitter",
                   "small-electric-pole", "assembling-machine-1", "offshore-pump", "boiler", "steam-engine")
+# What CONNECT can place (connecting.py), counted the same way next to it
+TRACKED_CONNECTS = ("burner-inserter", "inserter", "assembling-machine-1", "small-electric-pole")
 
 
 class PatchNode:
@@ -598,6 +601,7 @@ class FactorioEnv:
 
         self._placeable_key = None    # cache key / result of the game's own placement check
         self._placeable = None
+        self._connect = {}            # what CONNECT could do when he decided (connecting.spots), {} = nothing
         self.placeable_fallbacks = 0  # times the exact build check failed and the rough mask was used
 
         # Graph cache (functional hypergraph is only rebuilt when the set of buildings changes)
@@ -628,7 +632,9 @@ class FactorioEnv:
         self.status_steps = Counter()      # ("drill" | "furnace", bucket) -> machine-steps
         self.drill_linked_steps = 0        # working drill-steps where the drill drops into something (edge)
         self.drill_unlinked_steps = 0      # ... and where it drops onto the ground / a full chest of nothing
-        self.builds = Counter()            # successful BUILDs per building
+        self.builds = Counter()            # successful BUILDs per building, the ones CONNECT did included
+        self.connects = Counter()          # ... and only those
+        self.connect_steps = 0             # steps he could have connected something in
         self.inserts = Counter()           # successful INSERT_INTOs: "fuel" / "ore" / "other"
         self.assembler_powered_steps = 0   # steps with at least one powered assembler
         self.generator_working_steps = 0   # steps with at least one working steam engine
@@ -838,6 +844,9 @@ class FactorioEnv:
         inventory = Counter()
         for i in player.get('inventory', []):
             inventory[i.get('name')] += i.get('count', 0)
+        placeable = self._get_placeable(inventory)
+        connect = self._connect_spots(inventory, placeable)
+        self._connect = connect or {}
         return dict(
             entities=self._last_raw_entities,
             player_info=player,
@@ -850,11 +859,20 @@ class FactorioEnv:
             locked_recipes=self._locked_recipes(),
             locked_pickups=self._locked_pickups(),
             tree_tiles=self.tree_tiles,
-            placeable=self._get_placeable(inventory),
+            placeable=placeable,
             # stage 3 opens what runs on power, and inserters and belts with it (stages.LOCKED_UNTIL_STAGE3)
             power_tier=self.stages.stage >= POWER_STAGE,
             walk_places=self._walk_places(),
+            connect=connect,
         )
+
+    def _connect_spots(self, inventory, placeable):
+        """What CONNECT can do right now (connecting.spots), nothing before stage 3. None: this run doesn't have it."""
+        if not getattr(self.cfg, "CONNECT_ACTION", False):
+            return None
+        if self.stages.stage < POWER_STAGE or placeable is None or not self.current_bounds:
+            return {}
+        return connecting.spots(self._last_raw_entities, inventory, self.current_bounds, placeable, self.tree_tiles)
 
     def _walk_places(self):
         """
@@ -1407,11 +1425,25 @@ class FactorioEnv:
             should_send_rcon = False
             log_msg = "Wait"
 
+        self.connect_steps += bool(self._connect)
+        if action_idx == CONNECT:  # he picked a machine and a side of it, which tile is that?
+            spot = self._connect.get(item_idx, {}).get((final_y - min_y) * GRID + final_x - min_x, {}).get(rotation_idx)
+            if spot is None:  # masked anyway
+                should_send_rcon = False
+                log_msg = f"[FAILED: ERROR: nowhere to connect {ID_TO_ITEM.get(item_idx)}]"
+            else:
+                final_x, final_y, rotation_idx = spot
+
         if should_send_rcon:
             log_msg = translateGNNtoFactorio(
                 final_x, final_y, action_idx, item_idx, rotation_idx, self.receiver, verbose=self.cfg.VERBOSE
             )
         action_failed = "FAILED" in log_msg
+        act_name = ID_TO_ACTION.get(action_idx, str(action_idx))
+        if action_idx == CONNECT:  # from here on it's a building like any other, for the rewards too
+            action_idx = BUILD
+            if not action_failed:
+                self.connects[ID_TO_ITEM.get(item_idx, "")] += 1
         if action_idx == CHANGE_RECIPE and not action_failed:
             # Looked up in the scan from BEFORE this step (the one the mask used), so the key matches it
             target = self._recipe_target(final_x, final_y)
@@ -1447,7 +1479,6 @@ class FactorioEnv:
         if action_idx == MINE and (not action_failed or "Nothing to mine" in log_msg):
             # A chopped tree is gone, and so is one that turned out not to be there
             self.tree_tiles.discard((int(final_x), int(final_y)))
-        act_name = ID_TO_ACTION.get(action_idx, str(action_idx))
         self.actions_by_type[act_name] += 1
         if action_failed:
             self.failures_by_type[act_name] += 1
@@ -1898,6 +1929,9 @@ class FactorioEnv:
         Compare these, not the (shaped) episode return.
         """
         ticks = np.asarray(self.tick_deltas, dtype=np.float64)
+        # Without CONNECT the columns are the ones from before it existed, so files from then can be continued
+        connects = getattr(self.cfg, "CONNECT_ACTION", False)
+        actions = [a for a in ID_TO_ACTION.values() if connects or a != "connect"]
         return {
             # Starting kit of this episode (rcon_bridge.KITS), as name and level (full 4 ... empty 0)
             "kit": getattr(self, "kit", "empty"),
@@ -1928,9 +1962,9 @@ class FactorioEnv:
             # (fixed column set so the CSV header stays the same every episode)
             **{f"fail_rate_{a}": (round(self.failures_by_type[a] / self.actions_by_type[a], 3)
                                   if self.actions_by_type[a] else None)
-               for a in ID_TO_ACTION.values()},
+               for a in actions},
             # How often each action was chosen (the agent's behaviour, not just its failures)
-            **{f"actions_{a}": self.actions_by_type[a] for a in ID_TO_ACTION.values()},
+            **{f"actions_{a}": self.actions_by_type[a] for a in actions},
             # Where the (shaped) return came from
             **{f"reward_{k}": round(v["sum"], 4) for k, v in self.reward_breakdown.items()},
             "top_failure_reasons": "; ".join(f"{r} x{c}" for r, c in self.failure_reasons.most_common(5)),
@@ -1940,6 +1974,9 @@ class FactorioEnv:
             "drill_linked_steps": self.drill_linked_steps,
             "drill_unlinked_steps": self.drill_unlinked_steps,
             **{f"builds_{b}": self.builds[b] for b in TRACKED_BUILDS + ("other",)},
+            # How many of them he placed with CONNECT, and the steps he could have connected something in
+            **({**{f"connects_{b}": self.connects[b] for b in TRACKED_CONNECTS}, "connect_steps": self.connect_steps}
+               if connects else {}),
             **{f"inserts_{k}": self.inserts[k] for k in ("fuel", "ore", "other")},
             "assembler_powered_steps": self.assembler_powered_steps,
             "generator_working_steps": self.generator_working_steps,

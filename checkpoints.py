@@ -279,6 +279,18 @@ def autosave_info(base_path):
     return note
 
 
+def autosave_actions(base_path):
+    """How many actions the network in the newest readable autosave has (Config.CONNECT_ACTION: one more), None: there is none."""
+    stem, ext = os.path.splitext(base_path)
+    rolling = sorted(glob.glob(f"{stem}_u*{ext}"), key=os.path.getmtime, reverse=True)
+    for path in rolling + [base_path]:  # (the rolling ones are small)
+        try:
+            return len(torch.load(path, map_location="cpu", weights_only=False)["policy_net"]["action_head.2.bias"])
+        except Exception:  # noqa: BLE001 - damaged files raise all sorts of things, load_checkpoint tells about them
+            continue
+    return None
+
+
 def archive_autosaves(base_path, weights_path, archive_root="old_runs"):
     """
     A fresh run: moves the previous run's autosave (networks, buffer, rolling copies, exported weights) into

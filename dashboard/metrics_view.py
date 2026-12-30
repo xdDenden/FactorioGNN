@@ -37,16 +37,16 @@ MAX_POINTS = 1500  # per line, keeps the browser responsive on long runs
 MAX_RUNS = 4
 MAX_PANELS = 12
 
-# Categorical palette in fixed order (colour-blind validated as a sequence), selected per theme. The 9th (neutral
-# grey, Dec 2026) is there for the 9th action, deconstruct: the action mix stacks one colour per action
+# Categorical palette in fixed order (colour-blind validated as a sequence), selected per theme. The two greys at the end are
+# there for the 9th and 10th action, deconstruct and connect: the action mix stacks one colour per action
 PALETTE = {
-    "light": ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948", "#7a7a7a"],
-    "dark": ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#0ca30c", "#9085e9", "#e66767", "#a3a3a3"],
+    "light": ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948", "#7a7a7a", "#3b3b3b"],
+    "dark": ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#0ca30c", "#9085e9", "#e66767", "#a3a3a3", "#e8e8e8"],
 }
 SURFACE = {"light": "#ffffff", "dark": "#16181c"}  # the page behind the charts, .streamlit/config.toml
 GRID = {"light": "rgba(0,0,0,0.08)", "dark": "rgba(255,255,255,0.10)"}
 
-ACTIONS = ["moveto", "mine", "craft", "build", "insert_into", "take", "change_recipe", "wait", "deconstruct"]
+ACTIONS = ["moveto", "mine", "craft", "build", "insert_into", "take", "change_recipe", "wait", "deconstruct", "connect"]
 
 # The rungs a restart can begin at (restarts.RUNGS without "nothing", in that order)
 RUNGS = {"stage1": "stage 1 done", "first_metal": "10 automated iron plates", "second_ore": "at the copper with a kit",
@@ -155,6 +155,7 @@ LABELS = {
     "first_inserter_step": ("First inserter that moves something at step", ".0f"),
     "connected": ("Episodes with an inserter in the right spot", ".1%"),  # from 27 Dec 2026
     "first_connection_step": ("First inserter in the right spot at step", ".0f"),
+    "connect_steps": ("Steps he could have connected something in", ".0f"),  # CONNECT_ACTION, from 29 Dec 2026
     "chain_depth": ("Machines in a row that work together", ".2f"),
     "circuits_chained": ("Circuits with cable from the next assembler", ".2f"),
     **{f"assembler_made_{i}": (f"Made by his assemblers: {n}", ".1f")
@@ -258,6 +259,9 @@ HELP = {"reward_core": "Failures, crafting, milestones and production only, so r
         "connected": "Share of the episodes in which an inserter stood between a furnace and an assembler that has power and "
                      "needs its plates, whether it moved any or not. That's what CONNECT_PAY pays for, and THE number to watch "
                      "from 27 Dec 2026: does he learn to aim? Restarts only count if there wasn't one before the save.",
+        "share_connect": "The action connect (CONNECT_ACTION): an inserter, an assembler or a pole that goes where it connects to "
+                         "one of his machines. Only from stage 3 on, and only while that's possible (connect_steps). From 29 Dec "
+                         "2026.",
         "learner_rare_share": "How much of what the learner trains on comes from the memory for rare moments. RARE_SHARE is the "
                               "most it can be, with only a few moments in there it's less. From 27 Dec 2026.",
         "chain_depth": "The most machines in a row that hand things on by themselves and have worked: drill -> furnace is "
@@ -340,7 +344,7 @@ def label(col):
                          ("actions_", "Action count"), ("reward_", "Reward"), ("gained_", "Gained"),
                          ("crafts_", "Crafted"), ("first_gain_step_", "First gained at step"),
                          ("auto_products_", "Automated products"), ("builds_", "Built"),
-                         ("inserts_", "Inserted"), ("greedy_actions_", "Greedy choices"),
+                         ("connects_", "Connected"), ("inserts_", "Inserted"), ("greedy_actions_", "Greedy choices"),
                          ("sampled_share_", "Trained-on share, kit"), ("buffer_share_", "Buffer share, kit"),
                          ("priority_mean_", "Mean replay priority, kit"), ("deconstructs_", "Picked up"),
                          ("goal_steps_", "Steps with the goal"), ("goal_hits_", "Steps that worked on the goal"),
@@ -843,10 +847,11 @@ def trend_overlay(df, run, metrics, x, window, mode):
 def stacked_share(df, run, columns, x, window, mode):
     fig = go.Figure()
     g = df[(df["run"] == run) & (df["source"] == "train")]
-    for k, c in enumerate(columns):
+    for c in columns:
+        action = c.split("_", 1)[1]  # (its own colour, also when some of the others never came up)
         r = rolling(g, c, x, window)
-        fig.add_trace(go.Scatter(x=r["x"], y=r["mean"], name=c.split("_", 1)[1].replace("_", " "), stackgroup="one",
-                                 line=dict(width=2, color=SURFACE[mode]), fillcolor=PALETTE[mode][k],
+        fig.add_trace(go.Scatter(x=r["x"], y=r["mean"], name=action.replace("_", " "), stackgroup="one",
+                                 line=dict(width=2, color=SURFACE[mode]), fillcolor=PALETTE[mode][ACTIONS.index(action)],
                                  hovertemplate="%{y:.0%}"))
     fig.update_yaxes(tickformat=".0%", range=[0, 1])
     return _finish(fig, mode, 460)
@@ -1056,7 +1061,7 @@ def _render(metrics_dir):
             st.plotly_chart(trend_overlay(data, runs[0], metrics, x, window, mode),
                             width="stretch", key="mv_overlay", config={"displaylogo": False})
     elif view == "Action mix":
-        shares = [f"share_{a}" for a in ACTIONS if f"share_{a}" in newest and newest[f"share_{a}"].notna().any()]
+        shares = [f"share_{a}" for a in ACTIONS if f"share_{a}" in newest and newest[f"share_{a}"].gt(0).any()]
         if shares:
             st.plotly_chart(stacked_share(newest, runs[0], shares, x, window, mode),
                             width="stretch", key="mv_mix", config={"displaylogo": False})
