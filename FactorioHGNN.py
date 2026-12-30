@@ -4,7 +4,7 @@ Jimbo's network, and how a factory becomes its input.
     entities --preprocess_features_for_gnn--> node features [N, FEATURE_DIM] (+ write_task_block: stage and goal)
     entities --create_*_hypergraph-->          incidence matrices [N, hyperedges] (grid + functional, stacked)
     FactorioHGNN: 2 hypergraph convolutions -> attention pooling -> LSTM cell -> four Q-heads, one after another:
-        action (9) -> item (53, conditioned on the action) -> cell (289, per cell: see FactorioHGNN.get_map_q)
+        action (9, 10 with connect) -> item (53, conditioned on the action) -> cell (289, per cell: see FactorioHGNN.get_map_q)
         -> rotation (4, conditioned on the chosen cell)
 """
 import math
@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from mappings import (MACHINE_NAME_MAP, STATUS_MAP, MINING_TARGET_MAP, RECIPE_MAP, ITEM_MAP, ACTION_MAP, GRID_CELLS,
+from mappings import (MACHINE_NAME_MAP, STATUS_MAP, MINING_TARGET_MAP, RECIPE_MAP, ITEM_MAP, CONNECT, GRID_CELLS,
                       GRID, VIEW_RADIUS)
 
 # Size of each one-hot block (index 0 of each means "none / not reported", see mappings.py)
@@ -23,7 +23,7 @@ N_STATUS_TYPES = max(STATUS_MAP.values()) + 1
 N_MINING_TARGETS = max(MINING_TARGET_MAP.values()) + 1
 N_RECIPES = max(RECIPE_MAP.values()) + 1
 N_ITEM_TYPES = max(ITEM_MAP.values()) + 1
-N_ACTIONS = max(ACTION_MAP.values()) + 1
+N_ACTIONS = CONNECT  # all of them but connect, it's the last one. A network with that one has one output more (can_connect)
 N_ROTATIONS = 4 + 1  # 0 = no rotation reported, 1..4 = the four directions
 
 # Per node: 8 continuous values, then the one-hot blocks in this order (175), then the task block (58, 233 in
@@ -448,6 +448,11 @@ class FactorioHGNN(nn.Module):
         apart = (tiles - 3) // 2
         self.cell_conv[2].dilation = self.cell_conv[2].padding = (apart, apart)
         self.cell_view.fill_(tiles)
+
+    @property
+    def can_connect(self):
+        """Was it trained with the action connect (Config.CONNECT_ACTION)? Then it needs masks and an environment with it."""
+        return self.n_actions > CONNECT
 
     @property
     def sees(self):

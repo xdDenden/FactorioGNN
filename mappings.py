@@ -7,7 +7,7 @@ Id tables shared by everything: Python, the network and the Lua mod all have to 
     RECIPE_MAP         recipe name -> one-hot index
     ITEM_MAP           item name -> id. Also the id the RCON commands use (/give, /craft, /build, ...), so it
                        must match item_list in rcon_bridge/control.lua (ids 0..50 do, see the note at "pump")
-    ACTION_MAP         the 9 actions of the action head
+    ACTION_MAP         the 9 actions of the action head, and connect (only with Config.CONNECT_ACTION)
     RESEARCH_*         what each technology unlocks (for the craft masks)
 
 Index 0 of STATUS/MINING_TARGET/RECIPE doubles as "not reported / none / unknown". FactorioHGNN puts nodes
@@ -239,17 +239,22 @@ ACTION_MAP = {
     # be moved: in run 20261216_024615_linux the vanilla kit's only drill got placed with nothing in front of it,
     # worked 9 steps and stood blocked for the rest of the episode. Appended last so the old ids stay the same
     "deconstruct": 8,
+    # Puts a building where it connects to one of his machines (connecting.py). Only with Config.CONNECT_ACTION, and the last one
+    # on purpose: without it the masks and the network simply end before it
+    "connect": 9,
 }
 
 # Action ids by name, so code reads `if act == BUILD` instead of `if act == 3`
-MOVETO, MINE, CRAFT, BUILD, INSERT_INTO, TAKE, CHANGE_RECIPE, WAIT, DECONSTRUCT = (
+MOVETO, MINE, CRAFT, BUILD, INSERT_INTO, TAKE, CHANGE_RECIPE, WAIT, DECONSTRUCT, CONNECT = (
     ACTION_MAP[a] for a in ("moveto", "mine", "craft", "build", "insert_into", "take", "change_recipe", "wait",
-                            "deconstruct"))
+                            "deconstruct", "connect"))
 
-# Which Q-heads an action uses: the item head only for actions that take an item, the rotation head only for
-# build, the map head for everything with a target cell (craft and wait have none). MOVETO is the odd one: it takes an
-# item too if it can go to places by name (Config.WALK_TO_PLACES), and then has no cell to choose (dqn_update.head_usage)
-ITEM_ACTIONS = (CRAFT, BUILD, INSERT_INTO, CHANGE_RECIPE)
+# Which Q-heads an action uses: the item head only for actions that take an item, the rotation head only for build (which way it
+# faces) and connect (which side of the machine), the map head for everything with a target cell (craft and wait have none).
+# MOVETO is the odd one: it takes an item too if it can go to places by name (Config.WALK_TO_PLACES), and then has no cell to
+# choose (dqn_update.head_usage)
+ITEM_ACTIONS = (CRAFT, BUILD, INSERT_INTO, CHANGE_RECIPE, CONNECT)
+ROTATION_ACTIONS = (BUILD, CONNECT)
 NO_MAP_ACTIONS = (CRAFT, WAIT)
 
 # ------------------------------------------------------------------ research

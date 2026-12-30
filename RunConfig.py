@@ -76,6 +76,10 @@ class Config:
     # needs its plates, whether it has moved any yet or not (environment.REWARD, CONNECTION). Until Dec 27 2026 only what
     # came out of it paid, and that was hardly ever anything, so he never learned to aim. 0 = off, as until then
     CONNECT_PAY: float = 5.0
+    # CONNECT, a tenth action (connecting.py, docs/next_steps_v3.md): he picks an inserter, an assembler or a power pole, one of
+    # his machines and a side of it, and it gets built where it connects. From stage 3 on, BUILD stays as it is. Goes together
+    # with CONNECT_PAY. Off = there is no such action, for him and for the network. The weights remember it by their size
+    CONNECT_ACTION: bool = False
     # How many of the RANDOM walks go to such a place, the rest to a random cell in view. Drawn evenly over the names it
     # would be up to 6 of 7, and every one takes him ~10 steps away from whatever he was building
     EXPLORE_WALK_TO: float = 0.2

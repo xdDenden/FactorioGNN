@@ -130,6 +130,9 @@ COLUMNS = [[
                    "none": "none"}),
         S("WALK_TO_PLACES", "He can walk to the nearest X by name (an ore, his furnace, his drill) in one decision. Off = only "
                             "to tiles in view, as before 23 Dec 2026."),
+        S("CONNECT_ACTION", "A tenth action from stage 3 on: he picks an inserter, an assembler or a power pole, one of his "
+                            "machines and a side of it, and it gets built where it connects. He can still build anywhere. Goes "
+                            "together with CONNECT_PAY. Weights remember it. Off = as always until now."),
         (S("HIDDEN_DIM", "Size of the network that reads the factory.", low=16, step=16),
          S("LSTM_HIDDEN_DIM", "Size of his memory.", low=16, step=16)),
     ]),

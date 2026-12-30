@@ -17,7 +17,7 @@ import dqn_update as T
 import replay as R
 from FactorioHGNN import FactorioHGNN, FEATURE_DIM
 from RunConfig import Config
-from mappings import ID_TO_ITEM
+from mappings import CONNECT, ID_TO_ITEM
 N_ITEMS = len(ID_TO_ITEM)
 
 
@@ -31,6 +31,7 @@ def sync(dev):
 def synthetic_seqs(count, nodes, edges, cfg, rng):
     """Sequences shaped like the real ones (one-hot node features, few hyperedges per node, real mask layout)."""
     L = cfg.BURN_IN + cfg.SEQ_LEN + cfg.N_STEP
+    n_act = CONNECT + bool(cfg.CONNECT_ACTION)
     out = []
     for _ in range(count):
         st_nodes, st_H, st_masks = [], [], []
@@ -45,16 +46,21 @@ def synthetic_seqs(count, nodes, edges, cfg, rng):
             H[torch.arange(n), torch.randint(0, e, (n,))] = True            # grid cell
             for _ in range(3):
                 H[torch.randint(0, n, (n,)), torch.randint(0, e, (n,))] = True  # functional edges
-            am = np.ones(R._N_ACT, bool); im = rng.random((R._N_ACT, N_ITEMS)) < 0.3; sm = rng.random((R._N_ACT, 289)) < 0.5
+            am = np.ones(n_act, bool); im = rng.random((n_act, N_ITEMS)) < 0.3; sm = rng.random((n_act, 289)) < 0.5
             isp = {(3, int(i)): rng.random(289) < 0.2 for i in rng.choice(N_ITEMS, 12, replace=False)}
             isp.update({(4, int(i)): rng.random(289) < 0.05 for i in rng.choice(N_ITEMS, 8, replace=False)})
             irot = {int(i): rng.random((4, 289)) < 0.2 for i in list(k[1] for k in isp if k[0] == 3)[:4]}
             st_nodes.append(R.pack_sparse(x.half()))
             st_H.append(R.pack_H(H))
-            st_masks.append(R.pack_masks((am, im, sm, isp, irot)))
+            masks = (am, im, sm, isp, irot)
+            if n_act > CONNECT:
+                sides = {int(i): rng.random((4, 289)) < 0.2 for i in rng.choice(N_ITEMS, 4, replace=False)}
+                isp.update({(CONNECT, i): s.any(0) for i, s in sides.items()})
+                masks += (sides,)
+            st_masks.append(R.pack_masks(masks))
         acts = []
         for _ in range(L):
-            a = int(rng.integers(0, R._N_ACT))
+            a = int(rng.integers(0, n_act))
             acts.append((a, int(rng.integers(0, N_ITEMS)), int(rng.integers(0, 4)), int(rng.integers(0, 289))))
         out.append({"v": R.SEQ_FORMAT_VERSION, "nodes": st_nodes, "H": st_H, "masks": st_masks,
                     "actions": torch.tensor(acts), "rewards": torch.rand(L) * 0.1,
@@ -143,6 +149,7 @@ def main():
 
     if args.replay:
         ckpt = torch.load(args.replay, weights_only=False)
+        cfg.CONNECT_ACTION = len(ckpt["policy_net"]["action_head.2.bias"]) > CONNECT  # what's in the file, not in the settings
         if "memory" in ckpt:  # before Dec 14 2026 the buffer was inside the file
             buf = list(ckpt["memory"])
         else:                 # now it's in parts next to it (checkpoints._save_buffer)
@@ -157,7 +164,8 @@ def main():
     for name, buf in cases:
         buf = [R.flatten_sequence(q) for q in buf]  # as the replay stores them
         policy, target = (FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM,
-                                       cell_view=cfg.CELL_VIEW).to(dev) for _ in range(2))
+                                       cell_view=cfg.CELL_VIEW, n_actions=CONNECT + bool(cfg.CONNECT_ACTION)).to(dev)
+                          for _ in range(2))
         target.load_state_dict(policy.state_dict())
         opt = torch.optim.Adam(policy.parameters(), lr=cfg.LR)
         parts = {k: [] for k in ("build batch + adjacency", "graph encoder + LSTM unroll (x2 nets)",

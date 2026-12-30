@@ -3,7 +3,7 @@ The last step from the network's choice to the game: one (action, item, rotation
 """
 from ActionMasking import FUEL_ITEMS
 from mappings import (ID_TO_ACTION, ID_TO_ITEM, MOVETO, MINE, CRAFT, BUILD, INSERT_INTO, TAKE, CHANGE_RECIPE,
-                      DECONSTRUCT)
+                      DECONSTRUCT, CONNECT)
 
 # How many items one INSERT_INTO moves (or all he has, if that's less: control.lua). It was 1 until run
 # 20261218_025326_linux, where feeding was 22% of all his actions (~500 single ores and ~350 single fuels per
@@ -43,7 +43,7 @@ def translateGNNtoFactorio(x, y, action, item, rotation, receiver, verbose) -> s
             reply = receiver.mine(x, y)
         elif action == CRAFT:
             reply = receiver.craft(item, 1) if item else "ERROR: no item specified for crafting"
-        elif action == BUILD:
+        elif action in (BUILD, CONNECT):  # (the env has worked out where that is, connecting.py)
             reply = receiver.build(x, y, item, rotation) if item else "ERROR: no building specified"
         elif action == INSERT_INTO:
             reply = (receiver.insert(x, y, item, insert_amount(item)) if item

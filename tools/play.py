@@ -41,6 +41,7 @@ import torch  # noqa: E402
 import Actor  # noqa: E402
 import train_dqn as T  # noqa: E402
 from FactorioHGNN import FactorioHGNN  # noqa: E402
+from mappings import CONNECT  # noqa: E402
 from RunConfig import Config  # noqa: E402
 
 STOP_PLAY_FILE = ".stop_play"
@@ -212,13 +213,14 @@ def newest_weights():
 def load_policy(path, cfg):
     """
     A plain state_dict (jimbo_dqn_weights_*.pth) or a full checkpoint (autosave*.pth): its averaged network, or its
-    'policy_net' if it has none (weight_average.py).
+    'policy_net' if it has none (weight_average.py). cfg gets the actions they were trained with (CONNECT_ACTION).
     """
     obj = torch.load(path, map_location="cpu", weights_only=False)
     state = obj
     if isinstance(obj, dict) and "policy_net" in obj:
         state = obj["average"]["net"] if obj.get("average") else obj["policy_net"]
-    model = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM)
+    cfg.CONNECT_ACTION = len(state.get("action_head.2.bias", ())) > CONNECT  # one output more than without it
+    model = FactorioHGNN(hidden_dim=cfg.HIDDEN_DIM, lstm_hidden_dim=cfg.LSTM_HIDDEN_DIM, n_actions=CONNECT + cfg.CONNECT_ACTION)
     try:
         model.load_state_dict(state)
     except RuntimeError as e:
@@ -268,7 +270,8 @@ def main(argv=None):
     model = load_policy(weights, cfg)
     cfg.RELATIONS = model.sees  # the graph is built like the one they were trained with, whatever the settings say
     print(f"[Play] Weights: {weights} (saved {time.strftime('%d.%m. %H:%M', time.localtime(os.path.getmtime(weights)))}), "
-          f"epsilon {args.epsilon}, looks at {model.cell_view}x{model.cell_view} tiles to pick one, relations: {model.sees}")
+          f"epsilon {args.epsilon}, looks at {model.cell_view}x{model.cell_view} tiles to pick one, relations: {model.sees}"
+          + (", can connect" if model.can_connect else ""))
 
     maps = T.MapScheduler(cfg.SAVES_POOL, maps=[args.map] if args.map else None)
     actor = Actor.ActorWorker(PLAY_SLOT, cfg)
